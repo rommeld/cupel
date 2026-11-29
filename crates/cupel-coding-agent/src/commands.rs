@@ -258,6 +258,10 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         description: "Undo the latest edited turn's patch edits, refusing newer file changes",
     },
     BuiltinCommand {
+        name: "mcp-export",
+        description: "Save a selected MCP artifact: /mcp-export <id> <path>",
+    },
+    BuiltinCommand {
         name: "model",
         description: "Switch model: /model <id> (no argument lists them)",
     },

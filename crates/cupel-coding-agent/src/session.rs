@@ -23,6 +23,7 @@ use cupel_agent::AgentMessage;
 use serde::{Deserialize, Serialize};
 
 use crate::hooks::{HookEvent, HookRunner};
+use crate::mcp::{ArtifactExportError, ArtifactStore};
 
 /// Bumped when the transcript format changes incompatibly, the loader
 /// refuses to resume a version it doesn't understand.
@@ -333,6 +334,7 @@ pub struct SessionRecorder {
     undo: std::sync::Arc<crate::undo::UndoJournal>,
     source_observations: std::sync::Arc<crate::source_observations::SourceObservations>,
     jobs: std::sync::Arc<crate::jobs::Jobs>,
+    mcp_artifacts: std::sync::Arc<ArtifactStore>,
 }
 
 impl SessionRecorder {
@@ -365,6 +367,7 @@ impl SessionRecorder {
                 crate::source_observations::SourceObservations::new(),
             ),
             jobs: std::sync::Arc::new(crate::jobs::Jobs::default()),
+            mcp_artifacts: std::sync::Arc::default(),
             path,
             file: None,
             persistence_error: None,
@@ -410,6 +413,18 @@ impl SessionRecorder {
     #[must_use]
     pub fn jobs(&self) -> std::sync::Arc<crate::jobs::Jobs> {
         std::sync::Arc::clone(&self.jobs)
+    }
+
+    pub(crate) fn mcp_artifacts(&self) -> std::sync::Arc<ArtifactStore> {
+        std::sync::Arc::clone(&self.mcp_artifacts)
+    }
+
+    pub async fn export_mcp_artifact(
+        &self,
+        id: &str,
+        path: &Path,
+    ) -> Result<(), ArtifactExportError> {
+        self.mcp_artifacts.export(id, path).await
     }
 
     /// Stop the old jobs and replace their namespace before rebinding tools.

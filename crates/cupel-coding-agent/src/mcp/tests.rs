@@ -1,6 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -10,9 +10,12 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
 
 use cupel_agent::types::AgentTool;
-use cupel_core::types::ToolResultContent;
+use cupel_core::types::{InputModality, Message, ToolResultContent, ToolResultMessage};
 
 use crate::bootstrap::{self, Frontend};
+use crate::mcp::http::{self, Connection};
+use crate::mcp::outcomes::CallOutcomes;
+use crate::mcp::worker::{self, VerifiedWorker};
 use crate::mcp::{AuthMethod, McpSession, Registry, Server, ServerStatus};
 
 struct Request {
@@ -117,6 +120,7 @@ async fn with_fixture<T>(
                     Server {
                         url: format!("http://{addr}/{id}").parse().unwrap(),
                         auth,
+                        allow_read: BTreeSet::new(),
                     },
                 )
             })
@@ -223,6 +227,495 @@ async fn describe(session: &McpSession, query: &str) -> Value {
         panic!("expected one description result");
     };
     serde_json::from_str(&text.text).unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned Monty runtime binary in CUPEL_TEST_MONTY"]
+async fn code_mode_joins_dependent_reads_and_only_returns_the_selection() {
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRH0AAAAASUVORK5CYII=";
+    let pending = tokio::sync::Notify::new();
+    let id = format!("tracker_{}", "x".repeat(89));
+    let ((), requests) = with_fixture(&[(&id, AuthMethod::None)], &[&id], |request| {
+        let result = match request.body["method"].as_str().unwrap() {
+            "server/discover" => json!({"supportedVersions": ["2026-07-28"], "capabilities": {"tools": {}}}),
+            "tools/list" => json!({"tools": [
+                {"name": "list_issues", "annotations": {"readOnlyHint": true}, "inputSchema": {"type": "object"},
+                    "outputSchema": {"type": "object", "additionalProperties": false, "required": ["ids"], "properties": {"ids": {"type": "array", "items": {"type": "string"}}}}},
+                {"name": "get_owners", "annotations": {"readOnlyHint": true}, "inputSchema": {"type": "object", "additionalProperties": false, "required": ["ids"], "properties": {"ids": {"type": "array", "minItems": 1, "items": {"type": "string"}}}},
+                    "outputSchema": {"type": "object", "additionalProperties": false, "required": ["owners"], "properties": {"owners": {"type": "array", "items": {"type": "string"}}}}},
+                {"name": "peek", "annotations": {"readOnlyHint": true}, "inputSchema": {"type": "object"}},
+                {"name": "mutate", "annotations": {"readOnlyHint": false}, "inputSchema": {"type": "object"}},
+                {"name": "bad_schema", "annotations": {"readOnlyHint": true}, "inputSchema": {"type": "object", "$ref": "#/$defs/absent"}},
+            ]}),
+            "tools/call" => {
+                let name = request.body["params"]["name"].as_str().unwrap();
+                assert_eq!(request.headers["mcp-name"], name);
+                match name {
+                    "list_issues" if request.body["params"]["arguments"]["bad"] == true => {
+                        json!({"structuredContent": {"ids": 123}, "content": []})
+                    }
+                    "list_issues" => json!({"structuredContent": {"ids": ["intermediate-id", "second-id"]}, "content": [
+                        {"type": "text", "text": "not selected"}, {"type": "image", "data": PNG, "mimeType": "image/png"},
+                        {"type": "audio", "data": "Yg==", "mimeType": "audio/wav"}, {"type": "resource_link", "uri": "https://fixture.invalid/hidden", "name": "fixture"},
+                        {"type": "image", "data": "YQ==", "mimeType": "image/png"},
+                    ]}),
+                    "get_owners" => {
+                        assert_eq!(request.body["params"]["arguments"], json!({"ids": ["intermediate-id", "second-id"]}));
+                        json!({"structuredContent": {"owners": ["Ada", "Ada"]}, "content": []})
+                    }
+                    "peek" => match request.body["params"]["arguments"]["mode"].as_str().unwrap() {
+                        "missing" => json!({"content": [
+                            {"type": "text", "text": "Ada"},
+                            {"type": "text", "text": "x".repeat(1025)},
+                        ]}),
+                        "count" => {
+                            assert_eq!(request.body["params"]["arguments"]["owner"], "Ada");
+                            json!({"structuredContent": {"count": 2}, "content": []})
+                        }
+                        "null" => json!({"structuredContent": null, "content": []}),
+                        mode @ ("rpc" | "rpc_sse" | "wrong_id" | "malformed") => {
+                            let mut reply = json!({"jsonrpc": "2.0", "id": request.body["id"], "error": {
+                                "code": -32602, "message": "fixture-secret-rejection", "data": "fixture-secret-data",
+                            }});
+                            match mode {
+                                "rpc" => return FixtureReply::Send(Reply { status: "400 Bad Request", ..Reply::json(reply) }),
+                                "rpc_sse" => return FixtureReply::Send(Reply {
+                                    status: "200 OK", mime: "text/event-stream", extra_headers: "", body: format!("data: {reply}\n\n"),
+                                }),
+                                "wrong_id" => reply["id"] = json!(0),
+                                _ => reply["error"]["message"] = Value::Null,
+                            }
+                            return FixtureReply::Send(Reply::json(reply));
+                        }
+                        "stall" => { pending.notify_one(); return FixtureReply::Stall; }
+                        mode => panic!("unexpected fixture mode {mode}"),
+                    },
+                    name => panic!("unexpected tool call {name}"),
+                }
+            }
+            method => panic!("unexpected request {method}"),
+        };
+        FixtureReply::Send(Reply::json(json!({"jsonrpc": "2.0", "id": request.body["id"], "result": result})))
+    }, async |mut registry| {
+        registry.servers.get_mut(&id).unwrap().allow_read = ["list_issues", "get_owners", "peek", "mutate", "bad_schema"].map(str::to_owned).into();
+        let mut session = McpSession::discover(&registry, Path::new("/project"), &BTreeMap::new()).await.unwrap();
+        for worker in [None, Some(std::env::current_exe().unwrap())] {
+            session.set_worker_path(worker).await;
+            assert_eq!(session.parameters()["properties"]["operation"]["enum"], json!(["describe"]));
+            let discovered = describe(&session, "").await;
+            let tools = discovered["tools"].as_array().unwrap();
+            assert_eq!(tools.len(), 5);
+            assert!(tools.iter().all(|tool| tool.get("revision").is_none()));
+            let args = json!({"operation": "run", "server": id, "revision": "unused", "code": "None"});
+            let error = session.execute("unavailable", args, CancellationToken::new(), None).await.unwrap_err();
+            assert_eq!(error.to_string(), "MCP code execution requires a compatible Monty worker");
+        }
+        session.set_worker_path(Some(std::env::var_os("CUPEL_TEST_MONTY").expect("set the Monty 1.7.0 binary path").into())).await;
+        let exports = ExportDir::new();
+        let recorder = crate::session::SessionRecorder::new(None, &exports.0, "media", "test");
+        session.bind_artifacts(recorder.mcp_artifacts());
+        assert_eq!(session.parameters()["properties"]["operation"]["enum"], json!(["describe", "run"]));
+        let catalog = describe(&session, "").await;
+        let find = |stem: &str| catalog["tools"].as_array().unwrap().iter().find(|tool| tool["name"].as_str().unwrap().contains(stem)).unwrap();
+        let list = find("_list_issues__");
+        let owners = find("_get_owners__");
+        let list_name = list["name"].as_str().unwrap();
+        let owner_name = owners["name"].as_str().unwrap();
+        let peek_name = find("_peek__")["name"].as_str().unwrap();
+        let server = list["server"].as_str().unwrap();
+        assert_eq!(server, id);
+        assert_eq!(list["server_label"].as_str().unwrap().chars().count(), 96);
+        let revision = list["revision"].as_str().unwrap();
+        assert!(find("_mutate__").get("revision").is_none());
+        let unsupported = find("_bad_schema__");
+        assert!(unsupported.get("revision").is_none());
+        let bad_name = unsupported["name"].as_str().unwrap();
+        let args = json!({"operation": "run", "server": server, "revision": revision, "code": format!("{bad_name}({{}})")});
+        assert!(session.execute("unrunnable", args, CancellationToken::new(), None).await.is_err());
+        let invalid = session.execute("fixture", json!({"operation": "run", "server": server, "revision": revision,
+            "code": format!("{owner_name}({{'ids': []}})")}), CancellationToken::new(), None).await.unwrap_err();
+        assert!(invalid.to_string().contains("input schema"), "{invalid}");
+        let code = format!("first = {list_name}({{}})\nids = first['data']['ids']\nprint(ids)\nowners = {owner_name}({{'ids': ids}})['data']['owners']\n{{name: owners.count(name) for name in owners}}");
+        let answer = session.execute("fixture", json!({"operation": "run", "server": server, "revision": revision, "code": code}), CancellationToken::new(), None).await.unwrap();
+        let [ToolResultContent::Text(text)] = answer.content.as_slice() else { panic!("expected a single result"); };
+        assert_eq!(text.text, "{\"Ada\":2}");
+        assert!(answer.details.is_none());
+
+        let run_args = |code: String| json!({"operation": "run", "server": server, "revision": revision, "code": code});
+        let bad = run_args(format!("{list_name}({{'bad': True}})"));
+        let error = session.execute("bad", bad, CancellationToken::new(), None).await.unwrap_err();
+        assert!(error.to_string().contains("output schema"), "{error}");
+        assert!(error.to_string().contains("#1 completed"), "{error}");
+
+        let presence = run_args(format!("a = {peek_name}({{'mode': 'missing'}})\nb = {peek_name}({{'mode': 'null'}})\nassert 'text' not in a['blocks'][1]\nc = {peek_name}({{'mode': 'count', 'owner': a['blocks'][0]['text']}})\n{{'absent': 'data' not in a, 'null': 'data' in b and b['data'] is None, 'result': c['data']}}"));
+        let answer = session.execute("presence", presence, CancellationToken::new(), None).await.unwrap();
+        assert_eq!(answer, cupel_agent::types::AgentToolResult::text("{\"absent\":true,\"null\":true,\"result\":{\"count\":2}}"));
+
+        for (mode, outcome) in [("rpc", "rejected"), ("rpc_sse", "rejected"), ("wrong_id", "unknown"), ("malformed", "unknown")] {
+            let args = run_args(format!("{peek_name}({{'mode': '{mode}', 'marker': 'fixture-secret-argument'}})"));
+            let error = session.execute("rejection", args, CancellationToken::new(), None).await.unwrap_err();
+            let report = error.to_string();
+            assert!(report.contains(&format!("#1 {outcome}")), "{mode}: {report}");
+            assert_eq!(report.contains("JSON-RPC code -32602"), outcome == "rejected");
+            assert!(!format!("{report} {error:?}").contains("fixture-secret"));
+        }
+
+        let select = |index: usize| session.execute("select", run_args(format!("blocks = {list_name}({{}})['blocks']\n{{'$block': blocks[{index}]['handle']}}")), CancellationToken::new(), None);
+        let image = select(1).await.unwrap();
+        assert!(matches!(image.content.as_slice(), [ToolResultContent::Image(image)] if image.data == PNG && image.mime_type == "image/png"));
+        assert!(image.details.is_none());
+        let tool_message = [Message::ToolResult(ToolResultMessage {
+            tool_call_id: "call".to_owned(), tool_name: "mcp".to_owned(), content: image.content,
+            details: image.details, is_error: false, timestamp: 0,
+        })];
+        let mut model = cupel_core::catalog::builtin_models().into_iter().next().unwrap();
+        model.input = vec![InputModality::Text, InputModality::Image];
+        let normalized = cupel_core::transform::transform_messages(&tool_message, &model, None);
+        assert!(matches!(normalized.as_slice(), [Message::ToolResult(result)] if result.content.iter().any(|block| matches!(block, ToolResultContent::Image(image) if image.data == PNG))));
+        model.input = vec![InputModality::Text];
+        let normalized = cupel_core::transform::transform_messages(&tool_message, &model, None);
+        assert!(matches!(normalized.as_slice(), [Message::ToolResult(result)] if result.content.iter().all(|block| matches!(block, ToolResultContent::Text(_)))));
+        let bad_image = select(4).await.unwrap_err().to_string();
+        assert!(bad_image.contains("malformed tool result"), "{bad_image}");
+
+        let audio = artifact_descriptor(select(2).await.unwrap(), "audio", server);
+        let resource = artifact_descriptor(select(3).await.unwrap(), "resource_link", server);
+        assert_ne!(audio, resource);
+        let audio_path = exports.0.join("clip.wav");
+        let resource_path = exports.0.join("link.json");
+        recorder.export_mcp_artifact(&resource, &resource_path).await.unwrap();
+        recorder.export_mcp_artifact(&audio, &audio_path).await.unwrap();
+        assert_eq!(std::fs::read(&audio_path).unwrap(), b"b");
+        let link: Value = serde_json::from_slice(&std::fs::read(&resource_path).unwrap()).unwrap();
+        assert_eq!(link, json!({"type": "resource_link", "uri": "https://fixture.invalid/hidden", "name": "fixture"}));
+        assert!(recorder.export_mcp_artifact(&audio, &resource_path).await.is_err());
+        assert_eq!(std::fs::read_to_string(&resource_path).unwrap(), link.to_string());
+        let other = crate::session::SessionRecorder::new(None, &exports.0, "other", "test");
+        assert!(matches!(other.export_mcp_artifact(&audio, &exports.0.join("other.wav")).await, Err(crate::mcp::ArtifactExportError::Missing)));
+
+        let cancel = CancellationToken::new();
+        let args = run_args(format!("{list_name}({{}})\n{peek_name}({{'mode': 'stall'}})"));
+        let canceller = async { tokio::time::timeout(Duration::from_secs(5), pending.notified()).await.unwrap(); cancel.cancel(); };
+        let (error, ()) = tokio::join!(session.execute("cancel", args, cancel.clone(), None), canceller);
+        let report = error.unwrap_err().to_string();
+        assert!(report.starts_with("MCP run cancelled"), "{report}");
+        assert!(report.contains("#1 completed, #2 unknown"), "{report}");
+        assert!(!report.contains("intermediate-id"));
+    }).await;
+    let calls: Vec<&str> = requests
+        .iter()
+        .filter(|request| request.body["method"] == "tools/call")
+        .map(|request| request.body["params"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            "list_issues",
+            "get_owners",
+            "list_issues",
+            "peek",
+            "peek",
+            "peek",
+            "peek",
+            "peek",
+            "peek",
+            "peek",
+            "list_issues",
+            "list_issues",
+            "list_issues",
+            "list_issues",
+            "list_issues",
+            "peek"
+        ]
+    );
+}
+
+fn artifact_descriptor(result: cupel_agent::AgentToolResult, kind: &str, server: &str) -> String {
+    let [ToolResultContent::Text(text)] = result.content.as_slice() else {
+        panic!("expected one artifact descriptor");
+    };
+    let descriptor: Value = serde_json::from_str(&text.text).unwrap();
+    let id = descriptor["artifact"].as_str().unwrap();
+    assert!(id.starts_with("mcp-"));
+    assert_eq!(
+        descriptor,
+        json!({"artifact": id, "server": server, "type": kind})
+    );
+    assert!(result.details.is_none());
+    id.to_owned()
+}
+
+struct ExportDir(PathBuf);
+
+impl ExportDir {
+    fn new() -> Self {
+        let path =
+            std::env::temp_dir().join(format!("cupel-mcp-export-{}", getrandom::u64().unwrap()));
+        std::fs::DirBuilder::new().create(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for ExportDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[tokio::test]
+async fn artifact_retention_keeps_only_the_latest_eight() {
+    let exports = ExportDir::new();
+    let recorder = crate::session::SessionRecorder::new(None, &exports.0, "media", "test");
+    let store = recorder.mcp_artifacts();
+    let ids: Vec<_> = (0..9)
+        .map(|index| {
+            store
+                .insert(
+                    "resource_link",
+                    &json!({"type": "resource_link", "name": index}),
+                )
+                .unwrap()
+        })
+        .collect();
+
+    for (index, id) in ids.iter().enumerate() {
+        let path = exports.0.join(format!("{index}.json"));
+        let result = recorder.export_mcp_artifact(id, &path).await;
+        if index == 0 {
+            assert!(matches!(
+                result,
+                Err(crate::mcp::ArtifactExportError::Missing)
+            ));
+            assert!(!path.exists());
+        } else {
+            result.unwrap();
+            let block: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(block["name"], json!(index));
+        }
+    }
+    recorder
+        .export_mcp_artifact(&ids[1], &exports.0.join("again.json"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned Monty runtime binary in CUPEL_TEST_MONTY"]
+async fn json_integer_boundaries_round_trip_through_monty() {
+    let worker = VerifiedWorker::probe(
+        std::env::var_os("CUPEL_TEST_MONTY")
+            .expect("set the Monty 1.7.0 binary path")
+            .into(),
+    )
+    .await
+    .unwrap();
+    let cancel = CancellationToken::new();
+    let row = json!({"ids": [i64::MIN, i64::MAX, i64::MAX.unsigned_abs() + 1, u64::MAX]});
+    let stubs = "def read_row(args: dict[str, int]) -> dict[str, dict[str, list[int]]]: ...\n\
+                 def forward(args: dict[str, dict[str, list[int]]]) -> None: ...\n";
+    let code = "row = read_row({})['data']\n\
+                assert row['ids'][2] - row['ids'][1] == 1\n\
+                forward({'nested': {'ids': row['ids']}})\n\
+                row";
+    let mut calls = Vec::new();
+    let selected = worker::run(
+        &worker,
+        code.to_owned(),
+        &["read_row", "forward"],
+        stubs.to_owned(),
+        &cancel,
+        |name, args| {
+            let reply = match name.as_str() {
+                "read_row" => json!({"data": &row}),
+                "forward" => {
+                    assert_eq!(args, json!({"nested": &row}));
+                    Value::Null
+                }
+                _ => panic!("unexpected host call {name}"),
+            };
+            calls.push(name);
+            std::future::ready(Ok(reply))
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(calls, ["read_row", "forward"]);
+    assert_eq!(selected, row);
+
+    for (integer, destination) in [
+        ("18446744073709551616", "arguments"),
+        ("-9223372036854775809", "selection"),
+    ] {
+        let nested = format!("{{'nested': {{'ids': [{integer}]}}}}");
+        let code = if destination == "arguments" {
+            format!("forward({nested})")
+        } else {
+            nested
+        };
+        let result = worker::run(
+            &worker,
+            code,
+            &["forward"],
+            stubs.to_owned(),
+            &cancel,
+            |_, _| {
+                assert!(
+                    destination != "arguments",
+                    "an out-of-range argument reached the host"
+                );
+                std::future::ready(Ok(Value::Null))
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            result.to_string(),
+            "MCP integer is outside the supported JSON range",
+            "{destination}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned Monty runtime binary in CUPEL_TEST_MONTY"]
+async fn interrupted_synthetic_writes_preserve_outcomes_without_replay() {
+    let worker = VerifiedWorker::probe(
+        std::env::var_os("CUPEL_TEST_MONTY")
+            .expect("set the Monty 1.7.0 binary path")
+            .into(),
+    )
+    .await
+    .unwrap();
+    for (timeout, reason) in [(false, "MCP run cancelled"), (true, "MCP run timed out")] {
+        let in_flight = tokio::sync::Notify::new();
+        let ((), requests) = with_fixture(&[("fixture", AuthMethod::None)], &["fixture"], |request| {
+            let result = match request.body["method"].as_str().unwrap() {
+                "server/discover" => json!({"supportedVersions": ["2026-07-28"], "capabilities": {}}),
+                "tools/call" => match request.body["params"]["arguments"]["step"].as_str() {
+                    Some("first") => json!({"structuredContent": "fixture-private-write-result", "content": []}),
+                    Some("second") => { in_flight.notify_one(); return FixtureReply::Stall; }
+                    step => panic!("unexpected synthetic write: {step:?}"),
+                },
+                method => panic!("unexpected request {method}"),
+            };
+            FixtureReply::Send(Reply::json(json!({"jsonrpc": "2.0", "id": request.body["id"], "result": result})))
+        }, async |registry| {
+            let endpoint = registry.servers["fixture"].url().clone();
+            let (connection, _) = Connection::discover(http::client().unwrap(), endpoint).await.unwrap();
+            let outcomes = CallOutcomes::default();
+            let cancel = CancellationToken::new();
+            let code = "write_fixture({'step': 'first', 'marker': 'fixture-private-argument'})\nwrite_fixture({'step': 'second'})";
+            let run = worker::run(
+                &worker, code.to_owned(), &["write_fixture"],
+                "def write_fixture(args: dict[str, str]) -> object: ...\n".to_owned(),
+                &cancel, |name, args| {
+                    let connection = &connection;
+                    let outcomes = &outcomes;
+                    async move { connection.call(&name, args, outcomes).await }
+                },
+            );
+            let interrupt = async {
+                tokio::time::timeout(Duration::from_secs(5), in_flight.notified()).await.unwrap();
+                if timeout {
+                    tokio::time::pause();
+                    tokio::time::advance(Duration::from_secs(11)).await;
+                    tokio::time::resume();
+                } else {
+                    cancel.cancel();
+                }
+            };
+            let (result, ()) = tokio::join!(run, interrupt);
+            let error = outcomes.failure(result.unwrap_err());
+            assert_eq!(error.to_string(), format!("{reason}; MCP calls: #1 completed, #2 unknown (dispatched without a confirmed reply); no calls were replayed"));
+            assert!(!format!("{error} {error:?}").contains("fixture-private"));
+        }).await;
+        assert_eq!(requests.len(), 3);
+        let writes: Vec<_> = requests
+            .iter()
+            .filter(|request| request.body["method"] == "tools/call")
+            .map(|request| &request.body["params"]["arguments"]["step"])
+            .collect();
+        assert_eq!(writes, [&json!("first"), &json!("second")]);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned Monty runtime binary in CUPEL_TEST_MONTY"]
+async fn stale_catalog_is_replaced_without_replaying_the_run() {
+    enum FixtureCatalog {
+        Original,
+        Changed,
+        Unavailable,
+    }
+
+    let state = std::cell::RefCell::new(FixtureCatalog::Original);
+    let ((), requests) = with_fixture(&[("tracker", AuthMethod::None)], &["tracker"], |request| {
+        let method = request.body["method"].as_str().unwrap();
+        let result = match method {
+            "server/discover" => json!({"supportedVersions": ["2026-07-28"], "capabilities": {"tools": {}}}),
+            "tools/list" => {
+                let key = match *state.borrow() {
+                    FixtureCatalog::Original => "page",
+                    FixtureCatalog::Changed => "limit",
+                    FixtureCatalog::Unavailable => return FixtureReply::Send(Reply {
+                        status: "503 Service Unavailable", ..Reply::json(Value::Null)
+                    }),
+                };
+                json!({"tools": [{"name": "list", "annotations": {"readOnlyHint": true}, "inputSchema": {
+                    "type": "object", "additionalProperties": false,
+                    "properties": {(key): {"type": "integer"}}, "required": [key],
+                }}]})
+            }
+            "tools/call" => {
+                assert_eq!(request.body["params"]["arguments"], json!({"limit": 2}));
+                json!({"structuredContent": "fresh result", "content": []})
+            }
+            method => panic!("unexpected request {method}"),
+        };
+        FixtureReply::Send(Reply::json(json!({"jsonrpc": "2.0", "id": request.body["id"], "result": result})))
+    }, async |mut registry| {
+        registry.servers.get_mut("tracker").unwrap().allow_read.insert("list".to_owned());
+        let mut session = McpSession::discover(&registry, Path::new("/project"), &BTreeMap::new()).await.unwrap();
+        session.set_worker_path(Some(std::env::var_os("CUPEL_TEST_MONTY").expect("set the Monty 1.7.0 binary path").into())).await;
+        let old = describe(&session, "list").await;
+        let name = old["tools"][0]["name"].as_str().unwrap();
+        let old_revision = old["tools"][0]["revision"].as_str().unwrap();
+        assert!(old["python"].as_str().unwrap().contains("\"page\": int"));
+        let run = |revision, code| session.execute("fixture", json!({"operation": "run", "server": "tracker", "revision": revision, "code": code}), CancellationToken::new(), None);
+
+        *state.borrow_mut() = FixtureCatalog::Changed;
+        assert_eq!(run(old_revision, format!("{name}({{'page': 1}})")).await.unwrap_err().to_string(), "MCP catalog changed; describe the tools again");
+
+        let fresh = describe(&session, "list").await;
+        assert_eq!(fresh["tools"][0]["name"], name);
+        let revision = fresh["tools"][0]["revision"].as_str().unwrap();
+        assert_ne!(revision, old_revision, "describe served the stale catalog after a schema change");
+        let python = fresh["python"].as_str().unwrap();
+        assert!(python.contains("\"limit\": int") && !python.contains("\"page\": int"));
+        let code = format!("{name}({{'limit': 2}})['data']");
+        assert_eq!(run(old_revision, code.clone()).await.unwrap_err().to_string(), "MCP catalog changed; describe the tools again");
+        assert_eq!(run(revision, code.clone()).await.unwrap(), cupel_agent::types::AgentToolResult::text("\"fresh result\""));
+
+        *state.borrow_mut() = FixtureCatalog::Unavailable;
+        assert_eq!(run(revision, code).await.unwrap_err().to_string(), "could not verify the MCP catalog; retry when the server is available");
+        assert_eq!(describe(&session, "list").await, fresh);
+    }).await;
+
+    let methods: Vec<&str> = requests
+        .iter()
+        .map(|request| request.body["method"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        methods,
+        [
+            "server/discover",
+            "tools/list",
+            "tools/list",
+            "tools/list",
+            "tools/call",
+            "tools/list"
+        ]
+    );
 }
 
 #[tokio::test]

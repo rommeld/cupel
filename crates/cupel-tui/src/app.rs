@@ -5,6 +5,7 @@
 //! the `App` currently says. No state lives in the widgets that's the
 //! immediate mode contract that keeps ratatui apps easy to reason about.
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt as _;
@@ -99,6 +100,7 @@ pub struct App {
     pub questions: Option<QuestionReceiver>,
     pub question: Option<OpenQuestion>,
     pub pending_undo: Option<cupel_coding_agent::undo::UndoCommand>,
+    pub pending_mcp_export: Option<(String, PathBuf)>,
 }
 
 /// A manually browsed prompt viewport, valid until the editing cursor changes.
@@ -338,6 +340,7 @@ impl App {
             should_quit: false,
             recorder,
             pending_undo: None,
+            pending_mcp_export: None,
             pending_prompt: None,
             queued: Vec::new(),
             steering: Vec::new(),
@@ -521,6 +524,7 @@ impl App {
             || self.update_requested
             || self.pending_theme.is_some()
             || self.pending_undo.is_some()
+            || self.pending_mcp_export.is_some()
             || self.pending_prompt.is_some()
     }
 
@@ -1944,6 +1948,15 @@ impl App {
                     });
                 }
             }
+            "mcp-export" => {
+                let args = commands::parse_command_args(args);
+                if let [id, path] = args.as_slice() {
+                    let path = std::path::Path::new(&self.meta.cwd).join(path);
+                    self.pending_mcp_export = Some((id.clone(), path));
+                } else {
+                    self.notice("usage: /mcp-export <id> <path>");
+                }
+            }
             "sessions" => {
                 let mut lines = vec![
                     "saved sessions (/hot-reload resumes the latest; use /hot-reload <prompt search> or cupel --resume \"prompt search\" to choose):".to_string()
@@ -2095,6 +2108,16 @@ impl App {
             cupel_coding_agent::undo::execute_command(command, &mut self.agent, &mut self.recorder)
                 .await;
         self.notice(result.unwrap_or_else(|error| error));
+    }
+
+    pub(crate) async fn export_mcp_artifact(&mut self, id: &str, path: &std::path::Path) {
+        match self.recorder.export_mcp_artifact(id, path).await {
+            Ok(()) => self.notice(format!(
+                "saved MCP artifact to {}",
+                crate::terminal_text::sanitize(&path.to_string_lossy())
+            )),
+            Err(error) => self.notice(error.to_string()),
+        }
     }
 
     /// `/login` start a subscription login, or feed a pasted redirect

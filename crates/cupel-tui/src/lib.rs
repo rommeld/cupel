@@ -337,6 +337,9 @@ async fn event_loop(
         if let Some(command) = app.pending_undo.take() {
             app.run_undo_command(command).await;
         }
+        if let Some((id, path)) = app.pending_mcp_export.take() {
+            app.export_mcp_artifact(&id, &path).await;
+        }
 
         // A prompt accepted by the (synchronous) key handler starts here,
         // the prompt path hooks are awaited first, so a pending `stop` hook
