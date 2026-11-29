@@ -78,7 +78,7 @@ fn image_mime_type(path: &std::path::Path) -> Option<&'static str> {
 }
 
 /// Recognize the full magic signature, not just a filename or partial prefix.
-fn image_mime_type_from_bytes(bytes: &[u8]) -> Option<&'static str> {
+pub(crate) fn image_mime_type_from_bytes(bytes: &[u8]) -> Option<&'static str> {
     match bytes {
         [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', ..] => Some("image/png"),
         [0xff, 0xd8, 0xff, ..] => Some("image/jpeg"),

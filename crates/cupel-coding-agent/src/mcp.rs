@@ -7,13 +7,19 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 use thiserror::Error;
 
+mod artifacts;
 mod catalog;
+mod dispatch;
 mod http;
+mod outcomes;
 mod session;
+mod worker;
 
 #[cfg(test)]
 mod tests;
 
+pub use artifacts::ArtifactExportError;
+pub(crate) use artifacts::ArtifactStore;
 pub use session::ServerStatus;
 pub(crate) use session::{McpSession, StartupError};
 
@@ -33,6 +39,7 @@ pub enum AuthMethod {
 pub struct Server {
     url: Url,
     auth: AuthMethod,
+    allow_read: BTreeSet<String>,
 }
 
 impl Server {
@@ -133,6 +140,8 @@ struct RegistryConfig {
 struct ServerConfig {
     url: String,
     auth: AuthMethod,
+    #[serde(default)]
+    allow_read: BTreeSet<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -226,6 +235,7 @@ impl Registry {
                 Server {
                     url,
                     auth: server.auth,
+                    allow_read: server.allow_read,
                 },
             );
         }
