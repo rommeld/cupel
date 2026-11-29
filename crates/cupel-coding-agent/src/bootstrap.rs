@@ -99,6 +99,9 @@ impl Ingredients {
             }
         }
         self.hooks.undo = Some(undo);
+        if let Some(mcp) = &self.hooks.mcp {
+            mcp.bind_artifacts(recorder.mcp_artifacts());
+        }
     }
 }
 

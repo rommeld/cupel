@@ -1,12 +1,16 @@
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderValue};
-use reqwest::{Client, Response, StatusCode, Url};
+use reqwest::{Client, Request, Response, StatusCode, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use thiserror::Error;
 
 use cupel_core::sse::{ServerSentEvent, SseDecoder};
+
+use crate::mcp::outcomes::CallOutcomes;
+use crate::mcp::worker::RunError;
 
 const MODERN_VERSION: &str = "2026-07-28";
 const LEGACY_VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
@@ -52,16 +56,23 @@ pub(super) fn client() -> Result<Client, reqwest::Error> {
         .map_err(reqwest::Error::without_url)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct WireTool {
     pub name: String,
     pub description: Option<String>,
     pub input_schema: Value,
     pub output_schema: Option<Value>,
+    #[serde(default)]
+    pub annotations: Value,
 }
 
 impl WireTool {
+    pub(super) fn read_only(&self) -> bool {
+        self.annotations["readOnlyHint"] == true
+            && self.name.bytes().all(|byte| byte.is_ascii_graphic())
+    }
+
     fn from_definition(definition: Value) -> Option<Self> {
         let input = definition.get("inputSchema")?;
         if !is_schema_object(input)
@@ -106,11 +117,15 @@ pub(super) struct Connection {
     client: Client,
     endpoint: Url,
     protocol: Protocol,
-    next_id: u32,
+    next_id: AtomicU32,
     title: Option<String>,
 }
 
 impl Connection {
+    pub(super) fn endpoint(&self) -> &Url {
+        &self.endpoint
+    }
+
     pub(super) fn display_title(&self) -> &str {
         self.title
             .as_deref()
@@ -126,7 +141,7 @@ impl Connection {
             client,
             endpoint,
             protocol: Protocol::Modern,
-            next_id: 1,
+            next_id: AtomicU32::new(1),
             title: None,
         };
         let discovery = connection.open().await?;
@@ -221,7 +236,7 @@ impl Connection {
         Ok(info)
     }
 
-    async fn list_tools(&mut self) -> Result<DiscoveredTools, DiscoveryError> {
+    pub(super) async fn list_tools(&self) -> Result<DiscoveredTools, DiscoveryError> {
         let mut catalog = DiscoveredTools::default();
         let mut names = BTreeSet::new();
         let mut cursors = BTreeSet::new();
@@ -247,6 +262,9 @@ impl Connection {
                 catalog.tools.push(tool);
             }
             let Some(cursor) = page.next_cursor else {
+                catalog
+                    .tools
+                    .sort_by(|left, right| left.name.cmp(&right.name));
                 return Ok(catalog);
             };
             if cursor.is_empty()
@@ -260,13 +278,46 @@ impl Connection {
         Err(DiscoveryError::CatalogLimit)
     }
 
+    pub(super) async fn call(
+        &self,
+        name: &str,
+        args: Value,
+        outcomes: &CallOutcomes,
+    ) -> Result<Value, RunError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let request = self
+            .prepare_post(
+                "tools/call",
+                Some(id),
+                json!({"name": name, "arguments": args}),
+            )
+            .map_err(|_error| RunError::RequestNotSent)?;
+        outcomes
+            .dispatch(async {
+                let response = self
+                    .client
+                    .execute(request)
+                    .await
+                    .map_err(|_error| RunError::RemoteReply)?;
+                let status = response.status();
+                if !(status.is_success() || status.is_client_error() || status.is_server_error()) {
+                    return Err(RunError::RemoteReply);
+                }
+                match read_reply_body(response, id).await {
+                    Ok(result) if status.is_success() => Ok(result),
+                    Err(DiscoveryError::Rpc(code)) => Err(RunError::RemoteRejected(code)),
+                    _ => Err(RunError::RemoteReply),
+                }
+            })
+            .await
+    }
+
     async fn request(
-        &mut self,
+        &self,
         method: &str,
         params: Value,
     ) -> Result<(u32, Response), DiscoveryError> {
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let response = self.post(method, Some(id), params).await?;
         Ok((id, response))
     }
@@ -275,8 +326,26 @@ impl Connection {
         &self,
         method: &str,
         id: Option<u32>,
-        mut params: Value,
+        params: Value,
     ) -> Result<Response, DiscoveryError> {
+        let request = self.prepare_post(method, id, params)?;
+        let response = self
+            .client
+            .execute(request)
+            .await
+            .map_err(transport_error)?;
+        if response.status() == StatusCode::UNAUTHORIZED {
+            return Err(DiscoveryError::SignInRequired);
+        }
+        Ok(response)
+    }
+
+    fn prepare_post(
+        &self,
+        method: &str,
+        id: Option<u32>,
+        mut params: Value,
+    ) -> Result<Request, DiscoveryError> {
         let mut request = self
             .client
             .post(self.endpoint.clone())
@@ -291,6 +360,12 @@ impl Connection {
                 request = request
                     .header(PROTOCOL_VERSION, MODERN_VERSION)
                     .header("mcp-method", method);
+                if method == "tools/call" {
+                    let name = params["name"]
+                        .as_str()
+                        .ok_or(DiscoveryError::InvalidReply)?;
+                    request = request.header("mcp-name", name);
+                }
             }
             Protocol::Legacy { version, session } => {
                 if method != "initialize" {
@@ -305,15 +380,7 @@ impl Connection {
         if let Some(id) = id {
             message["id"] = json!(id);
         }
-        let response = request
-            .json(&message)
-            .send()
-            .await
-            .map_err(transport_error)?;
-        if response.status() == StatusCode::UNAUTHORIZED {
-            return Err(DiscoveryError::AuthenticationRequired);
-        }
-        Ok(response)
+        request.json(&message).build().map_err(transport_error)
     }
 }
 
@@ -354,6 +421,10 @@ async fn read_reply(response: Response, id: u32) -> Result<Value, DiscoveryError
     if !response.status().is_success() {
         return Err(DiscoveryError::Status(response.status()));
     }
+    read_reply_body(response, id).await
+}
+
+async fn read_reply_body(response: Response, id: u32) -> Result<Value, DiscoveryError> {
     let mime = response
         .headers()
         .get(CONTENT_TYPE)
@@ -437,7 +508,7 @@ fn decode_reply(body: &[u8], id: u32, streamed: bool) -> Result<Option<Value>, D
             }
             Ok(Some(envelope["result"].take()))
         }
-        (None, Some(error)) => Err(DiscoveryError::Rpc(
+        (None, Some(error)) if error["message"].is_string() => Err(DiscoveryError::Rpc(
             error["code"].as_i64().ok_or(DiscoveryError::InvalidReply)?,
         )),
         _ => Err(DiscoveryError::InvalidReply),

@@ -4,6 +4,7 @@ use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
+use crate::mcp::dispatch::WireValidators;
 use crate::mcp::http::WireTool;
 
 pub(crate) const MAX_QUERY_BYTES: usize = 256;
@@ -12,23 +13,42 @@ const MAX_PYTHON_BYTES: usize = 12 * 1024;
 const MAX_DECLARATION_BYTES: usize = 4 * 1024;
 const MAX_TYPE_DEPTH: usize = 6;
 const MAX_TYPE_NODES: usize = 48;
-const PYTHON_HEADER: &str = "from typing import NotRequired, TypedDict, TypeAlias, Union\n\n\
-    JsonValue: TypeAlias = Union[None, bool, int, float, str, list[\"JsonValue\"], dict[str, \"JsonValue\"]]\n";
+pub(super) const PYTHON_HEADER: &str = "from typing import NotRequired, TypedDict, TypeAlias, Union\n\n\
+    JsonValue: TypeAlias = Union[None, bool, int, float, str, list[\"JsonValue\"], dict[str, \"JsonValue\"]]\n\
+    McpBlock = TypedDict(\"McpBlock\", {\"type\": str, \"handle\": str, \"text\": NotRequired[str]})\n";
 
 pub(super) struct CatalogTool {
     wire: WireTool,
     python_name: String,
     declaration: String,
+    validators: Option<WireValidators>,
 }
 
 impl CatalogTool {
-    pub(super) fn new(wire: WireTool, server: &str) -> Self {
+    pub(super) fn wire(&self) -> &WireTool {
+        &self.wire
+    }
+
+    pub(super) fn alias(&self) -> &str {
+        &self.python_name
+    }
+
+    pub(super) fn declaration(&self) -> &str {
+        &self.declaration
+    }
+
+    pub(super) fn validators(&self) -> Option<&WireValidators> {
+        self.validators.as_ref()
+    }
+
+    pub(super) fn new(wire: WireTool, server: &str, validators: Option<WireValidators>) -> Self {
         let python_name = python_alias(server, &wire.name);
         let declaration = declaration(&python_name, &wire);
         Self {
             wire,
             python_name,
             declaration,
+            validators,
         }
     }
 }
@@ -72,9 +92,12 @@ fn identifier_part(name: &str) -> String {
 
 #[derive(Serialize)]
 struct Match<'tool> {
-    server: String,
+    server: &'tool str,
+    server_label: String,
     name: &'tool str,
     description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revision: Option<&'tool str>,
 }
 
 #[derive(Serialize)]
@@ -85,7 +108,7 @@ pub(super) struct Description<'tool> {
 }
 
 pub(super) fn describe<'tool>(
-    tools: impl Iterator<Item = (&'tool str, &'tool CatalogTool)>,
+    tools: impl Iterator<Item = (&'tool str, &'tool CatalogTool, Option<&'tool str>)>,
     query: &str,
 ) -> Description<'tool> {
     let query = query.to_lowercase();
@@ -95,7 +118,7 @@ pub(super) fn describe<'tool>(
         python: String::new(),
         truncated: false,
     };
-    for (server, tool) in tools {
+    for (server, tool, revision) in tools {
         let description = bounded_label(tool.wire.description.as_deref().unwrap_or_default(), 256);
         let haystack = format!(
             "{server} {} {} {description}",
@@ -116,9 +139,11 @@ pub(super) fn describe<'tool>(
         }
         result.python.push_str(&tool.declaration);
         result.tools.push(Match {
-            server: bounded_label(server, 96),
+            server,
+            server_label: bounded_label(server, 96),
             name: &tool.python_name,
             description,
+            revision,
         });
     }
     result
@@ -154,7 +179,7 @@ fn result_declaration(name: &str, args: &str, data: &str, definitions: &str) -> 
     let result = format!("Mcp_{name}_Result");
     format!(
         "\n{definitions}{result} = TypedDict(\"{result}\", {{\"data\": NotRequired[{data}], \
-        \"blocks\": list[JsonValue]}})\ndef {name}(args: {args}) -> {result}: ...\n"
+        \"blocks\": list[McpBlock]}})\ndef {name}(args: {args}) -> {result}: ...\n"
     )
 }
 

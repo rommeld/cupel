@@ -1305,6 +1305,30 @@ pub(crate) mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn mcp_export_stays_local_and_reports_an_unknown_id() {
+        let mut app = test_app();
+        type_text(&mut app, "/mcp-export unknown 'artifact copy.json'");
+        app.on_terminal_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        app.on_terminal_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert!(app.pending_prompt.is_none());
+        let (id, path) = app.pending_mcp_export.take().unwrap();
+        assert_eq!(id, "unknown");
+        assert_eq!(
+            path,
+            std::path::Path::new(&app.meta.cwd).join("artifact copy.json")
+        );
+        app.export_mcp_artifact(&id, &path).await;
+        assert!(app.agent.state().messages.is_empty());
+        assert!(has_notice(
+            &app,
+            "MCP artifact is missing or expired in this session"
+        ));
+    }
+
     #[test]
     fn footer_omits_the_internal_session_key() {
         let mut app = test_app();

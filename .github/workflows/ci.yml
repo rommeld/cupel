@@ -61,5 +61,39 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
         run: cargo test --workspace --locked
+      - name: Test MCP code mode with the pinned Monty worker
+        shell: bash
+        run: |
+          set -euo pipefail
+          venv="$RUNNER_TEMP/cupel-monty-test"
+          python3 -m venv "$venv"
+          "$venv/bin/python" -m pip --isolated --disable-pip-version-check install \
+            --require-hashes --only-binary=:all: --no-deps --index-url https://pypi.org/simple \
+            -r .github/requirements/mcp-worker.txt
+          export CUPEL_TEST_MONTY="$venv/bin/monty"
+          if [[ ! -x "$CUPEL_TEST_MONTY" ]]; then
+            echo 'error: the pinned Monty worker was not installed' >&2
+            exit 1
+          fi
+          expected=$(python3 - <<'PY'
+          import tomllib
+          with open("Cargo.lock", "rb") as lock:
+              versions = [p["version"] for p in tomllib.load(lock)["package"] if p["name"] == "monty-types"]
+          version, = versions
+          print(f"monty-runtime {version}")
+          PY
+          )
+          actual=$("$CUPEL_TEST_MONTY" --version)
+          if [[ "$actual" != "$expected" ]]; then
+            printf 'error: expected %s, got %s\n' "$expected" "$actual" >&2
+            exit 1
+          fi
+          printf 'Verified worker: %s\n' "$actual"
+          log="$RUNNER_TEMP/cupel-mcp-worker-tests.log"
+          cargo test --locked -p cupel-coding-agent --lib mcp::tests:: -- --ignored --format pretty --color never | tee "$log"
+          if ! grep -Fxq 'test mcp::tests::code_mode_joins_dependent_reads_and_only_returns_the_selection ... ok' "$log"; then
+            echo 'error: required MCP end-to-end test did not run and pass' >&2
+            exit 1
+          fi
       - name: Packaging regression tests
         run: python3 -m unittest discover -s packaging -p 'test_*.py' -v
