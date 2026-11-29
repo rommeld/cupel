@@ -335,7 +335,7 @@ impl Connection {
             .await
             .map_err(transport_error)?;
         if response.status() == StatusCode::UNAUTHORIZED {
-            return Err(DiscoveryError::SignInRequired);
+            return Err(DiscoveryError::AuthenticationRequired);
         }
         Ok(response)
     }

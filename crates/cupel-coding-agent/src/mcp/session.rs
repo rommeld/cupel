@@ -164,7 +164,8 @@ impl McpSession {
                 path: cwd.to_path_buf(),
                 source,
             })?;
-        let mut session = Self::discover(&registry, &canonical, &BTreeMap::new()).await?;
+        let mut session =
+            Self::discover(&registry, &canonical, &BTreeMap::new(), workspace).await?;
         session.grant_source = home.map(|home| GrantSource {
             home: home.to_path_buf(),
             cwd: canonical,

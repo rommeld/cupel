@@ -304,7 +304,14 @@ async fn code_mode_joins_dependent_reads_and_only_returns_the_selection() {
         FixtureReply::Send(Reply::json(json!({"jsonrpc": "2.0", "id": request.body["id"], "result": result})))
     }, async |mut registry| {
         registry.servers.get_mut(&id).unwrap().allow_read = ["list_issues", "get_owners", "peek", "mutate", "bad_schema"].map(str::to_owned).into();
-        let mut session = McpSession::discover(&registry, Path::new("/project"), &BTreeMap::new()).await.unwrap();
+        let mut session = McpSession::discover(
+            &registry,
+            Path::new("/project"),
+            &BTreeMap::new(),
+            WorkspaceExecution::open(),
+        )
+        .await
+        .unwrap();
         for worker in [None, Some(std::env::current_exe().unwrap())] {
             session.set_worker_path(worker).await;
             assert_eq!(session.parameters()["properties"]["operation"]["enum"], json!(["describe"]));
@@ -681,7 +688,14 @@ async fn stale_catalog_is_replaced_without_replaying_the_run() {
         FixtureReply::Send(Reply::json(json!({"jsonrpc": "2.0", "id": request.body["id"], "result": result})))
     }, async |mut registry| {
         registry.servers.get_mut("tracker").unwrap().allow_read.insert("list".to_owned());
-        let mut session = McpSession::discover(&registry, Path::new("/project"), &BTreeMap::new()).await.unwrap();
+        let mut session = McpSession::discover(
+            &registry,
+            Path::new("/project"),
+            &BTreeMap::new(),
+            WorkspaceExecution::open(),
+        )
+        .await
+        .unwrap();
         session.set_worker_path(Some(std::env::var_os("CUPEL_TEST_MONTY").expect("set the Monty 1.7.0 binary path").into())).await;
         let old = describe(&session, "list").await;
         let name = old["tools"][0]["name"].as_str().unwrap();
