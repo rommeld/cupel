@@ -11,8 +11,28 @@ pub enum WorkspaceExecution {
 #[error("this installation does not isolate native tools, hooks, and sibling sessions")]
 pub struct UnsupportedWorkspace;
 
+pub(crate) struct ProtectedCredentials {
+    #[cfg(target_os = "macos")]
+    keychain_access_group: String,
+    _verified_installation: (),
+}
+
+#[cfg(target_os = "macos")]
+impl ProtectedCredentials {
+    pub(crate) fn keychain_access_group(&self) -> &str {
+        &self.keychain_access_group
+    }
+}
+
 impl WorkspaceExecution {
-    pub(crate) fn open() -> Self {
+    #[must_use]
+    pub fn open() -> Self {
         Self::Unsupported(UnsupportedWorkspace)
+    }
+
+    pub(crate) fn credential_access(self) -> Result<ProtectedCredentials, UnsupportedWorkspace> {
+        match self {
+            Self::Unsupported(reason) => Err(reason),
+        }
     }
 }

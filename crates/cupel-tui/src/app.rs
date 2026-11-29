@@ -2185,12 +2185,12 @@ impl App {
     fn handle_logout_command(&mut self, args: &str) {
         let name = args.trim();
         if name.is_empty() {
-            let stored = cupel_coding_agent::auth::load_auth(self.meta.home.as_deref());
+            let stored = cupel_coding_agent::auth::stored_providers(self.meta.home.as_deref());
             if stored.is_empty() {
-                self.notice("no stored logins (auth.json is empty; /login adds one)");
+                self.notice("no stored logins (/login adds one)");
             } else {
                 let mut lines = vec!["stored logins (/logout <name>):".to_string()];
-                for provider in stored.keys() {
+                for provider in stored {
                     lines.push(format!("  {provider}"));
                 }
                 self.notice(lines.join("\n"));

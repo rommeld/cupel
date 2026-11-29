@@ -63,7 +63,7 @@ pub fn load_user_models(
     } else {
         let mut known = cupel_core::catalog::builtin_models();
         known.extend(layers.iter().flatten().cloned());
-        let auth = crate::auth::load_auth(home);
+        let auth = crate::auth::stored_providers(home);
         layers.push(
             project
                 .into_iter()
@@ -101,7 +101,7 @@ fn untrusted_model_allowed(
     model: &Model,
     known: &[Model],
     settings: &crate::settings::Settings,
-    auth: &std::collections::BTreeMap<String, crate::auth::StoredCredential>,
+    auth: &std::collections::BTreeSet<String>,
 ) -> bool {
     let provider = model.provider.as_str();
     crate::providers::is_keyless(model)
@@ -115,7 +115,7 @@ fn untrusted_model_allowed(
         && provider != "openai-codex"
         && provider != "amazon-bedrock"
         && !settings.providers.contains_key(provider)
-        && !auth.contains_key(provider)
+        && !auth.contains(provider)
 }
 
 fn is_loopback_endpoint(base_url: &str) -> bool {
