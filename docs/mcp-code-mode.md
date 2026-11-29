@@ -4,6 +4,8 @@
 
 The user signs in once and keeps local coding tools. Protecting the saved login from the **whole agent** requires restricting those tools even in sessions with no active plugins. See [persistent logins and the `/plugin` popup](mcp-plugins.md) for the storage decision, project defaults, provider examples, and release tests.
 
+**Implementation plan:** [Start with the registry and a two-call fixture](mcp-implementation-plan.md). The plan identifies which work can proceed with synthetic credentials and what must pass before Cupel can save a real login.
+
 ## What a session looks like
 
 Cupel loads the endpoint registry from `~/.cupel/config.toml`. A new session selects its global and project defaults. The `/plugin` popup can change that selection or start a login. Cupel reuses a credential only for its bound endpoint and account. No default opens a browser unattended. A disabled server contributes no tools, skills, or network requests. If Cupel cannot enforce the credential boundary, it refuses authenticated MCP; disabling the last plugin is not permission to start an unrestricted shell.

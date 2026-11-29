@@ -2,6 +2,8 @@
 
 Proposed v1, part of the [MCP code-mode design](mcp-code-mode.md). **Register once, sign in once, enable where needed.** Registration tells Cupel where a server is. A saved credential identifies an account at that server. Selection tells one session which servers to connect. None of the three grants permission to run a particular tool.
 
+**Implementation plan:** [Follow the shared milestones](mcp-implementation-plan.md) for config, credential migration, the `/plugin` popup, and the startup display. Keep migration and platform isolation independently testable.
+
 ## Challenge the two earlier designs
 
 | Approach | What it gets right | What breaks | Decision |
