@@ -36,8 +36,9 @@ sha2.workspace = true
 similar.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-tracing.workspace = true
 tokio-util.workspace = true
+toml.workspace = true
+tracing.workspace = true
 unicode-normalization.workspace = true
 yaml_serde.workspace = true
 

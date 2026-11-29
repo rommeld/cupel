@@ -1,0 +1,306 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::path::{Component, Path, PathBuf};
+
+use reqwest::Url;
+use serde::Deserialize;
+use serde::de::IgnoredAny;
+use thiserror::Error;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AuthMethod {
+    None,
+    #[serde(rename = "oauth")]
+    OAuth,
+    Bearer,
+    XApiKey,
+    #[serde(rename = "authorization-apikey")]
+    AuthorizationApiKey,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Server {
+    url: Url,
+    auth: AuthMethod,
+}
+
+impl Server {
+    #[must_use]
+    pub fn url(&self) -> &Url {
+        &self.url
+    }
+
+    #[must_use]
+    pub fn auth(&self) -> AuthMethod {
+        self.auth
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionOverride {
+    On,
+    Off,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionSource {
+    Session,
+    Project,
+    Global,
+    DefaultOff,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Selection<'registry> {
+    pub id: &'registry str,
+    pub server: &'registry Server,
+    pub enabled: bool,
+    pub source: SelectionSource,
+}
+
+#[derive(Debug, Error)]
+pub enum LoadError {
+    #[error("cannot read MCP registry at {}", .path.display())]
+    Read {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("invalid MCP registry at {}: {source}", .path.display())]
+    Invalid {
+        path: PathBuf,
+        #[source]
+        source: ConfigError,
+    },
+}
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("invalid TOML or unsupported MCP fields near line {line}")]
+    InvalidToml { line: usize },
+    #[error(
+        "unsupported MCP table [{table}]; use [mcp.servers.<id>] with a remote HTTPS `url` and an `auth` method"
+    )]
+    UnsupportedMcpTable { table: &'static str },
+    #[error("invalid endpoint for MCP server {id:?}: {reason}")]
+    InvalidEndpoint { id: String, reason: &'static str },
+    #[error("unknown MCP registration in {scope}")]
+    UnknownServer { scope: &'static str },
+    #[error("MCP project key {project:?} must use the exact canonical session directory")]
+    InvalidProjectKey { project: String },
+    #[error("MCP project {project:?} both enables and disables server {id:?}")]
+    ConflictingProjectDefaults { project: String, id: String },
+}
+
+#[derive(Debug, Default)]
+pub struct Registry {
+    servers: BTreeMap<String, Server>,
+    global_defaults: BTreeSet<String>,
+    project_defaults: BTreeMap<String, ProjectDefaults>,
+}
+
+#[derive(Deserialize)]
+struct HomeConfig {
+    #[serde(default)]
+    mcp: RegistryConfig,
+    #[serde(rename = "mcp_servers")]
+    foreign_snake_case: Option<IgnoredAny>,
+    #[serde(rename = "mcpServers")]
+    foreign_camel_case: Option<IgnoredAny>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RegistryConfig {
+    default: BTreeSet<String>,
+    servers: BTreeMap<String, ServerConfig>,
+    projects: BTreeMap<String, ProjectDefaults>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServerConfig {
+    url: String,
+    auth: AuthMethod,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ProjectDefaults {
+    enable: BTreeSet<String>,
+    disable: BTreeSet<String>,
+}
+
+impl Registry {
+    pub fn load(cupel_home: Option<&Path>) -> Result<Self, LoadError> {
+        let Some(home) = cupel_home else {
+            return Ok(Self::default());
+        };
+        let path = home.join("config.toml");
+        let content = match std::fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(source) => return Err(LoadError::Read { path, source }),
+        };
+        Self::parse(&content).map_err(|source| LoadError::Invalid { path, source })
+    }
+
+    pub fn resolve<'registry>(
+        &'registry self,
+        canonical_project: &Path,
+        session: &BTreeMap<String, SessionOverride>,
+    ) -> Result<Vec<Selection<'registry>>, ConfigError> {
+        self.validate_ids(session.keys(), "session overrides")?;
+        let project = canonical_project
+            .to_str()
+            .and_then(|key| self.project_defaults.get(key));
+        let mut selections = Vec::with_capacity(self.servers.len());
+        for (id, server) in &self.servers {
+            let (enabled, source) = if let Some(selection) = session.get(id) {
+                (*selection == SessionOverride::On, SelectionSource::Session)
+            } else if project.is_some_and(|defaults| defaults.enable.contains(id)) {
+                (true, SelectionSource::Project)
+            } else if project.is_some_and(|defaults| defaults.disable.contains(id)) {
+                (false, SelectionSource::Project)
+            } else if self.global_defaults.contains(id) {
+                (true, SelectionSource::Global)
+            } else {
+                (false, SelectionSource::DefaultOff)
+            };
+            selections.push(Selection {
+                id,
+                server,
+                enabled,
+                source,
+            });
+        }
+        Ok(selections)
+    }
+
+    fn parse(content: &str) -> Result<Self, ConfigError> {
+        let home: HomeConfig = toml::from_str(content).map_err(|error: toml::de::Error| {
+            let offset = error.span().map_or(0, |span| span.start);
+            let line = content
+                .bytes()
+                .take(offset)
+                .filter(|&byte| byte == b'\n')
+                .count()
+                + 1;
+            ConfigError::InvalidToml { line }
+        })?;
+        if home.foreign_snake_case.is_some() {
+            return Err(ConfigError::UnsupportedMcpTable {
+                table: "mcp_servers",
+            });
+        }
+        if home.foreign_camel_case.is_some() {
+            return Err(ConfigError::UnsupportedMcpTable {
+                table: "mcpServers",
+            });
+        }
+
+        let mcp = home.mcp;
+        let mut registry = Self {
+            servers: BTreeMap::new(),
+            global_defaults: mcp.default,
+            project_defaults: mcp.projects,
+        };
+        for (id, server) in mcp.servers {
+            let url = match parse_endpoint(&server.url) {
+                Ok(url) => url,
+                Err(reason) => return Err(ConfigError::InvalidEndpoint { id, reason }),
+            };
+            registry.servers.insert(
+                id,
+                Server {
+                    url,
+                    auth: server.auth,
+                },
+            );
+        }
+        registry.validate_ids(registry.global_defaults.iter(), "global defaults")?;
+        for (project, defaults) in &registry.project_defaults {
+            if !has_canonical_spelling(Path::new(project)) {
+                return Err(ConfigError::InvalidProjectKey {
+                    project: project.clone(),
+                });
+            }
+            registry.validate_ids(defaults.enable.union(&defaults.disable), "project defaults")?;
+            if let Some(id) = defaults.enable.intersection(&defaults.disable).next() {
+                return Err(ConfigError::ConflictingProjectDefaults {
+                    project: project.clone(),
+                    id: id.clone(),
+                });
+            }
+        }
+        Ok(registry)
+    }
+
+    fn validate_ids<'ids>(
+        &self,
+        mut ids: impl Iterator<Item = &'ids String>,
+        scope: &'static str,
+    ) -> Result<(), ConfigError> {
+        if ids.any(|id| !self.servers.contains_key(id)) {
+            return Err(ConfigError::UnknownServer { scope });
+        }
+        Ok(())
+    }
+}
+
+fn has_canonical_spelling(path: &Path) -> bool {
+    path.is_absolute()
+        && path
+            .components()
+            .all(|component| !matches!(component, Component::CurDir | Component::ParentDir))
+        && path.components().collect::<PathBuf>().as_os_str() == path.as_os_str()
+}
+
+fn parse_endpoint(input: &str) -> Result<Url, &'static str> {
+    let Some((scheme, rest)) = input.split_once("://") else {
+        return Err("expected an absolute HTTPS URL");
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if !scheme.eq_ignore_ascii_case("https") || authority.is_empty() {
+        return Err("expected an absolute HTTPS URL");
+    }
+    if input.contains('$') {
+        return Err("use a literal endpoint URL and percent-encode any dollar signs");
+    }
+    if input.contains('\\')
+        || input
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err("whitespace, control characters, and backslashes must be percent-encoded");
+    }
+    let Ok(url) = Url::parse(input) else {
+        return Err("expected a valid HTTPS URL");
+    };
+    if authority.contains('@') || url.fragment().is_some() {
+        return Err("userinfo and fragments are not allowed");
+    }
+    let mut seen = BTreeSet::new();
+    for (key, value) in url.query_pairs() {
+        let valid = match key.as_ref() {
+            "project_ref" => {
+                !value.is_empty()
+                    && value
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+            }
+            "read_only" => matches!(value.as_ref(), "true" | "false"),
+            _ => false,
+        };
+        if !valid || !seen.insert(key) {
+            return Err(
+                "only single project_ref and read_only selectors with valid values are allowed",
+            );
+        }
+    }
+    if url.query().is_some() && seen.is_empty() {
+        return Err("empty query strings are not allowed");
+    }
+    Ok(url)
+}

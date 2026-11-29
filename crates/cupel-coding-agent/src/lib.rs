@@ -11,6 +11,7 @@ pub mod hooks;
 mod instruction_cache;
 pub mod jobs;
 pub mod loop_killer;
+pub mod mcp;
 pub mod models;
 pub mod modes;
 pub mod ollama;

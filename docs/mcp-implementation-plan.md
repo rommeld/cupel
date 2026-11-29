@@ -1,8 +1,10 @@
 # MCP v1 implementation plan
 
-Start from `develop`. The [code-mode design](mcp-code-mode.md) defines the model contract; the [plugin design](mcp-plugins.md) defines what users configure and see. This plan orders the work. The milestones are proposed changes, not implemented features.
+Start from `develop`. The [code-mode design](mcp-code-mode.md) defines the model contract; the [plugin design](mcp-plugins.md) defines what users configure and see. This plan orders the work.
 
 ## First PR: select servers without contacting them
+
+The [MCP registry](../crates/cupel-coding-agent/src/mcp.rs) implements this milestone. Session startup does not load the registry or contact servers yet.
 
 1. In `cupel-coding-agent`, parse the home-only `config.toml` example in the plugin design. Keep registration IDs, endpoint bindings, and selection separate from secrets. A missing file means an empty registry. Leave `settings.json` and `auth.json` alone.
 2. Implement selection as a pure function of global defaults, the exact canonical project directory, and in-memory session overrides. Return the effective IDs **and the winning scope** so the popup does not need its own resolver.
