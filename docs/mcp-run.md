@@ -20,7 +20,7 @@ Use only operations you have verified are read-only. Cupel also requires the ser
 
 ## Run the preview
 
-Development builds look for the trusted Monty 1.7.0 runtime next to the Cupel executable, named `cupel-monty-1.7.0` with the platform's executable suffix. Without it, only discovery is advertised. A version mismatch stops execution. Release packaging does not install the worker yet. Cupel never falls back to system Python.
+Development builds look for the trusted Monty 1.7.0 runtime next to the Cupel executable, named `cupel-monty-1.7.0` with the platform's executable suffix. Without it, `run` is unavailable. A version mismatch stops execution. Release packaging does not install the worker yet. Cupel never falls back to system Python.
 
 The `describe` operation returns Python names and a `revision` for eligible tools. Pass the server ID, that revision, and the script as `server`, `revision`, and `code` in a `run` request. If the catalog changes, describe again before running.
 
@@ -28,11 +28,19 @@ Each remote result has `blocks` and, when present on the wire, `data`. Each bloc
 
 Return bounded JSON as the final expression, or return `{"$block": handle}` to select a block. Cupel returns selected text directly. A selected image with a supported MIME type and matching file signature reaches vision models as an image. Cupel discards stdout and unselected blocks. Cancelled or failed requests are not replayed.
 
+## Activate an MCP skill
+
+In the TUI, ask Cupel to use a skill by its displayed `mcp:` name. For an unlisted skill, provide the registered server ID and its `SKILL.md` URI. Cupel lists skills only for servers that declare the Skills extension and Resources capability. Listing fetches metadata, not files. Use `describe` to search beyond the initial catalog.
+
+Check the origin in the approval pane before choosing **Activate verified skill**. Cupel checks the file size, SHA-256 digest, and all frontmatter before passing the instructions to the model. `read_skill` loads supporting files from the approved manifest on demand. A verification failure clears the affected approval. Loading a nested skill requires its own approval. Plain mode cannot approve a skill, and `read_skill` does not require Monty.
+
+After activation, the session blocks agent-issued local commands and workspace edits. It also stops dispatching lifecycle hooks. Those restrictions remain after compaction. Start a new session to restore local execution or reload configuration. Cupel does not resume transcripts that contain an activated MCP skill.
+
 ## Export a selected artifact
 
-Cupel returns an artifact ID for selected audio, embedded resources, and resource links. In the TUI, run `/mcp-export <id> <path>` to save it. Quote paths that contain spaces. Cupel writes audio as decoded bytes and resources as MCP block JSON. It never fetches resource links. Export refuses to overwrite an existing file.
+Cupel returns an artifact ID for selected audio, embedded resources, resource links, and verified skill supporting files that exceed the 64 KiB text limit or are not UTF-8. In the TUI, run `/mcp-export <id> <path>` to save an artifact. Quote paths that contain spaces. Cupel writes audio and skill files as raw bytes. It writes other resources as MCP block JSON and never fetches resource links. Export refuses to overwrite an existing file.
 
-Cupel keeps the latest eight artifacts in memory per live session, up to 256 KiB each. The oldest expires when a ninth is added. Exporting an artifact does not consume it. Artifacts survive hot reload but not session restart or resume.
+Cupel keeps up to eight artifacts and 16 MiB in memory per session. A code-mode artifact is limited to 256 KiB. Exporting an artifact does not consume it. Artifacts do not survive session restart or resume.
 
 ## Test with the pinned worker
 

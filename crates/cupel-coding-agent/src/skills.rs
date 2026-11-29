@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, BufRead as _, BufReader, Read as _};
+use std::io::{self, BufRead as _, BufReader};
 use std::path::{self, Path, PathBuf};
 
 use serde::Serialize;
@@ -11,12 +11,29 @@ use yaml_serde::Value;
 // Bound startup reads even if a malformed file has no closing fence.
 const MAX_FRONTMATTER_BYTES: u64 = 16 * 1024;
 
-/// A catalog entry; `path` is absolute and can be passed to `read`.
+/// A catalog entry. Only filesystem entries can be passed to `read`.
 #[derive(Debug, Clone, Serialize)]
 pub struct Skill {
     pub name: String,
     pub description: String,
-    pub path: String,
+    #[serde(flatten)]
+    pub origin: SkillOrigin,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub enum SkillOrigin {
+    Local { path: String },
+    Mcp { server: String, uri: String },
+}
+
+impl Skill {
+    pub(crate) fn local_path(&self) -> Option<&str> {
+        match &self.origin {
+            SkillOrigin::Local { path } => Some(path),
+            SkillOrigin::Mcp { .. } => None,
+        }
+    }
 }
 
 /// Scan the home and project skill directories in precedence order. Valid
@@ -101,7 +118,25 @@ fn load_skill(path: &Path) -> io::Result<Skill> {
         .to_str()
         .ok_or_else(|| invalid_data("path is not valid UTF-8"))?;
     let file = fs::File::open(path)?;
-    let mut reader = BufReader::new(file.take(MAX_FRONTMATTER_BYTES + 1));
+    let metadata = frontmatter(BufReader::new(file))?;
+    let name = required_string(&metadata, "name")?;
+    if name.chars().any(char::is_control) {
+        return Err(invalid_data("skill name contains a control character"));
+    }
+    Ok(Skill {
+        name: name.to_string(),
+        description: required_string(&metadata, "description")?
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
+        origin: SkillOrigin::Local {
+            path: path_text.to_string(),
+        },
+    })
+}
+
+pub(crate) fn frontmatter(reader: impl io::BufRead) -> io::Result<Value> {
+    let mut reader = reader.take(MAX_FRONTMATTER_BYTES + 1);
     let mut line = String::new();
     let mut bytes_read = reader.read_line(&mut line)? as u64;
     if line.trim_end_matches(['\r', '\n']) != "---" {
@@ -124,20 +159,7 @@ fn load_skill(path: &Path) -> io::Result<Skill> {
         }
         yaml.push_str(&line);
     }
-
-    let metadata: Value = yaml_serde::from_str(&yaml).map_err(invalid_data)?;
-    let name = required_string(&metadata, "name")?;
-    if name.chars().any(char::is_control) {
-        return Err(invalid_data("skill name contains a control character"));
-    }
-    Ok(Skill {
-        name: name.to_string(),
-        description: required_string(&metadata, "description")?
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" "),
-        path: path_text.to_string(),
-    })
+    yaml_serde::from_str(&yaml).map_err(invalid_data)
 }
 
 fn required_string<'a>(metadata: &'a Value, key: &str) -> io::Result<&'a str> {

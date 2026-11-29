@@ -19,6 +19,8 @@ use crate::mcp::worker::{self, VerifiedWorker};
 use crate::mcp::{AuthMethod, McpSession, Registry, Server, ServerStatus};
 use crate::workspace_execution::{UnsupportedWorkspace, WorkspaceExecution};
 
+mod skills;
+
 struct Request {
     path: String,
     headers: BTreeMap<String, String>,
@@ -87,6 +89,7 @@ impl Reply {
 
 enum FixtureReply {
     Send(Reply),
+    Paused(Reply, std::sync::Arc<tokio::sync::Barrier>),
     Disconnect,
     Stall,
 }
@@ -152,6 +155,11 @@ async fn with_fixture<T>(
             let request = Request::read(&mut socket).await;
             match respond(&request) {
                 FixtureReply::Send(reply) => reply.write(&mut socket).await,
+                FixtureReply::Paused(reply, barrier) => {
+                    barrier.wait().await;
+                    barrier.wait().await;
+                    reply.write(&mut socket).await;
+                }
                 FixtureReply::Disconnect => {}
                 FixtureReply::Stall => stalled.push(socket),
             }
