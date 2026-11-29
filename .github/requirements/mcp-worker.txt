@@ -1,0 +1,4 @@
+pydantic-monty-runtime==1.7.0 \
+    --hash=sha256:e7636925b62abb56d411ca49c9be243858e2725c70658d8bd8bd87414901024a \
+    --hash=sha256:206a7533bdb1743f6ac1d55dd608dbaca509da7d0c865a9ebc0ea3244d2ca112 \
+    --hash=sha256:ebc0d9ece29d99917a2754b48c7ba3ec746011403ab1dc2bd073527c38f8c1fd
