@@ -94,7 +94,10 @@ impl Sessions {
     /// Input goes to the session on screen, except the keys and clicks that switch
     /// sessions.
     pub fn on_terminal_event(&mut self, event: Event) {
-        if self.active().usage_popup.is_some() {
+        if self.active().usage_popup.is_some()
+            || self.active().plugin_popup().is_some()
+            || self.active().plugin_account_pending()
+        {
             self.active_mut().on_terminal_event(event);
             return;
         }

@@ -130,6 +130,8 @@ async fn with_fixture<T>(
                         url: format!("http://{addr}/{id}").parse().unwrap(),
                         auth,
                         allow_read: BTreeSet::new(),
+                        binding_revision: None,
+                        oauth: None,
                     },
                 )
             })
@@ -466,14 +468,18 @@ fn artifact_descriptor(result: cupel_agent::AgentToolResult, kind: &str, server:
     id.to_owned()
 }
 
-struct ExportDir(PathBuf);
+pub(super) struct ExportDir(PathBuf);
 
 impl ExportDir {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let path =
             std::env::temp_dir().join(format!("cupel-mcp-export-{}", getrandom::u64().unwrap()));
         std::fs::DirBuilder::new().create(&path).unwrap();
         Self(path)
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.0
     }
 }
 
@@ -622,7 +628,7 @@ async fn interrupted_synthetic_writes_preserve_outcomes_without_replay() {
             FixtureReply::Send(Reply::json(json!({"jsonrpc": "2.0", "id": request.body["id"], "result": result})))
         }, async |registry| {
             let endpoint = registry.servers["fixture"].url().clone();
-            let (connection, _) = Connection::discover(http::client().unwrap(), endpoint).await.unwrap();
+            let (connection, _) = Connection::discover(http::client().unwrap(), endpoint, None).await.unwrap();
             let outcomes = CallOutcomes::default();
             let cancel = CancellationToken::new();
             let code = "write_fixture({'step': 'first', 'marker': 'fixture-private-argument'})\nwrite_fixture({'step': 'second'})";
@@ -658,6 +664,289 @@ async fn interrupted_synthetic_writes_preserve_outcomes_without_replay() {
             .collect();
         assert_eq!(writes, [&json!("first"), &json!("second")]);
     }
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned Monty runtime binary in CUPEL_TEST_MONTY"]
+async fn live_binding_and_grant_gate_code_mode_disclosure() {
+    use std::sync::{Arc, Mutex};
+
+    use futures_util::StreamExt as _;
+    use tokio::sync::Barrier;
+
+    use cupel_agent::{Agent, AgentMessage, AgentOptions};
+    use cupel_core::provider::{Provider as _, Registry as ProviderRegistry};
+    use cupel_core::types::StopReason;
+
+    use crate::mcp::tests::skills::{ScriptedProvider, tool_call};
+    use crate::session::SessionRecorder;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Change {
+        Remove,
+        Rebind,
+        RevokeAfterAdmission,
+        Defaults,
+    }
+
+    for change in [
+        Change::Remove,
+        Change::Rebind,
+        Change::RevokeAfterAdmission,
+        Change::Defaults,
+    ] {
+        let gate = Arc::new(Barrier::new(2));
+        let ((), requests) = with_fixture(&[("tracker", AuthMethod::None)], &["tracker"], |request| {
+            let method = request.body["method"].as_str().unwrap();
+            let result = match method {
+                "server/discover" => json!({"supportedVersions": ["2026-07-28"], "capabilities": {"tools": {}}}),
+                "tools/list" => json!({"tools": [{"name": "lookup", "annotations": {"readOnlyHint": true}, "inputSchema": {"type": "object"}}]}),
+                "tools/call" => {
+                    assert_eq!(request.body["params"]["name"], "lookup");
+                    json!({"structuredContent": "private fixture result", "content": [{"type": "audio", "data": "Yg==", "mimeType": "audio/wav"}]})
+                }
+                method => panic!("unexpected request {method}"),
+            };
+            let reply = Reply::json(json!({"jsonrpc": "2.0", "id": request.body["id"], "result": result}));
+            if method == "tools/call" {
+                FixtureReply::Paused(reply, Arc::clone(&gate))
+            } else {
+                FixtureReply::Send(reply)
+            }
+        }, async |mut registry| {
+            registry.servers.get_mut("tracker").unwrap().allow_read.insert("lookup".into());
+            let mut session = McpSession::discover(&registry, Path::new("/project"), &BTreeMap::new(), WorkspaceExecution::open()).await.unwrap();
+            let live = Arc::new(Mutex::new((registry, false)));
+            let source = Arc::clone(&live);
+            session.track_registry(move || {
+                let (registry, revoke_after_read) = &mut *source.lock().unwrap();
+                let snapshot = registry.clone();
+                if std::mem::take(revoke_after_read) {
+                    registry.servers.get_mut("tracker").unwrap().allow_read.remove("lookup");
+                }
+                Ok(snapshot)
+            });
+            session.set_worker_path(Some(std::env::var_os("CUPEL_TEST_MONTY").expect("set the Monty 1.7.0 binary path").into())).await;
+
+            let exports = ExportDir::new();
+            let recorder = SessionRecorder::new(None, &exports.0, "revocation", "test");
+            let store = recorder.mcp_artifacts();
+            let oldest = store.insert_skill_file(b"retained".to_vec()).unwrap();
+            for _ in 1..8 {
+                store.insert_skill_file(Vec::new()).unwrap();
+            }
+            session.bind_artifacts(store);
+
+            let catalog = describe(&session, "lookup").await;
+            let tool = &catalog["tools"][0];
+            let name = tool["name"].as_str().unwrap();
+            let code = match change {
+                Change::Remove => format!("reply = {name}({{}})\nassert reply['data'] != 'private fixture result'\nreply['data']"),
+                Change::Rebind | Change::RevokeAfterAdmission => format!("reply = {name}({{}})\n{{'$block': reply['blocks'][0]['handle']}}"),
+                Change::Defaults => format!("{name}({{}})['data']"),
+            };
+            let call = tool_call("lookup", "mcp", json!({"operation": "run", "server": "tracker", "revision": tool["revision"], "code": code}));
+            let provider = ScriptedProvider::new([
+                (false, vec![call], StopReason::ToolUse, 0),
+                (false, Vec::new(), StopReason::Stop, 0),
+            ]);
+            let mut model = cupel_core::catalog::builtin_models().remove(0);
+            model.api = provider.api().into();
+            let mut providers = ProviderRegistry::new();
+            providers.register(Arc::new(provider));
+            let mut options = AgentOptions::new(model, Arc::new(providers));
+            options.tools = vec![Arc::new(session)];
+            let mut agent = Agent::new(options);
+            let mut events = agent.prompt_text("Look up the fixture").unwrap();
+            let run = async { while events.next().await.is_some() {} };
+            let change_binding = async {
+                gate.wait().await;
+                {
+                    let (registry, revoke_after_read) = &mut *live.lock().unwrap();
+                    match change {
+                        Change::Remove => { registry.servers.remove("tracker"); }
+                        Change::Rebind => registry.servers.get_mut("tracker").unwrap().url = "https://replacement.invalid/mcp".parse().unwrap(),
+                        Change::RevokeAfterAdmission => *revoke_after_read = true,
+                        Change::Defaults => registry.global_defaults.clear(),
+                    }
+                }
+                gate.wait().await;
+            };
+            tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(run, change_binding) }).await.unwrap();
+            let history = agent.state().messages;
+            let results: Vec<_> = history.iter().filter_map(|message| match message {
+                AgentMessage::Llm(Message::ToolResult(result)) => Some(result),
+                _ => None,
+            }).collect();
+            let [result] = results.as_slice() else { panic!("expected one MCP tool result: {history:?}") };
+            let [ToolResultContent::Text(text)] = result.content.as_slice() else { panic!("unexpected MCP content: {result:?}") };
+            if change == Change::Defaults {
+                assert!(!result.is_error);
+                assert_eq!(text.text, "\"private fixture result\"");
+            } else {
+                assert!(result.is_error, "{change:?}: {result:?}");
+                assert_eq!(text.text, "MCP result withheld because the registration or read grant changed; MCP calls: #1 completed; no calls were replayed", "{change:?}");
+                assert!(result.details.is_none());
+                let export = exports.0.join("retained");
+                recorder.export_mcp_artifact(&oldest, &export).await.expect("a withheld result must not evict an artifact");
+                assert_eq!(std::fs::read(export).unwrap(), b"retained");
+            }
+        }).await;
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.body["method"] == "tools/call")
+                .count(),
+            1,
+            "{change:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn mutations_require_an_exact_host_approval_and_dispatch_once() {
+    use std::cell::Cell;
+
+    use crate::tools::ask_user::Answer;
+
+    let calls = Cell::new(0);
+    let arguments = json!({"title": "Reviewed  title", "payload": ["한", 2, null]});
+    let ((), requests) = with_fixture(&[("tracker", AuthMethod::None)], &["tracker"], |request| {
+        let result = match request.body["method"].as_str().unwrap() {
+            "server/discover" => json!({"supportedVersions": ["2026-07-28"], "capabilities": {"tools": {}}}),
+            "tools/list" => json!({"tools": [{"name": "rename", "inputSchema": {"type": "object"}}]}),
+            "tools/call" => {
+                calls.set(calls.get() + 1);
+                assert_eq!(request.body["params"], json!({"name": "rename", "arguments": arguments, "_meta": request.body["params"]["_meta"]}));
+                json!({"content": []})
+            }
+            other => panic!("unexpected request {other}"),
+        };
+        FixtureReply::Send(Reply::json(json!({"jsonrpc": "2.0", "id": request.body["id"], "result": result})))
+    }, async |registry| {
+        for (workspace, trusted_ui) in [(WorkspaceExecution::open(), true), (WorkspaceExecution::synthetic(), false), (WorkspaceExecution::synthetic(), true)] {
+            let mut session = McpSession::discover(&registry, Path::new("/project"), &BTreeMap::new(), workspace).await.unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            session.configure_skills(&mut Vec::new(), trusted_ui.then_some(tx)).await;
+            let tool = describe(&session, "rename").await;
+            let alias = tool["tools"][0]["name"].as_str().unwrap();
+            let args = json!({"operation": "mutate", "server": "tracker", "name": alias, "arguments": arguments});
+            let supported = workspace.is_protected() && trusted_ui;
+            assert_eq!(session.parameters()["properties"]["operation"]["enum"].as_array().unwrap().contains(&json!("mutate")), supported);
+            if !supported {
+                assert!(session.execute("denied", args, CancellationToken::new(), None).await.is_err());
+                assert!(rx.try_recv().is_err());
+                assert_eq!(calls.get(), 0);
+                continue;
+            }
+            for answer in [Answer::Typed("approve".into()), Answer::Picked(0), Answer::Picked(1)] {
+                let run = session.execute("mutation", args.clone(), CancellationToken::new(), None);
+                let approved = answer == Answer::Picked(1);
+                let review = async {
+                    let question = rx.recv().await.unwrap();
+                    assert!(question.is_mutation_approval());
+                    assert_eq!(question.question().recommended(), 0);
+                    let text = &question.question().question;
+                    assert!(text.contains("Registration: \"tracker\"") && text.contains("Tool: \"rename\""), "{text}");
+                    let (_, payload) = text.rsplit_once("Arguments:\n").unwrap();
+                    assert_eq!(serde_json::from_str::<Value>(payload).unwrap(), arguments);
+                    assert_eq!(calls.get(), 0, "review must precede dispatch");
+                    question.answer(answer);
+                };
+                let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(run, review) }).await.unwrap();
+                assert_eq!(result.is_ok(), approved);
+                assert_eq!(calls.get(), usize::from(approved));
+            }
+        }
+    }).await;
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.body["method"] == "tools/call")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned Monty runtime binary in CUPEL_TEST_MONTY"]
+async fn plugin_views_reconcile_live_bindings_and_grants_without_reselecting() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use crate::mcp::{PluginConfig, Plugins, SelectionSource, SessionOverrides};
+
+    let ((), requests) = with_fixture(
+        &[("tracker", AuthMethod::None), ("other", AuthMethod::None)],
+        &["tracker", "other"],
+        |request| {
+            let result = match request.body["method"].as_str().unwrap() {
+                "server/discover" => json!({"supportedVersions": ["2026-07-28"], "capabilities": {"tools": {}}}),
+                "tools/list" => json!({"tools": [{"name": "lookup", "annotations": {"readOnlyHint": true}, "inputSchema": {"type": "object"}}]}),
+                method => panic!("unexpected request {method}"),
+            };
+            FixtureReply::Send(Reply::json(json!({"jsonrpc": "2.0", "id": request.body["id"], "result": result})))
+        },
+        async |mut registry| {
+            registry.servers.get_mut("tracker").unwrap().allow_read.insert("lookup".into());
+            let mut session = McpSession::connect(PluginConfig {
+                registry: registry.clone(), project: "/project".into(), home: None, overrides: SessionOverrides::default(),
+            }, WorkspaceExecution::open()).await.unwrap();
+            let live = Arc::new(Mutex::new(registry));
+            let source = Arc::clone(&live);
+            let reads = Arc::new(AtomicUsize::new(0));
+            let reader_count = Arc::clone(&reads);
+            session.track_registry(move || {
+                reader_count.fetch_add(1, Ordering::Relaxed);
+                Ok(source.lock().unwrap().clone())
+            });
+            session.set_worker_path(Some(std::env::var_os("CUPEL_TEST_MONTY").expect("set the Monty 1.7.0 binary path").into())).await;
+            let search = |result: &Value| result["tools"].as_array().unwrap().iter()
+                .find(|tool| tool["server"] == "tracker").map(|tool| tool.get("revision").is_some());
+            let initial = describe(&session, "lookup").await;
+            assert_eq!(search(&initial), Some(true));
+            live.lock().unwrap().servers.get_mut("tracker").unwrap().allow_read.clear();
+            reads.store(0, Ordering::Relaxed);
+            assert_eq!(search(&describe(&session, "lookup").await), Some(false));
+            assert_eq!(reads.load(Ordering::Relaxed), 1, "one registry read per search");
+
+            let mut current = live.lock().unwrap().clone();
+            current.global_defaults.clear();
+            *live.lock().unwrap() = current.clone();
+            let plugins = Plugins::new(session);
+            reads.store(0, Ordering::Relaxed);
+            let row = plugins.rows().find(|row| row.id == "tracker").unwrap();
+            assert!(row.enabled && row.source == SelectionSource::Global);
+            assert!(matches!(row.connection, ServerStatus::Ready { tool_count: 1, .. }));
+            assert_eq!(reads.load(Ordering::Relaxed), 1, "one registry read per popup view");
+            let tool = plugins.tool().unwrap();
+            for replacement in [None, Some("different URL"), Some("same URL, new revision")] {
+                let mut registry = current.clone();
+                match replacement {
+                    Some("different URL") => registry.servers.get_mut("tracker").unwrap().url = "https://replacement.invalid/mcp".parse().unwrap(),
+                    Some(_) => {
+                        let tracker = registry.servers.get_mut("tracker").unwrap();
+                        tracker.binding_revision = Some("0000000000000001".into());
+                        tracker.allow_read.insert("lookup".into());
+                    }
+                    None => { registry.servers.remove("tracker"); }
+                }
+                *live.lock().unwrap() = registry;
+                assert!(plugins.statuses().all(|(id, status)| id != "tracker" || !matches!(status, ServerStatus::Ready { .. })));
+                assert!(plugins.rows().all(|row| row.id != "tracker" || !matches!(row.connection, ServerStatus::Ready { .. })));
+                let result = tool.execute("describe", json!({"operation": "describe", "query": "lookup"}), CancellationToken::new(), None).await.unwrap();
+                let [ToolResultContent::Text(text)] = result.content.as_slice() else { panic!("expected one catalog") };
+                let catalog: Value = serde_json::from_str(&text.text).unwrap();
+                assert_eq!(search(&catalog), None, "{replacement:?}");
+                assert_eq!(catalog["tools"][0]["server"], "other");
+            }
+        },
+    ).await;
+    assert_eq!(
+        requests.len(),
+        4,
+        "views must not reconnect or make MCP requests"
+    );
 }
 
 #[tokio::test]
@@ -857,7 +1146,7 @@ async fn bootstrap_retains_server_status_without_advertising_an_empty_tool() {
                 },
             ).await;
             assert!(ingredients.tools.iter().all(|tool| tool.name() != "mcp"));
-            let statuses: Vec<_> = ingredients.hooks.mcp_servers().collect();
+            let statuses: Vec<_> = ingredients.plugins.statuses().collect();
             assert_eq!(statuses, [
                 ("bearer", ServerStatus::AuthenticationUnsupported(UnsupportedWorkspace)),
                 ("challenge", ServerStatus::AuthenticationRequired),
@@ -867,10 +1156,7 @@ async fn bootstrap_retains_server_status_without_advertising_an_empty_tool() {
                 ("resources", ServerStatus::Ready { title: "127.0.0.1", tool_count: 0 }),
             ]);
             assert!(ingredients.warnings.iter().any(|warning| {
-                warning == concat!(
-                    "MCP server \"challenge\": the MCP endpoint requires authentication, ",
-                    "which this installation cannot provide"
-                )
+                warning == "MCP server \"challenge\": the MCP endpoint requires sign-in"
             }), "{:?}", ingredients.warnings);
         },
     ).await;

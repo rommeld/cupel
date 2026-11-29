@@ -139,6 +139,7 @@ mod tests {
             warnings: Vec::new(),
             context_files: Vec::new(),
             skills: Vec::new(),
+            plugins: cupel_coding_agent::mcp::Plugins::default(),
             base_system_prompt: String::new(),
         };
         if pipe_mode == "startup" {

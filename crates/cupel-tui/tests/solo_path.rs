@@ -201,6 +201,7 @@ finally:
             warnings: Vec::new(),
             context_files,
             skills: Vec::new(),
+            plugins: cupel_coding_agent::mcp::Plugins::default(),
             base_system_prompt: base,
         };
         (

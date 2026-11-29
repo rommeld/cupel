@@ -38,6 +38,8 @@ pub(super) enum RunError {
     CallLimit,
     #[error("MCP script requested a host operation that is not permitted")]
     Denied,
+    #[error("MCP result withheld because the registration or read grant changed")]
+    ResultWithheld,
     #[error("MCP function requires one JSON object argument")]
     Arguments,
     #[error("MCP value does not fit the JSON value budget")]
@@ -79,6 +81,7 @@ pub(super) fn installed_path() -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
+#[derive(Clone)]
 pub(super) struct VerifiedWorker(PathBuf);
 
 impl VerifiedWorker {

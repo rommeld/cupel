@@ -27,6 +27,7 @@ pub mod fuzzy;
 pub mod input;
 pub mod login;
 pub mod markdown;
+mod plugins;
 pub mod project_trust;
 pub mod sessions;
 mod terminal_text;
@@ -178,6 +179,7 @@ fn drain_terminal_events(
     while pending_event.is_none()
         && sessions.active == start_active
         && sessions.active().usage_popup.is_some() == start_usage_open
+        && sessions.active().plugin_popup().is_none()
         && !sessions.active().has_pending_loop_action()
     {
         match terminal_events.try_recv() {
@@ -284,6 +286,7 @@ async fn event_loop(
         // Keys only reach the session on screen, so the requests below always come
         // from there.
         let app = sessions.active_mut();
+        app.apply_pending_plugin().await;
 
         // Ctrl+O queued a copy, emit it as OSC 52 the "set clipboard"
         // escape sequence straight to stdout. It paints nothing, so

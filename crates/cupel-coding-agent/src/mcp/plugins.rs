@@ -1,0 +1,674 @@
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use thiserror::Error;
+use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value};
+
+use cupel_agent::types::AgentTool;
+
+use crate::mcp::{AccountAction, AccountError, SkillPolicy, account};
+use crate::mcp::{
+    AuthMethod, LoadError, McpSession, PluginConfig, Registry, SelectionSource, Server,
+    ServerStatus, SessionOverride,
+};
+use crate::session::SessionRecorder;
+use crate::skills::Skill;
+
+#[derive(Debug, Default, Clone)]
+pub struct SessionOverrides(BTreeMap<String, (Server, SessionOverride)>);
+
+impl SessionOverrides {
+    pub(super) fn retain_matching_bindings(&mut self, registry: &Registry) {
+        self.0.retain(|id, (binding, _)| {
+            registry
+                .servers
+                .get(id)
+                .is_some_and(|server| binding.same_binding(server))
+        });
+    }
+
+    pub(super) fn for_registry(&self, registry: &Registry) -> BTreeMap<String, SessionOverride> {
+        self.0
+            .iter()
+            .filter_map(|(id, (binding, choice))| {
+                let server = registry.servers.get(id)?;
+                binding.same_binding(server).then(|| (id.clone(), *choice))
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginChange {
+    Session(Option<SessionOverride>),
+    Project(Option<SessionOverride>),
+    Global(bool),
+}
+
+#[derive(Debug)]
+pub enum PluginEdit {
+    Selection(PluginChange),
+    Register(Server),
+    Edit(Server),
+    Remove,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountStatus {
+    Anonymous,
+    SignedIn,
+    SignInRequired,
+    Unsupported,
+}
+
+pub struct PluginRow<'a> {
+    pub id: &'a str,
+    pub server: &'a Server,
+    pub enabled: bool,
+    pub source: SelectionSource,
+    pub connection: ServerStatus<'a>,
+    pub account: AccountStatus,
+}
+
+#[derive(Debug, Error)]
+pub enum PluginEditError {
+    #[error("MCP configuration is unavailable; fix config.toml and reload")]
+    Unavailable,
+    #[error("use 1–64 ASCII letters, digits, hyphens, or underscores for the registration ID")]
+    InvalidId,
+    #[error("a registration already uses this ID")]
+    DuplicateId,
+    #[error("invalid MCP endpoint: {0}")]
+    InvalidEndpoint(&'static str),
+    #[error("could not generate an MCP binding revision")]
+    BindingRevision,
+    #[error("the registration or selected default changed; reload and review it again")]
+    Stale,
+    #[error("the project directory cannot be represented as a TOML key")]
+    ProjectKey,
+    #[error("could not edit {path}: {source}", path = .path.display())]
+    Write { path: PathBuf, source: io::Error },
+    #[error("could not update the MCP registry without changing its structure")]
+    Document,
+    #[error("the MCP configuration editor did not finish")]
+    Interrupted(#[source] tokio::task::JoinError),
+    #[error(transparent)]
+    Load(#[from] LoadError),
+}
+
+#[derive(Default, Clone)]
+pub struct Plugins(Option<Arc<McpSession>>);
+
+pub struct PluginView<'a> {
+    config: Option<&'a PluginConfig>,
+    statuses: Vec<(&'a str, ServerStatus<'a>)>,
+}
+
+impl<'a> PluginView<'a> {
+    pub fn statuses(&self) -> impl Iterator<Item = (&'a str, ServerStatus<'a>)> + '_ {
+        self.statuses.iter().copied()
+    }
+
+    pub fn rows(&self) -> impl Iterator<Item = PluginRow<'a>> + '_ {
+        plugin_rows(self.config, self.statuses())
+    }
+}
+
+impl Plugins {
+    pub(crate) fn new(session: McpSession) -> Self {
+        Self(Some(Arc::new(session)))
+    }
+
+    #[must_use]
+    pub fn project(&self) -> Option<&Path> {
+        self.config().map(|config| config.project.as_path())
+    }
+
+    #[must_use]
+    pub fn can_manage_accounts(&self) -> bool {
+        self.0.as_ref().is_some_and(|session| {
+            session.trusted_accounts() && self.config().is_some_and(|config| config.home.is_some())
+        })
+    }
+
+    pub async fn manage_account(
+        &self,
+        id: &str,
+        action: AccountAction,
+        open_browser: fn(&str),
+    ) -> Result<&'static str, AccountError> {
+        let session = self.0.as_ref().ok_or(AccountError::Unavailable)?;
+        session
+            .workspace()
+            .credential_access()
+            .map_err(crate::auth::mcp::AuthError::from)?;
+        if !self.can_manage_accounts() {
+            return Err(AccountError::Unavailable);
+        }
+        let config = self.config().ok_or(AccountError::Unavailable)?;
+        let home = config.home.as_deref().ok_or(AccountError::Unavailable)?;
+        let server = config
+            .registry
+            .servers
+            .get(id)
+            .ok_or(AccountError::Changed)?;
+        if matches!(action, AccountAction::SignIn) {
+            account::sign_in(home, session.workspace(), id, server, open_browser).await
+        } else {
+            account::edit(home, session.workspace(), id, server, action).await
+        }
+    }
+
+    pub async fn after_account_change(
+        &self,
+        id: &str,
+        skills: &mut Vec<Skill>,
+        recorder: &SessionRecorder,
+    ) -> Self {
+        let Some(config) = self.config() else {
+            return self.clone();
+        };
+        self.reconfigure(config.clone(), skills, recorder, Some(id))
+            .await
+            .0
+    }
+
+    pub fn statuses(&self) -> impl Iterator<Item = (&str, ServerStatus<'_>)> + '_ {
+        self.0.iter().flat_map(|session| session.statuses())
+    }
+
+    pub fn rows(&self) -> impl Iterator<Item = PluginRow<'_>> + '_ {
+        plugin_rows(self.config(), self.statuses())
+    }
+
+    #[must_use]
+    pub fn view(&self) -> PluginView<'_> {
+        PluginView {
+            config: self.config(),
+            statuses: self.statuses().collect(),
+        }
+    }
+
+    #[must_use]
+    pub fn preview(&self, id: &str, change: PluginChange) -> Option<(bool, SelectionSource)> {
+        self.config()?
+            .changed(id, change)
+            .ok()
+            .map(|config| config.selection(id))
+    }
+
+    #[must_use]
+    pub fn tool(&self) -> Option<Arc<dyn AgentTool>> {
+        let session = self.0.as_ref().filter(|session| session.has_tools())?;
+        Some(Arc::clone(session) as Arc<dyn AgentTool>)
+    }
+
+    pub(crate) fn bind(&self, recorder: &SessionRecorder) {
+        if let Some(session) = &self.0 {
+            session.bind_artifacts(recorder.mcp_artifacts());
+            session.bind_skill_policy(recorder.remote_skill_policy());
+        }
+    }
+
+    pub(crate) fn skill_policy(&self) -> Option<Arc<SkillPolicy>> {
+        self.0.as_ref().map(|session| session.skill_policy())
+    }
+
+    pub async fn apply(
+        &self,
+        id: String,
+        edit: PluginEdit,
+        skills: &mut Vec<Skill>,
+        recorder: &SessionRecorder,
+    ) -> Result<(Self, SessionOverrides, Vec<String>), PluginEditError> {
+        let config = self.config().ok_or(PluginEditError::Unavailable)?.clone();
+        let next = tokio::task::spawn_blocking(move || config.apply(&id, edit))
+            .await
+            .map_err(PluginEditError::Interrupted)??;
+        Ok(self.apply_accepted(next, skills, recorder).await)
+    }
+
+    pub(super) async fn apply_accepted(
+        &self,
+        next: PluginConfig,
+        skills: &mut Vec<Skill>,
+        recorder: &SessionRecorder,
+    ) -> (Self, SessionOverrides, Vec<String>) {
+        self.reconfigure(next, skills, recorder, None).await
+    }
+
+    async fn reconfigure(
+        &self,
+        next: PluginConfig,
+        skills: &mut Vec<Skill>,
+        recorder: &SessionRecorder,
+        reconnect_account: Option<&str>,
+    ) -> (Self, SessionOverrides, Vec<String>) {
+        let overrides = next.overrides.clone();
+        let Some(session) = &self.0 else {
+            return (
+                Self::default(),
+                overrides,
+                vec![PluginEditError::Unavailable.to_string()],
+            );
+        };
+        match session.reconfigure(next, skills, reconnect_account).await {
+            Ok(session) => {
+                let warnings = session.warnings().collect();
+                let plugins = Self::new(session);
+                plugins.bind(recorder);
+                (plugins, overrides, warnings)
+            }
+            Err(error) => (Self::default(), overrides, vec![error.to_string()]),
+        }
+    }
+
+    fn config(&self) -> Option<&PluginConfig> {
+        self.0.as_ref()?.config()
+    }
+}
+
+fn plugin_rows<'a>(
+    config: Option<&'a PluginConfig>,
+    statuses: impl Iterator<Item = (&'a str, ServerStatus<'a>)>,
+) -> impl Iterator<Item = PluginRow<'a>> {
+    let overrides = config.map(|config| config.overrides.for_registry(&config.registry));
+    statuses.filter_map(move |(id, connection)| {
+        let config = config?;
+        let server = config.registry.servers.get(id)?;
+        let (enabled, source) = config
+            .registry
+            .selection(id, &config.project, overrides.as_ref()?);
+        let account = match (server.auth(), connection) {
+            (_, ServerStatus::AuthenticationRequired) => AccountStatus::SignInRequired,
+            (AuthMethod::None, _) => AccountStatus::Anonymous,
+            (_, ServerStatus::Ready { .. }) => AccountStatus::SignedIn,
+            (_, ServerStatus::AuthenticationUnsupported(_)) => AccountStatus::Unsupported,
+            (_, _) => AccountStatus::SignInRequired,
+        };
+        Some(PluginRow {
+            id,
+            server,
+            enabled,
+            source,
+            connection,
+            account,
+        })
+    })
+}
+
+impl PluginConfig {
+    fn selection(&self, id: &str) -> (bool, SelectionSource) {
+        let overrides = self.overrides.for_registry(&self.registry);
+        self.registry.selection(id, &self.project, &overrides)
+    }
+
+    pub(super) fn changed(&self, id: &str, change: PluginChange) -> Result<Self, PluginEditError> {
+        let binding = self
+            .registry
+            .servers
+            .get(id)
+            .ok_or(PluginEditError::Stale)?;
+        let mut next = self.clone();
+        match change {
+            PluginChange::Session(choice) => {
+                next.overrides.0.remove(id);
+                if let Some(choice) = choice {
+                    next.overrides
+                        .0
+                        .insert(id.to_owned(), (binding.clone(), choice));
+                }
+            }
+            PluginChange::Project(choice) => {
+                let project = self.project.to_str().ok_or(PluginEditError::ProjectKey)?;
+                let defaults = next
+                    .registry
+                    .project_defaults
+                    .entry(project.to_owned())
+                    .or_default();
+                set_member(
+                    &mut defaults.enable,
+                    id,
+                    choice == Some(SessionOverride::On),
+                );
+                set_member(
+                    &mut defaults.disable,
+                    id,
+                    choice == Some(SessionOverride::Off),
+                );
+            }
+            PluginChange::Global(on) => set_member(&mut next.registry.global_defaults, id, on),
+        }
+        Ok(next)
+    }
+
+    fn default_at_scope(&self, id: &str, change: PluginChange) -> Option<SessionOverride> {
+        match change {
+            PluginChange::Session(_) => None,
+            PluginChange::Global(_) => Some(if self.registry.global_defaults.contains(id) {
+                SessionOverride::On
+            } else {
+                SessionOverride::Off
+            }),
+            PluginChange::Project(_) => self
+                .registry
+                .project_defaults
+                .get(self.project.to_str()?)?
+                .choice(id),
+        }
+    }
+
+    fn apply(&self, id: &str, edit: PluginEdit) -> Result<Self, PluginEditError> {
+        let home = self.home.as_deref().ok_or(PluginEditError::Unavailable)?;
+        let path = home.join("config.toml");
+        if matches!(edit, PluginEdit::Register(_)) {
+            validate_id(id)?;
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                builder.mode(0o700);
+            }
+            builder
+                .create(home)
+                .map_err(|source| PluginEditError::Write {
+                    path: home.to_owned(),
+                    source,
+                })?;
+        }
+        let _lock = if matches!(edit, PluginEdit::Selection(PluginChange::Session(_))) {
+            None
+        } else {
+            let lock_path = home.join("config.lock");
+            let write_error = |source| PluginEditError::Write {
+                path: lock_path.clone(),
+                source,
+            };
+            let lock = open_lock(&lock_path).map_err(write_error)?;
+            lock.lock().map_err(write_error)?;
+            Some(lock)
+        };
+        let (content, registry) = Registry::read(&path)?;
+        if matches!(edit, PluginEdit::Register(_)) && registry.servers.contains_key(id) {
+            return Err(PluginEditError::DuplicateId);
+        }
+        let current = Self {
+            registry,
+            ..self.clone()
+        };
+        if self.registry.servers.get(id) != current.registry.servers.get(id) {
+            return Err(PluginEditError::Stale);
+        }
+        let (mut preview, document) = if let PluginEdit::Selection(change) = edit {
+            self.apply_selection(&current, id, change, &content)?
+        } else {
+            let mut preview = self.clone();
+            let document = preview.edit_registration(id, edit, &content)?;
+            (preview, document)
+        };
+        if let Some(document) = document {
+            let content = document.to_string();
+            let written = Registry::parse(&content).map_err(|source| LoadError::Invalid {
+                path: path.clone(),
+                source,
+            })?;
+            if written.servers.get(id) != preview.registry.servers.get(id) {
+                return Err(PluginEditError::Document);
+            }
+            replace(&path, &content).map_err(|source| PluginEditError::Write { path, source })?;
+        }
+        preview.registry.servers.retain(|key, server| {
+            key == id
+                || current
+                    .registry
+                    .servers
+                    .get(key)
+                    .is_some_and(|current| current.same_binding(server))
+        });
+        preview
+            .overrides
+            .retain_matching_bindings(&preview.registry);
+        Ok(preview)
+    }
+
+    fn apply_selection(
+        &self,
+        current: &Self,
+        id: &str,
+        change: PluginChange,
+        content: &str,
+    ) -> Result<(Self, Option<DocumentMut>), PluginEditError> {
+        let preview = self.changed(id, change)?;
+        let before = current.default_at_scope(id, change);
+        if self.default_at_scope(id, change) != before {
+            return Err(PluginEditError::Stale);
+        }
+        let next = current.changed(id, change)?;
+        if next.selection(id) != preview.selection(id) {
+            return Err(PluginEditError::Stale);
+        }
+        if next.default_at_scope(id, change) == before {
+            return Ok((preview, None));
+        }
+        let mut document = parse_document(content)?;
+        edit_default(&mut document, &self.project, id, change)?;
+        Ok((preview, Some(document)))
+    }
+
+    fn edit_registration(
+        &mut self,
+        id: &str,
+        edit: PluginEdit,
+        content: &str,
+    ) -> Result<Option<DocumentMut>, PluginEditError> {
+        let original = self.registry.servers.get(id);
+        let registering = matches!(edit, PluginEdit::Register(_));
+        match edit {
+            PluginEdit::Register(mut server) | PluginEdit::Edit(mut server) => {
+                if !registering {
+                    let original = original.ok_or(PluginEditError::Stale)?;
+                    if server.same_destination(original) {
+                        return Ok(None);
+                    }
+                }
+                server.allow_read.clear();
+                let nonce = getrandom::u64().map_err(|_random| PluginEditError::BindingRevision)?;
+                let revision = format!("{nonce:016x}");
+                let mut document = parse_document(content)?;
+                let mcp = table(document.as_table_mut(), "mcp")?;
+                let registration = table(table(mcp, "servers")?, id)?;
+                set_string(registration, "url", server.url().as_str());
+                set_string(registration, "auth", server.auth().as_str());
+                set_string(registration, "binding_revision", &revision);
+                registration.remove("allow_read");
+                registration.remove("oauth");
+                server.binding_revision = Some(revision);
+                if registering {
+                    self.clear_references(id);
+                }
+                self.registry.servers.insert(id.to_owned(), server);
+                Ok(Some(document))
+            }
+            PluginEdit::Remove => {
+                if original.is_none() {
+                    return Err(PluginEditError::Stale);
+                }
+                let mut document = parse_document(content)?;
+                remove_registration(&mut document, id)?;
+                self.registry.servers.remove(id);
+                self.clear_references(id);
+                Ok(Some(document))
+            }
+            PluginEdit::Selection(_) => Err(PluginEditError::Document),
+        }
+    }
+
+    fn clear_references(&mut self, id: &str) {
+        self.overrides.0.remove(id);
+        self.registry.global_defaults.remove(id);
+        for defaults in self.registry.project_defaults.values_mut() {
+            defaults.enable.remove(id);
+            defaults.disable.remove(id);
+        }
+    }
+}
+
+fn validate_id(id: &str) -> Result<(), PluginEditError> {
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .bytes()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_'))
+    {
+        return Err(PluginEditError::InvalidId);
+    }
+    Ok(())
+}
+
+fn parse_document(content: &str) -> Result<DocumentMut, PluginEditError> {
+    content.parse().map_err(|_parse| PluginEditError::Document)
+}
+
+fn set_string(table: &mut dyn TableLike, key: &str, text: &str) {
+    let mut value = Value::from(text);
+    if let Some(previous) = table.get(key).and_then(Item::as_value) {
+        *value.decor_mut() = previous.decor().clone();
+    }
+    table.insert(key, Item::Value(value));
+}
+
+fn remove_registration(document: &mut DocumentMut, id: &str) -> Result<(), PluginEditError> {
+    let mcp = table(document.as_table_mut(), "mcp")?;
+    table(mcp, "servers")?.remove(id);
+    edit_array(mcp, "default", id, false)?;
+    if let Some(projects) = mcp.get_mut("projects").and_then(Item::as_table_like_mut) {
+        let keys: Vec<_> = projects.iter().map(|(key, _)| key.to_owned()).collect();
+        for key in keys {
+            let defaults = table(projects, &key)?;
+            edit_array(defaults, "enable", id, false)?;
+            edit_array(defaults, "disable", id, false)?;
+        }
+    }
+    Ok(())
+}
+
+fn set_member(set: &mut std::collections::BTreeSet<String>, id: &str, present: bool) {
+    if present {
+        set.insert(id.to_owned());
+    } else {
+        set.remove(id);
+    }
+}
+
+fn edit_default(
+    document: &mut DocumentMut,
+    project: &Path,
+    id: &str,
+    change: PluginChange,
+) -> Result<(), PluginEditError> {
+    let mcp = table(document.as_table_mut(), "mcp")?;
+    match change {
+        PluginChange::Global(on) => edit_array(mcp, "default", id, on),
+        PluginChange::Project(choice) => {
+            let key = project.to_str().ok_or(PluginEditError::ProjectKey)?;
+            let defaults = table(table(mcp, "projects")?, key)?;
+            edit_array(defaults, "enable", id, choice == Some(SessionOverride::On))?;
+            edit_array(
+                defaults,
+                "disable",
+                id,
+                choice == Some(SessionOverride::Off),
+            )
+        }
+        PluginChange::Session(_) => Ok(()),
+    }
+}
+
+fn table<'a>(
+    parent: &'a mut dyn TableLike,
+    key: &str,
+) -> Result<&'a mut dyn TableLike, PluginEditError> {
+    if !parent.contains_key(key) {
+        let mut child = Table::new();
+        child.set_implicit(true);
+        parent.insert(key, Item::Table(child));
+    }
+    parent
+        .get_mut(key)
+        .and_then(Item::as_table_like_mut)
+        .ok_or(PluginEditError::Document)
+}
+
+fn edit_array(
+    table: &mut dyn TableLike,
+    key: &str,
+    id: &str,
+    present: bool,
+) -> Result<(), PluginEditError> {
+    if !present && !table.contains_key(key) {
+        return Ok(());
+    }
+    let array = table
+        .entry(key)
+        .or_insert_with(|| Item::Value(Value::Array(Array::new())))
+        .as_array_mut()
+        .ok_or(PluginEditError::Document)?;
+    if present {
+        if !array.iter().any(|value| value.as_str() == Some(id)) {
+            array.push(id);
+        }
+    } else {
+        for index in (0..array.len()).rev() {
+            if array.get(index).and_then(Value::as_str) == Some(id) {
+                array.remove(index);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn open_lock(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600).custom_flags(
+            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK)
+                .bits()
+                .cast_signed(),
+        );
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("config lock is not a regular file"));
+    }
+    Ok(file)
+}
+
+fn replace(path: &Path, content: &str) -> io::Result<()> {
+    let nonce = getrandom::u64()
+        .map_err(|_random| io::Error::other("cannot name temporary config file"))?;
+    let temp = path.with_file_name(format!(".config-{nonce:016x}.tmp"));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temp)?;
+    let saved = file
+        .write_all(content.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    let saved = saved.and_then(|()| fs::rename(&temp, path));
+    if saved.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    saved
+}

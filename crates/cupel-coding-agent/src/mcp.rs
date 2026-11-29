@@ -7,11 +7,13 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 use thiserror::Error;
 
+mod account;
 mod artifacts;
 mod catalog;
 mod dispatch;
 mod http;
 mod outcomes;
+mod plugins;
 mod session;
 mod skills;
 mod worker;
@@ -19,8 +21,13 @@ mod worker;
 #[cfg(test)]
 mod tests;
 
+pub use account::{AccountAction, AccountError};
 pub use artifacts::ArtifactExportError;
 pub(crate) use artifacts::ArtifactStore;
+pub use plugins::{
+    AccountStatus, PluginChange, PluginEdit, PluginEditError, PluginRow, PluginView, Plugins,
+    SessionOverrides,
+};
 pub use session::ServerStatus;
 pub(crate) use session::{McpSession, StartupError};
 pub(crate) use skills::{SkillPolicy, is_remote_skill_result};
@@ -37,14 +44,40 @@ pub enum AuthMethod {
     AuthorizationApiKey,
 }
 
+impl AuthMethod {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::OAuth => "oauth",
+            Self::Bearer => "bearer",
+            Self::XApiKey => "x-api-key",
+            Self::AuthorizationApiKey => "authorization-apikey",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Server {
     url: Url,
     auth: AuthMethod,
     allow_read: BTreeSet<String>,
+    binding_revision: Option<String>,
+    oauth: Option<Box<OAuthSettings>>,
 }
 
 impl Server {
+    pub fn registration(url: &str, auth: AuthMethod) -> Result<Self, PluginEditError> {
+        let url = parse_endpoint(url).map_err(PluginEditError::InvalidEndpoint)?;
+        Ok(Self {
+            url,
+            auth,
+            allow_read: BTreeSet::new(),
+            binding_revision: None,
+            oauth: None,
+        })
+    }
+
     #[must_use]
     pub fn url(&self) -> &Url {
         &self.url
@@ -53,6 +86,16 @@ impl Server {
     #[must_use]
     pub fn auth(&self) -> AuthMethod {
         self.auth
+    }
+
+    fn same_binding(&self, other: &Self) -> bool {
+        self.binding_revision == other.binding_revision
+            && self.same_destination(other)
+            && self.oauth == other.oauth
+    }
+
+    pub(super) fn same_destination(&self, other: &Self) -> bool {
+        self.url == other.url && self.auth == other.auth
     }
 }
 
@@ -104,6 +147,8 @@ pub enum ConfigError {
     UnsupportedMcpTable { table: &'static str },
     #[error("invalid endpoint for MCP server {id:?}: {reason}")]
     InvalidEndpoint { id: String, reason: &'static str },
+    #[error("invalid binding revision for MCP server {id:?}")]
+    InvalidBindingRevision { id: String },
     #[error("unknown MCP registration in {scope}")]
     UnknownServer { scope: &'static str },
     #[error("MCP project key {project:?} must use the exact canonical session directory")]
@@ -112,11 +157,19 @@ pub enum ConfigError {
     ConflictingProjectDefaults { project: String, id: String },
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Registry {
     servers: BTreeMap<String, Server>,
     global_defaults: BTreeSet<String>,
     project_defaults: BTreeMap<String, ProjectDefaults>,
+}
+
+#[derive(Clone)]
+struct PluginConfig {
+    registry: Registry,
+    project: PathBuf,
+    home: Option<PathBuf>,
+    overrides: SessionOverrides,
 }
 
 #[derive(Deserialize)]
@@ -142,11 +195,22 @@ struct RegistryConfig {
 struct ServerConfig {
     url: String,
     auth: AuthMethod,
+    binding_revision: Option<String>,
+    oauth: Option<Box<OAuthSettings>>,
     #[serde(default)]
     allow_read: BTreeSet<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct OAuthSettings {
+    issuer: String,
+    client_id: String,
+    #[serde(default)]
+    scopes: BTreeSet<String>,
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct ProjectDefaults {
     enable: BTreeSet<String>,
@@ -159,12 +223,25 @@ impl Registry {
             return Ok(Self::default());
         };
         let path = home.join("config.toml");
-        let content = match std::fs::read_to_string(&path) {
+        Self::read(&path).map(|(_, registry)| registry)
+    }
+
+    fn read(path: &Path) -> Result<(String, Self), LoadError> {
+        let content = match std::fs::read_to_string(path) {
             Ok(content) => content,
-            Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(source) => return Err(LoadError::Read { path, source }),
+            Err(source) if source.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(source) => {
+                return Err(LoadError::Read {
+                    path: path.to_owned(),
+                    source,
+                });
+            }
         };
-        Self::parse(&content).map_err(|source| LoadError::Invalid { path, source })
+        let registry = Self::parse(&content).map_err(|source| LoadError::Invalid {
+            path: path.to_owned(),
+            source,
+        })?;
+        Ok((content, registry))
     }
 
     pub fn resolve<'registry>(
@@ -173,22 +250,9 @@ impl Registry {
         session: &BTreeMap<String, SessionOverride>,
     ) -> Result<Vec<Selection<'registry>>, ConfigError> {
         self.validate_ids(session.keys(), "session overrides")?;
-        let project = canonical_project
-            .to_str()
-            .and_then(|key| self.project_defaults.get(key));
         let mut selections = Vec::with_capacity(self.servers.len());
         for (id, server) in &self.servers {
-            let (enabled, source) = if let Some(selection) = session.get(id) {
-                (*selection == SessionOverride::On, SelectionSource::Session)
-            } else if project.is_some_and(|defaults| defaults.enable.contains(id)) {
-                (true, SelectionSource::Project)
-            } else if project.is_some_and(|defaults| defaults.disable.contains(id)) {
-                (false, SelectionSource::Project)
-            } else if self.global_defaults.contains(id) {
-                (true, SelectionSource::Global)
-            } else {
-                (false, SelectionSource::DefaultOff)
-            };
+            let (enabled, source) = self.selection(id, canonical_project, session);
             selections.push(Selection {
                 id,
                 server,
@@ -197,6 +261,27 @@ impl Registry {
             });
         }
         Ok(selections)
+    }
+
+    fn selection(
+        &self,
+        id: &str,
+        project: &Path,
+        session: &BTreeMap<String, SessionOverride>,
+    ) -> (bool, SelectionSource) {
+        let project_choice = project
+            .to_str()
+            .and_then(|key| self.project_defaults.get(key))
+            .and_then(|defaults| defaults.choice(id));
+        if let Some(choice) = session.get(id) {
+            (*choice == SessionOverride::On, SelectionSource::Session)
+        } else if let Some(choice) = project_choice {
+            (choice == SessionOverride::On, SelectionSource::Project)
+        } else if self.global_defaults.contains(id) {
+            (true, SelectionSource::Global)
+        } else {
+            (false, SelectionSource::DefaultOff)
+        }
     }
 
     fn parse(content: &str) -> Result<Self, ConfigError> {
@@ -232,12 +317,22 @@ impl Registry {
                 Ok(url) => url,
                 Err(reason) => return Err(ConfigError::InvalidEndpoint { id, reason }),
             };
+            if server.binding_revision.as_ref().is_some_and(|revision| {
+                revision.len() != 16
+                    || !revision
+                        .bytes()
+                        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            }) {
+                return Err(ConfigError::InvalidBindingRevision { id });
+            }
             registry.servers.insert(
                 id,
                 Server {
                     url,
                     auth: server.auth,
                     allow_read: server.allow_read,
+                    binding_revision: server.binding_revision,
+                    oauth: server.oauth,
                 },
             );
         }
@@ -268,6 +363,18 @@ impl Registry {
             return Err(ConfigError::UnknownServer { scope });
         }
         Ok(())
+    }
+}
+
+impl ProjectDefaults {
+    fn choice(&self, id: &str) -> Option<SessionOverride> {
+        if self.enable.contains(id) {
+            Some(SessionOverride::On)
+        } else if self.disable.contains(id) {
+            Some(SessionOverride::Off)
+        } else {
+            None
+        }
     }
 }
 

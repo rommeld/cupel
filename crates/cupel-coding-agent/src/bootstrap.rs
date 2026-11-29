@@ -19,7 +19,7 @@ use crate::guard::BashGuard;
 use crate::instruction_cache::InstructionCache;
 use crate::jobs::Jobs;
 use crate::loop_killer::LoopKiller;
-use crate::mcp::{McpSession, ServerStatus, StartupError};
+use crate::mcp::{McpSession, Plugins, SessionOverrides, SkillPolicy, StartupError};
 use crate::search::GrepSearch;
 use crate::settings::Settings;
 use crate::skills::{self, Skill};
@@ -61,6 +61,7 @@ pub struct Ingredients {
     pub warnings: Vec<String>,
     pub questions: Option<QuestionReceiver>,
     pub workspace_execution: WorkspaceExecution,
+    pub plugins: Plugins,
     instructions: Arc<Mutex<InstructionCache>>,
 }
 
@@ -99,10 +100,8 @@ impl Ingredients {
             }
         }
         self.hooks.undo = Some(undo);
-        if let Some(mcp) = &self.hooks.mcp {
-            mcp.bind_artifacts(recorder.mcp_artifacts());
-            mcp.bind_skill_policy(recorder.remote_skill_policy());
-        }
+        self.hooks.skill_policy = Some(recorder.remote_skill_policy());
+        self.plugins.bind(recorder);
     }
 }
 
@@ -115,9 +114,26 @@ pub async fn load(
     registry: &cupel_core::provider::Registry,
     frontend: Frontend,
 ) -> Ingredients {
+    load_with_plugin_overrides(
+        cwd,
+        home,
+        registry,
+        frontend,
+        &mut SessionOverrides::default(),
+    )
+    .await
+}
+
+pub async fn load_with_plugin_overrides(
+    cwd: &Path,
+    home: Option<PathBuf>,
+    registry: &cupel_core::provider::Registry,
+    frontend: Frontend,
+    overrides: &mut SessionOverrides,
+) -> Ingredients {
     let home = home.as_deref();
     load_with_mcp(cwd, home, registry, frontend, async |workspace| {
-        McpSession::load(home, cwd, workspace).await
+        McpSession::load(home, cwd, overrides, workspace).await
     })
     .await
 }
@@ -164,25 +180,32 @@ pub(crate) async fn load_with_mcp(
         Frontend::Tui => Some(AskUserTool::new()),
         Frontend::Plain => None,
     };
-    match mcp {
+    let plugins = match mcp {
         Ok(mut mcp) => {
             warnings.extend(mcp.warnings());
-            mcp.configure_skills(&mut skills, ask_user.as_ref().map(|(ask, _)| ask.sender()));
-            let mcp = Arc::new(mcp);
-            if mcp.has_tools() {
-                let tool = Arc::clone(&mcp);
-                tools.push(tool);
-            }
-            hooks.mcp = Some(mcp);
+            mcp.configure_skills(&mut skills, ask_user.as_ref().map(|(ask, _)| ask.sender()))
+                .await;
+            Plugins::new(mcp)
         }
-        Err(error) => warnings.push(error.to_string()),
+        Err(error) => {
+            warnings.push(error.to_string());
+            Plugins::default()
+        }
+    };
+    hooks.skill_policy = plugins.skill_policy();
+    if let Some(tool) = plugins.tool() {
+        tools.push(tool);
     }
     let questions = ask_user.map(|(tool, questions)| {
         tools.push(Arc::new(tool));
         questions
     });
     // Full descriptions travel in the tool schemas.
-    let tool_names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
+    let tool_names: Vec<&str> = tools
+        .iter()
+        .map(|tool| tool.name())
+        .filter(|name| *name != "mcp")
+        .collect();
 
     Ingredients {
         base_system_prompt: system_prompt::build_system_prompt(cwd, &tool_names, &context_files),
@@ -196,6 +219,7 @@ pub(crate) async fn load_with_mcp(
         warnings,
         questions,
         workspace_execution,
+        plugins,
         instructions,
     }
 }
@@ -230,7 +254,7 @@ pub struct SessionHooks {
     home: Option<PathBuf>,
     http: reqwest::Client,
     undo: Option<Arc<crate::undo::UndoJournal>>,
-    mcp: Option<Arc<McpSession>>,
+    skill_policy: Option<Arc<SkillPolicy>>,
 }
 
 impl SessionHooks {
@@ -242,12 +266,8 @@ impl SessionHooks {
             home,
             http: reqwest::Client::new(),
             undo: None,
-            mcp: None,
+            skill_policy: None,
         }
-    }
-
-    pub fn mcp_servers(&self) -> impl Iterator<Item = (&str, ServerStatus<'_>)> + '_ {
-        self.mcp.iter().flat_map(|session| session.statuses())
     }
 }
 
@@ -296,7 +316,10 @@ impl AgentHooks for SessionHooks {
         if !matches!(
             tool_call.name.as_str(),
             "mcp" | "read" | "grep" | "ask_user"
-        ) && self.mcp.as_ref().is_some_and(|mcp| mcp.skills_active())
+        ) && self
+            .skill_policy
+            .as_ref()
+            .is_some_and(|policy| policy.active())
         {
             return Some(BeforeToolCallResult {
                 block: true,

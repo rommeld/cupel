@@ -14,10 +14,15 @@ use cupel_agent::types::MetadataMarker;
 use cupel_agent::{Agent, AgentEvent, AgentEventStream, AgentMessage};
 use cupel_coding_agent::bootstrap::Frontend;
 use cupel_coding_agent::commands;
+use cupel_coding_agent::mcp::{
+    AccountError, PluginEdit, PluginView, ServerStatus, SessionOverrides,
+};
 use cupel_coding_agent::modes::SessionMeta;
 use cupel_coding_agent::program_status::{BlockedKind, State as ProgramState};
 use cupel_coding_agent::session::SessionRecorder;
 use cupel_coding_agent::settings::Preset;
+use cupel_coding_agent::skills::SkillOrigin;
+use cupel_coding_agent::system_prompt;
 use cupel_coding_agent::tools::ask_user::{Answer, PendingQuestion, QuestionReceiver};
 use cupel_coding_agent::usage::{HistoryUsage, UsageByModel, UsageTotals};
 use cupel_core::types::{
@@ -32,6 +37,7 @@ use ratatui::layout::{Position, Rect};
 use crate::autocomplete::{Autocomplete, Candidate};
 use crate::input::InputState;
 use crate::login;
+use crate::plugins::{Action, Popup};
 use crate::text_selection::{Point, TextSelection};
 use crate::theme::Theme;
 use crate::transcript::{Cell, ToolDisplay, ToolOutcome, Transcript, TranscriptCache};
@@ -40,6 +46,10 @@ use crate::usage::UsagePopup;
 
 const DOUBLE_ESC_WINDOW: Duration = Duration::from_millis(500);
 
+#[expect(
+    clippy::partial_pub_fields,
+    reason = "plugin edits are driven by the app's terminal event handler"
+)]
 pub struct App {
     pub agent: Agent,
     pub meta: SessionMeta,
@@ -101,6 +111,10 @@ pub struct App {
     pub question: Option<OpenQuestion>,
     pub pending_undo: Option<cupel_coding_agent::undo::UndoCommand>,
     pub pending_mcp_export: Option<(String, PathBuf)>,
+    plugin_popup: Option<Popup>,
+    pending_plugin: Option<(String, PluginEdit)>,
+    plugin_account: Option<PluginAccountTask>,
+    plugin_overrides: SessionOverrides,
 }
 
 /// A manually browsed prompt viewport, valid until the editing cursor changes.
@@ -120,6 +134,7 @@ pub struct TranscriptAnchor {
 pub struct OpenQuestion {
     pub pending: PendingQuestion,
     pub selected: usize,
+    pub review_visible: bool,
 }
 
 /// What a running agent does right now. The input box title shows it.
@@ -186,6 +201,20 @@ pub enum AppEvent {
     Login(Option<login::LoginEvent>),
     Question(Option<PendingQuestion>),
     Usage(Result<HistoryUsage, tokio::task::JoinError>),
+    PluginAccount(Result<PluginAccountResult, tokio::task::JoinError>),
+}
+
+pub struct PluginAccountResult {
+    id: String,
+    result: Result<&'static str, AccountError>,
+}
+
+struct PluginAccountTask(tokio::task::JoinHandle<PluginAccountResult>);
+
+impl Drop for PluginAccountTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// What `/new` or hot reload asked for.
@@ -341,6 +370,10 @@ impl App {
             recorder,
             pending_undo: None,
             pending_mcp_export: None,
+            plugin_popup: None,
+            pending_plugin: None,
+            plugin_account: None,
+            plugin_overrides: SessionOverrides::default(),
             pending_prompt: None,
             queued: Vec::new(),
             steering: Vec::new(),
@@ -388,15 +421,7 @@ impl App {
         for warning in theme_warnings {
             app.notice(warning);
         }
-        if !app.meta.skills.is_empty() {
-            let mut lines = vec!["Loaded skills".to_string()];
-            for skill in &app.meta.skills {
-                lines.push(format!("* {} [{}]", skill.name, skill.description));
-            }
-            app.transcript.push(Cell::LoadedSkills {
-                text: lines.join("\n"),
-            });
-        }
+        app.refresh_loaded_resources();
         // A startup condition (e.g. keyless start) also appears as a notice
         // instead of blocking the session.
         if let Some(warning) = app.meta.startup_warning.take() {
@@ -404,6 +429,105 @@ impl App {
         }
         app.note_thinking_level();
         app
+    }
+
+    fn refresh_loaded_resources(&mut self) {
+        self.transcript
+            .set_loaded_resources(self.meta.plugins.statuses(), &self.meta.skills);
+    }
+
+    pub(crate) fn refresh_loaded_view(&mut self, view: &PluginView<'_>) {
+        if self
+            .transcript
+            .cells()
+            .iter()
+            .any(|cell| matches!(cell, Cell::LoadedResources { .. }))
+        {
+            self.transcript
+                .set_loaded_resources(view.statuses(), &self.meta.skills);
+        }
+    }
+
+    fn refresh_mcp_skill_prompt(&self) {
+        if !self
+            .meta
+            .skills
+            .iter()
+            .any(|skill| matches!(&skill.origin, SkillOrigin::Mcp { .. }))
+        {
+            return;
+        }
+        let view = self.meta.plugins.view();
+        let skills: Vec<_> = self
+            .meta
+            .skills
+            .iter()
+            .filter(|skill| match &skill.origin {
+                SkillOrigin::Local { .. } => true,
+                SkillOrigin::Mcp { server, .. } => view.statuses().any(|(id, status)| {
+                    id == server && matches!(status, ServerStatus::Ready { .. })
+                }),
+            })
+            .cloned()
+            .collect();
+        self.agent
+            .set_system_prompt(system_prompt::with_skill_catalog(
+                &self.meta.base_system_prompt,
+                &skills,
+            ));
+    }
+
+    pub(crate) fn plugin_popup(&self) -> Option<&Popup> {
+        self.plugin_popup.as_ref()
+    }
+
+    pub(crate) fn plugin_account_pending(&self) -> bool {
+        self.plugin_account.is_some()
+    }
+
+    fn install_plugins(&mut self, plugins: cupel_coding_agent::mcp::Plugins) {
+        self.meta.plugins = plugins;
+        let tools = self
+            .agent
+            .tools()
+            .iter()
+            .filter(|tool| tool.name() != "mcp")
+            .cloned()
+            .chain(self.meta.plugins.tool())
+            .collect();
+        self.agent.set_tools(tools);
+        self.agent.set_system_prompt(self.meta.system_prompt());
+        self.text_selection = None;
+        self.selected_cell = None;
+        self.transcript_anchor = None;
+        self.refresh_loaded_resources();
+    }
+
+    pub(crate) async fn apply_pending_plugin(&mut self) {
+        if self.is_running() {
+            return;
+        }
+        let Some((id, change)) = self.pending_plugin.take() else {
+            return;
+        };
+        let result = self
+            .meta
+            .plugins
+            .apply(id, change, &mut self.meta.skills, &self.recorder)
+            .await;
+        match result {
+            Ok((plugins, overrides, warnings)) => {
+                self.plugin_overrides = overrides;
+                self.install_plugins(plugins);
+                for warning in warnings {
+                    self.notice(warning);
+                }
+            }
+            Err(error) => self
+                .plugin_popup
+                .get_or_insert_with(Popup::default)
+                .error(error.to_string()),
+        }
     }
 
     /// Say so when the model cannot do the thinking level that was asked for.
@@ -525,6 +649,7 @@ impl App {
             || self.pending_theme.is_some()
             || self.pending_undo.is_some()
             || self.pending_mcp_export.is_some()
+            || (self.pending_plugin.is_some() && !self.is_running())
             || self.pending_prompt.is_some()
     }
 
@@ -602,6 +727,82 @@ impl App {
     }
 
     pub fn on_terminal_event(&mut self, event: Event) {
+        if self.plugin_account.is_some() {
+            if matches!(event, Event::Key(key) if key.kind == KeyEventKind::Press && key.code == KeyCode::Esc)
+            {
+                self.plugin_account = None;
+            }
+            return;
+        }
+        if let Some(open) = &mut self.question
+            && open.pending.is_mutation_approval()
+        {
+            if let Event::Key(key) = event
+                && key.kind == KeyEventKind::Press
+            {
+                match (key.code, key.modifiers) {
+                    (KeyCode::Esc, _) => self.question = None,
+                    (KeyCode::Up, KeyModifiers::NONE) => open.selected = 0,
+                    (KeyCode::Down, KeyModifiers::NONE) => open.selected = 1,
+                    (KeyCode::Enter, KeyModifiers::NONE)
+                        if open.selected == 0 || open.review_visible =>
+                    {
+                        if let Some(open) = self.question.take() {
+                            open.pending.answer(Answer::Picked(open.selected));
+                        }
+                    }
+                    (KeyCode::Char('c'), KeyModifiers::CONTROL) => self.abort_run(),
+                    _ => {}
+                }
+            } else if matches!(event, Event::Resize(..)) {
+                open.review_visible = false;
+            }
+            return;
+        }
+        if let Some(popup) = &mut self.plugin_popup {
+            match popup.on_event(&event, &self.meta.plugins) {
+                Action::KeepOpen => {}
+                Action::Close => self.plugin_popup = None,
+                Action::Account { id, action } => {
+                    if self.mode_change_busy() {
+                        if let Some(popup) = &mut self.plugin_popup {
+                            popup.error(
+                                "Wait for the current turn before managing accounts.".into(),
+                            );
+                        }
+                    } else {
+                        let plugins = self.meta.plugins.clone();
+                        self.plugin_popup = None;
+                        self.plugin_account = Some(PluginAccountTask(tokio::spawn(async move {
+                            let result = plugins
+                                .manage_account(&id, action, login::open_browser)
+                                .await;
+                            PluginAccountResult { id, result }
+                        })));
+                    }
+                }
+                Action::Apply {
+                    id,
+                    change,
+                    disables,
+                } => {
+                    if self.mode_change_busy() && !(disables && self.is_running()) {
+                        if let Some(popup) = &mut self.plugin_popup {
+                            popup.error(
+                                "Wait for the current turn before editing this selection.".into(),
+                            );
+                        }
+                    } else {
+                        self.plugin_popup = None;
+                        self.pending_plugin = Some((id, change));
+                        if self.is_running() {
+                            self.abort_run();
+                        }
+                    }
+                }
+            }
+            return;
+        }
         // Count Esc before dispatch: dismissing a modal still counts as the first press.
         let mut double_esc = false;
         match &event {
@@ -997,11 +1198,12 @@ impl App {
         self.recorder.reset_jobs().await;
         let state = self.agent.state();
         let registry = self.agent.registry();
-        let mut ingredients = cupel_coding_agent::bootstrap::load(
+        let mut ingredients = cupel_coding_agent::bootstrap::load_with_plugin_overrides(
             cwd,
             self.meta.home.clone(),
             &registry,
             Frontend::Tui,
+            &mut self.plugin_overrides,
         )
         .await;
         ingredients.bind_session(&self.recorder, cwd);
@@ -1048,6 +1250,7 @@ impl App {
             warnings: ingredients.warnings,
             context_files: ingredients.context_files,
             skills: ingredients.skills,
+            plugins: ingredients.plugins,
             base_system_prompt: self.meta.base_system_prompt.clone(),
         };
         options.system_prompt = meta.system_prompt();
@@ -1057,6 +1260,7 @@ impl App {
         let mut app = Self::new(cupel_agent::Agent::new(options), meta, self.recorder);
         app.session_work_time = self.session_work_time;
         app.questions = ingredients.questions;
+        app.plugin_overrides = self.plugin_overrides;
         app.session_keys = self.session_keys;
         app.mouse_captured = self.mouse_captured;
         if let Some(message) = delta_message {
@@ -1195,6 +1399,7 @@ impl App {
             warnings: ingredients.warnings,
             context_files: ingredients.context_files,
             skills: ingredients.skills,
+            plugins: ingredients.plugins,
             base_system_prompt: ingredients.base_system_prompt,
         };
 
@@ -1436,6 +1641,9 @@ impl App {
     /// Enter or Ctrl+Enter, dispatch commands locally, expand templates, or
     /// send the text as a prompt (queued or steered when a run is active).
     fn submit(&mut self, delivery: Delivery) {
+        if self.pending_plugin.is_some() {
+            return;
+        }
         // Enter is consumed by the popup while open, so this is normally a
         // no op, so no code path can submit with a live session.
         self.autocomplete.close();
@@ -1561,6 +1769,7 @@ impl App {
 
     /// Start the agent run for a prompt (the async half of `send`).
     pub fn start_run(&mut self, text: &str) {
+        self.refresh_mcp_skill_prompt();
         // The task leads the turn. `start_run`is the single funnel every
         // prompt goes through (typed prompts and expanded templates).
         self.transcript.push(Cell::User {
@@ -1874,6 +2083,8 @@ impl App {
     #[must_use]
     pub fn mode_change_busy(&self) -> bool {
         self.is_running()
+            || self.plugin_account.is_some()
+            || self.pending_plugin.is_some()
             || self.pending_prompt.is_some()
             || !self.queued.is_empty()
             || !self.steering.is_empty()
@@ -1953,6 +2164,15 @@ impl App {
                     } else {
                         cupel_coding_agent::undo::UndoCommand::Changes
                     });
+                }
+            }
+            "plugin" => {
+                if args.is_empty() && self.pending_plugin.is_none() {
+                    self.cancel_mouse_drag();
+                    self.last_esc = None;
+                    self.plugin_popup = Some(Popup::default());
+                } else if !args.is_empty() {
+                    self.notice("usage: /plugin (no arguments)");
                 }
             }
             "mcp-export" => {
@@ -2251,7 +2471,11 @@ impl App {
             return;
         }
         let selected = pending.question().recommended();
-        self.question = Some(OpenQuestion { pending, selected });
+        self.question = Some(OpenQuestion {
+            pending,
+            selected,
+            review_visible: false,
+        });
         // The question builds on what the agent just wrote, show the end.
         self.scroll_from_bottom = 0;
     }
@@ -2276,6 +2500,7 @@ impl App {
         let login = &mut self.login;
         let questions = &mut self.questions;
         let usage_popup = &mut self.usage_popup;
+        let plugin_account = &mut self.plugin_account;
         tokio::select! {
             event = async {
                 match run_events {
@@ -2300,7 +2525,13 @@ impl App {
                     Some(popup) => popup.next_event().await,
                     None => std::future::pending().await,
                 }
-            } => AppEvent::Usage(result)
+            } => AppEvent::Usage(result),
+            result = async {
+                match plugin_account {
+                    Some(task) => (&mut task.0).await,
+                    None => std::future::pending().await,
+                }
+            } => AppEvent::PluginAccount(result),
         }
     }
 
@@ -2312,6 +2543,27 @@ impl App {
             AppEvent::Usage(result) => {
                 if let Some(popup) = &mut self.usage_popup {
                     popup.finish_loading(result);
+                }
+            }
+            AppEvent::PluginAccount(result) => {
+                self.plugin_account = None;
+                match result {
+                    Ok(PluginAccountResult {
+                        id,
+                        result: Ok(notice),
+                    }) => {
+                        let plugins = self
+                            .meta
+                            .plugins
+                            .after_account_change(&id, &mut self.meta.skills, &self.recorder)
+                            .await;
+                        self.install_plugins(plugins);
+                        self.notice(notice);
+                    }
+                    Ok(PluginAccountResult {
+                        result: Err(error), ..
+                    }) => self.notice(error.to_string()),
+                    Err(_join) => self.notice("MCP account action interrupted".to_owned()),
                 }
             }
         }
@@ -2543,6 +2795,7 @@ impl App {
             Some(steering)
         };
         if let Some(messages) = next {
+            self.refresh_mcp_skill_prompt();
             match self.agent.prompt(messages) {
                 Ok(events) => self.begin_run(events),
                 Err(err) => {
