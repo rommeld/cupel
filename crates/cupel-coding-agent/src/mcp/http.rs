@@ -20,8 +20,8 @@ const PROTOCOL_VERSION: &str = "mcp-protocol-version";
 
 #[derive(Debug, Error)]
 pub(super) enum DiscoveryError {
-    #[error("sign-in required; authenticated MCP is not available")]
-    SignInRequired,
+    #[error("the MCP endpoint requires authentication, which this installation cannot provide")]
+    AuthenticationRequired,
     #[error("cannot reach the MCP endpoint")]
     Transport(#[source] reqwest::Error),
     #[error("MCP endpoint returned HTTP {0}")]
@@ -311,7 +311,7 @@ impl Connection {
             .await
             .map_err(transport_error)?;
         if response.status() == StatusCode::UNAUTHORIZED {
-            return Err(DiscoveryError::SignInRequired);
+            return Err(DiscoveryError::AuthenticationRequired);
         }
         Ok(response)
     }

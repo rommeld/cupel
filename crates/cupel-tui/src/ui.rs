@@ -2177,6 +2177,10 @@ pub(crate) mod tests {
             "---\nname: first\ndescription: First skill\n---\nFirst instructions",
         )
         .unwrap();
+        let config = root.join("home/config.toml");
+        let registration =
+            "[mcp.servers.login]\nurl = \"https://example.invalid/mcp\"\nauth = \"oauth\"\n";
+        std::fs::write(&config, registration).unwrap();
 
         let app = app.hot_reload(ReloadTarget::New).await;
         assert!(app.agent.state().system_prompt.contains("First skill"));
@@ -2185,6 +2189,7 @@ pub(crate) mod tests {
             Cell::LoadedSkills { text } if text == "Loaded skills\n* first [First skill]"
         )));
         let session_id = app.recorder.session_id().to_string();
+        assert!(!has_notice(&app, "authenticated MCP is unsupported"));
 
         std::fs::remove_file(&first).unwrap();
         let broken = root.join("home/skills/broken/SKILL.md");
@@ -2202,9 +2207,16 @@ pub(crate) mod tests {
             )
             .unwrap();
         }
+        std::fs::write(
+            config,
+            format!("[mcp]\ndefault = [\"login\"]\n{registration}"),
+        )
+        .unwrap();
 
         let app = app.hot_reload(ReloadTarget::Current).await;
         assert_eq!(app.recorder.session_id(), session_id);
+        assert!(has_notice(&app, "authenticated MCP is unsupported"));
+        assert!(app.agent.tools().iter().all(|tool| tool.name() != "mcp"));
         let state = app.agent.state();
         assert!(state.system_prompt.contains("Second skill"));
         assert!(!state.system_prompt.contains("First skill"));

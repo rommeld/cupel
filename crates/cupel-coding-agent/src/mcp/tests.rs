@@ -14,6 +14,7 @@ use cupel_core::types::ToolResultContent;
 
 use crate::bootstrap::{self, Frontend};
 use crate::mcp::{AuthMethod, McpSession, Registry, Server, ServerStatus};
+use crate::workspace_execution::{UnsupportedWorkspace, WorkspaceExecution};
 
 struct Request {
     path: String,
@@ -93,9 +94,14 @@ async fn discover(
     respond: impl Fn(&Request) -> FixtureReply,
 ) -> (McpSession, Vec<Request>) {
     with_fixture(definitions, defaults, respond, async |registry| {
-        McpSession::discover(&registry, Path::new("/project"), &BTreeMap::new())
-            .await
-            .unwrap()
+        McpSession::discover(
+            &registry,
+            Path::new("/project"),
+            &BTreeMap::new(),
+            WorkspaceExecution::open(),
+        )
+        .await
+        .unwrap()
     })
     .await
 }
@@ -246,12 +252,20 @@ async fn selected_anonymous_servers_discover_a_searchable_catalog() {
             .count(),
         3
     );
+    assert_eq!(
+        session.statuses().find(|(id, _)| *id == "login"),
+        Some((
+            "login",
+            ServerStatus::AuthenticationUnsupported(UnsupportedWorkspace)
+        ))
+    );
     let warnings: Vec<String> = session.warnings().collect();
     assert_eq!(warnings.len(), 2);
     assert!(
         warnings
             .iter()
-            .any(|warning| warning.contains("\"login\": sign-in required"))
+            .any(|warning| warning.contains("\"login\": authenticated MCP is unsupported")),
+        "{warnings:?}"
     );
     assert!(
         warnings
@@ -289,14 +303,22 @@ async fn selected_anonymous_servers_discover_a_searchable_catalog() {
 async fn bootstrap_retains_server_status_without_advertising_an_empty_tool() {
     let ((), requests) = with_fixture(
         &[
+            ("bearer", AuthMethod::Bearer),
+            ("challenge", AuthMethod::None),
             ("disabled", AuthMethod::None),
             ("empty", AuthMethod::None),
             ("offline", AuthMethod::None),
             ("resources", AuthMethod::None),
         ],
-        &["empty", "offline", "resources"],
+        &["bearer", "challenge", "empty", "offline", "resources"],
         |request| {
             let result = match (request.path.as_str(), request.body["method"].as_str().unwrap()) {
+                ("/challenge", "server/discover") => return FixtureReply::Send(Reply {
+                    status: "401 Unauthorized",
+                    mime: "application/json",
+                    extra_headers: "WWW-Authenticate: Bearer\r\n",
+                    body: String::new(),
+                }),
                 ("/offline", "server/discover") => return FixtureReply::Disconnect,
                 ("/empty", "server/discover") => json!({
                     "supportedVersions": ["2026-07-28"], "capabilities": {"tools": {}},
@@ -315,19 +337,40 @@ async fn bootstrap_retains_server_status_without_advertising_an_empty_tool() {
             let registry = cupel_core::provider::Registry::new();
             let overrides = BTreeMap::new();
             let ingredients = bootstrap::load_with_mcp(
-                &cwd, None, &registry, Frontend::Plain, McpSession::discover(&mcp, &cwd, &overrides),
+                &cwd, None, &registry, Frontend::Plain, async |workspace| {
+                    McpSession::discover(&mcp, &cwd, &overrides, workspace).await
+                },
             ).await;
             assert!(ingredients.tools.iter().all(|tool| tool.name() != "mcp"));
             let statuses: Vec<_> = ingredients.hooks.mcp_servers().collect();
             assert_eq!(statuses, [
+                ("bearer", ServerStatus::AuthenticationUnsupported(UnsupportedWorkspace)),
+                ("challenge", ServerStatus::AuthenticationRequired),
                 ("disabled", ServerStatus::Disabled),
                 ("empty", ServerStatus::Ready { title: "Example Docs", tool_count: 0 }),
                 ("offline", ServerStatus::Unavailable),
                 ("resources", ServerStatus::Ready { title: "127.0.0.1", tool_count: 0 }),
             ]);
+            assert!(ingredients.warnings.iter().any(|warning| {
+                warning == concat!(
+                    "MCP server \"challenge\": the MCP endpoint requires authentication, ",
+                    "which this installation cannot provide"
+                )
+            }), "{:?}", ingredients.warnings);
         },
     ).await;
-    assert_eq!(requests.len(), 4);
+    assert_eq!(requests.len(), 5);
+    assert!(requests.iter().all(|request| request.path != "/bearer"));
+    let challenges: Vec<_> = requests
+        .iter()
+        .filter(|request| request.path == "/challenge")
+        .collect();
+    assert_eq!(
+        challenges.len(),
+        1,
+        "the anonymous challenge must not be retried"
+    );
+    assert!(!challenges[0].headers.contains_key("authorization"));
 }
 
 #[tokio::test]

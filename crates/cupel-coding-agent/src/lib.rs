@@ -34,3 +34,4 @@ pub mod truncate;
 pub mod undo;
 pub mod update;
 pub mod usage;
+pub mod workspace_execution;
