@@ -24,6 +24,7 @@ use crate::mcp::http::{self, Connection, DiscoveredTools};
 use crate::mcp::outcomes::CallOutcomes;
 use crate::mcp::worker::{self, MAX_CODE_BYTES, RunError, VerifiedWorker};
 use crate::mcp::{AuthMethod, ConfigError, LoadError, Registry, SessionOverride};
+use crate::workspace_execution::{UnsupportedWorkspace, WorkspaceExecution};
 
 const STARTUP_BUDGET: Duration = Duration::from_secs(3);
 const ATTEMPT_BUDGET: Duration = Duration::from_secs(1);
@@ -44,8 +45,8 @@ pub(crate) enum StartupError {
 
 #[derive(Debug, Error)]
 enum Unavailable {
-    #[error("sign-in required; authenticated MCP is not available")]
-    SignInRequired,
+    #[error("authenticated MCP is unsupported: {0}")]
+    AuthenticationUnsupported(UnsupportedWorkspace),
     #[error("discovery attempt timed out")]
     AttemptTimedOut,
     #[error("discovery not attempted before the startup deadline")]
@@ -131,6 +132,8 @@ enum ServerState {
 pub enum ServerStatus<'session> {
     Disabled,
     Unavailable,
+    AuthenticationRequired,
+    AuthenticationUnsupported(UnsupportedWorkspace),
     Ready {
         title: &'session str,
         tool_count: usize,
@@ -146,7 +149,11 @@ pub(crate) struct McpSession {
 }
 
 impl McpSession {
-    pub(crate) async fn load(home: Option<&Path>, cwd: &Path) -> Result<Self, StartupError> {
+    pub(crate) async fn load(
+        home: Option<&Path>,
+        cwd: &Path,
+        workspace: WorkspaceExecution,
+    ) -> Result<Self, StartupError> {
         let registry = Registry::load(home)?;
         if registry.servers.is_empty() {
             return Ok(Self::default());
@@ -157,7 +164,8 @@ impl McpSession {
                 path: cwd.to_path_buf(),
                 source,
             })?;
-        let mut session = Self::discover(&registry, &canonical, &BTreeMap::new()).await?;
+        let mut session =
+            Self::discover(&registry, &canonical, &BTreeMap::new(), workspace).await?;
         session.grant_source = home.map(|home| GrantSource {
             home: home.to_path_buf(),
             cwd: canonical,
@@ -177,6 +185,7 @@ impl McpSession {
         registry: &Registry,
         canonical_cwd: &Path,
         overrides: &BTreeMap<String, SessionOverride>,
+        workspace: WorkspaceExecution,
     ) -> Result<Self, StartupError> {
         let selections = registry.resolve(canonical_cwd, overrides)?;
         let mut session = Self::default();
@@ -185,7 +194,11 @@ impl McpSession {
             let state = if !selection.enabled {
                 ServerState::Disabled
             } else if selection.server.auth() != AuthMethod::None {
-                ServerState::Unavailable(Unavailable::SignInRequired)
+                match workspace {
+                    WorkspaceExecution::Unsupported(reason) => {
+                        ServerState::Unavailable(Unavailable::AuthenticationUnsupported(reason))
+                    }
+                }
             } else if selected.len() == MAX_CONNECTIONS {
                 ServerState::Unavailable(Unavailable::Limit)
             } else {
@@ -242,6 +255,12 @@ impl McpSession {
         self.servers.iter().map(|(id, state)| {
             let status = match state {
                 ServerState::Disabled => ServerStatus::Disabled,
+                ServerState::Unavailable(Unavailable::AuthenticationUnsupported(reason)) => {
+                    ServerStatus::AuthenticationUnsupported(*reason)
+                }
+                ServerState::Unavailable(Unavailable::Connection(
+                    http::DiscoveryError::AuthenticationRequired,
+                )) => ServerStatus::AuthenticationRequired,
                 ServerState::Unavailable(_) => ServerStatus::Unavailable,
                 ServerState::Ready(server) => match server.snapshot() {
                     Ok(snapshot) => ServerStatus::Ready {

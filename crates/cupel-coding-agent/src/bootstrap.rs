@@ -5,7 +5,6 @@
 //! it, and the two paths would drift.
 
 use async_trait::async_trait;
-use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -34,6 +33,7 @@ use crate::tools::{
     jobs::JobsTool,
     read::ReadTool,
 };
+use crate::workspace_execution::WorkspaceExecution;
 
 /// Which frontend a session runs in. Only the TUI can answer a question while a run
 /// waits for it, so only the TUI gets the `ask_user` tool.
@@ -60,6 +60,7 @@ pub struct Ingredients {
     pub context_files: Vec<crate::resources::ContextFile>,
     pub warnings: Vec<String>,
     pub questions: Option<QuestionReceiver>,
+    pub workspace_execution: WorkspaceExecution,
     instructions: Arc<Mutex<InstructionCache>>,
 }
 
@@ -114,7 +115,10 @@ pub async fn load(
     frontend: Frontend,
 ) -> Ingredients {
     let home = home.as_deref();
-    load_with_mcp(cwd, home, registry, frontend, McpSession::load(home, cwd)).await
+    load_with_mcp(cwd, home, registry, frontend, async |workspace| {
+        McpSession::load(home, cwd, workspace).await
+    })
+    .await
 }
 
 pub(crate) async fn load_with_mcp(
@@ -122,8 +126,9 @@ pub(crate) async fn load_with_mcp(
     home: Option<&Path>,
     registry: &cupel_core::provider::Registry,
     frontend: Frontend,
-    mcp: impl Future<Output = Result<McpSession, StartupError>>,
+    load_mcp: impl AsyncFnOnce(WorkspaceExecution) -> Result<McpSession, StartupError>,
 ) -> Ingredients {
+    let workspace_execution = WorkspaceExecution::open();
     let roots = crate::resources::roots_for(home.map(Path::to_path_buf), cwd);
     let templates = crate::commands::load_prompt_templates(&roots);
     let (skills, skill_warnings) = skills::discover(home, cwd);
@@ -138,7 +143,7 @@ pub(crate) async fn load_with_mcp(
     warnings.extend(crate::settings::project_settings_warning(cwd));
     let ((models, model_warnings), mcp) = tokio::join!(
         crate::models::build_catalog(registry, home, cwd, &home_settings),
-        mcp,
+        load_mcp(workspace_execution),
     );
     warnings.extend(model_warnings);
     let (guard, guard_warnings) = BashGuard::from_config(home, cwd);
@@ -188,6 +193,7 @@ pub(crate) async fn load_with_mcp(
         settings,
         warnings,
         questions,
+        workspace_execution,
         instructions,
     }
 }

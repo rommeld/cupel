@@ -112,3 +112,63 @@ delete `release.yml` + `install.sh`, run `dist init`, commit its output.
 | macOS (Apple Silicon + Intel) | universal binary |
 | Linux x86_64 / aarch64 | static musl binaries, any distro (kill/timeout handling verified by CI since v0.1.1-beta) |
 | Windows | not yet: the bash tool is Unix-only (process groups, `kill`) |
+
+### Persistent MCP authentication
+
+No release target supports persistent MCP authentication. TUI, plain mode, and ACP
+classify the installation as unsupported before they load the MCP selection. A
+selected server that requires authentication gets a diagnostic and no request.
+Anonymous discovery and the existing native tools, jobs, and hooks are unchanged.
+Cupel does not save MCP credentials in this mode.
+
+| Target | Isolation evidence |
+| --- | --- |
+| macOS arm64 | App Sandbox confined the test shell, but installed tools and an older sibling reached synthetic protected state. |
+| macOS x86_64 | No native isolation run. |
+| Linux x86_64 and aarch64 | No native isolation run or protected workspace executor. |
+
+Run `python3 packaging/probe-macos-workspace.py` on macOS with the Xcode
+command-line tools. The probe uses synthetic files, a loopback listener, and a
+test process. macOS may create an App Sandbox container for
+`dev.cupel.workspace-probe` in your home directory.
+
+On macOS 26.7.3 arm64, the ad hoc signed helper and its descendants edited and
+tested a workspace file. They could not read the synthetic credential, write
+the synthetic policy, connect to the listener, or read the test process's
+command line. The unrestricted control could do all five. This checks the
+worker, not the host identity or Keychain access across releases.
+
+#### Installed macOS arm64 check
+
+Run this opt-in check as a regular user with Python 3.12 or later. Supply the
+candidate macOS archive and its checksum file, then the same files for a
+known older Cupel release. Use archives you trust. The fixture installs both
+archives into separate temporary homes and verifies the installed arm64 slices.
+
+```sh
+python3 -B packaging/probe-macos-installation.py \
+	candidate/cupel-macos-universal.tar.gz candidate/sha256sums.txt \
+	previous/cupel-macos-universal.tar.gz previous/sha256sums.txt
+```
+
+The fixture runs installed TUI, plain, and ACP sessions against loopback fake
+inference with zero plugins. It checks a workspace edit with a fresh
+observation, rejects reuse of the stale observation, and runs a workspace test
+and a managed job. It checks `/undo` in TUI and plain mode. ACP has no undo
+command. It repeats the TUI checks after an in-place `/hot-reload`. Native
+tools, descendants, jobs, and a project hook try to access synthetic files
+outside the workspace. A separate older Cupel runs while the reloaded TUI
+session is still open. No real credentials or grants are used.
+
+On macOS 26.7.3 arm64, the locally built candidate passed the workspace checks.
+Native tools and hooks could still access the synthetic state, including after
+reload. A sibling from the published v0.53.1 archive could read the live
+session's synthetic credential and change its synthetic grant. The fixture
+reported `UNSUPPORTED` and exited with code 1. A run that cannot complete the
+fixture exits with code 2. A successful run does not change platform support.
+
+Before enabling persistent authentication, verify the installed host and worker
+on each target. Cover edits and tests, observation and undo, jobs, descendants,
+and hooks. Repeat with no plugins, after reload, and with a sibling session from
+an older install. Do not enable it if an existing unrestricted binary can reach
+the credential store or change the host executable or policy.
