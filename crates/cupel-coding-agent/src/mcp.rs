@@ -277,7 +277,7 @@ fn has_canonical_spelling(path: &Path) -> bool {
         && path.components().collect::<PathBuf>().as_os_str() == path.as_os_str()
 }
 
-fn parse_endpoint(input: &str) -> Result<Url, &'static str> {
+pub(crate) fn parse_endpoint(input: &str) -> Result<Url, &'static str> {
     let Some((scheme, rest)) = input.split_once("://") else {
         return Err("expected an absolute HTTPS URL");
     };

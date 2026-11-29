@@ -2,32 +2,23 @@
 //!
 //! The subscription login counterpart to settings.rs, settings.json holds
 //! API keys the user typed, auth.json holds tokens a login flow minted
-//! (and rotates on refresh). The file is a map of provider id to a
-//! type tagged credential. An OAuth entry has `type` set to `oauth`,
+//! (and rotates on refresh). An OAuth entry has `type` set to `oauth`,
 //! `access` and `refresh` tokens, an `expires` timestamp in milliseconds,
 //! and an `accountId`.
-//!
-//! Writes reuse settings.rs's mechanics verbatim, re read from disk,
-//! refuse malformed files, 0600 temp file, fsync, atomic rename. There is
-//! no cross process file lock. Two instances refreshing at once both write
-//! a complete valid file and the last rename wins. This is the same
-//! accepted caveat settings.rs documents for keys. Refresh tokens rotate,
-//! so the slower of two concurrent refreshes may be rejected, it then
-//! adopts the pair the faster one already saved (see `token_after_refresh`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use cupel_core::oauth::openai_codex::{self, OAuthCredential, OAuthError};
-use serde::{Deserialize, Serialize};
 
-/// One stored credential. The `type` tag leaves room for other credential
-/// types. Cupel writes only OAuth today.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum StoredCredential {
-    Oauth(OAuthCredential),
-}
+use crate::auth::document::{Document, StoredCredential};
+use crate::auth::file::{Create, Directory, ReadMode};
+
+mod document;
+mod file;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod mcp;
 
 /// Refresh proactively when less than five minutes of validity remain.
 /// Entering this margin does not invalidate the stored access token.
@@ -42,29 +33,27 @@ pub fn auth_path(home: &Path) -> PathBuf {
 /// Parse the auth file. Missing = empty, malformed = an error the caller
 /// surfaces (same tiers as load_settings because a credentials file
 /// that stopped parsing deserves a visible failure, not silent logouts).
-fn load_auth_file(path: &Path) -> Result<BTreeMap<String, StoredCredential>, String> {
-    let content = match std::fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
-    };
-    serde_json::from_str(&content).map_err(|e| format!("{} is not valid: {e}", path.display()))
-}
-
-/// All stored credentials, malformed files are warn and empty (via
-/// tracing, never stderr, since this runs while the TUI owns the screen).
-#[must_use]
-pub fn load_auth(home: Option<&Path>) -> BTreeMap<String, StoredCredential> {
+fn load_auth(home: Option<&Path>) -> BTreeMap<String, StoredCredential> {
     let Some(home) = home else {
         return BTreeMap::new();
     };
-    match load_auth_file(&auth_path(home)) {
-        Ok(auth) => auth,
+    match Directory::open(home, Create::Never).and_then(|directory| {
+        directory.map_or_else(
+            || Ok(Document::default()),
+            |dir| dir.read(ReadMode::Provider),
+        )
+    }) {
+        Ok(auth) => auth.into_providers(),
         Err(e) => {
             tracing::warn!("ignoring auth file: {e}");
             BTreeMap::new()
         }
     }
+}
+
+#[must_use]
+pub fn stored_providers(home: Option<&Path>) -> BTreeSet<String> {
+    load_auth(home).into_keys().collect()
 }
 
 /// The stored OAuth credential for one provider, if any.
@@ -84,10 +73,6 @@ pub fn has_credential(home: Option<&Path>, provider: &str) -> bool {
     credential(home, provider).is_some()
 }
 
-/// Read modify write one credential into auth.json using settings.rs's
-/// save_provider_key with a different payload, fresh read (hand edits
-/// survive, malformed files are refused), 0600 same directory temp file,
-/// fsync, atomic rename.
 pub fn save_credential(
     home: Option<&Path>,
     provider: &str,
@@ -136,71 +121,20 @@ pub fn delete_credential(
     Ok(existed)
 }
 
-/// The shared write path. Borrows settings.rs's SaveError so the TUI
-/// renders auth and key save failures identically.
 fn modify_auth(
     home: Option<&Path>,
     change: impl FnOnce(&mut BTreeMap<String, StoredCredential>),
 ) -> Result<PathBuf, crate::settings::SaveError> {
     use crate::settings::SaveError;
-    use std::io::Write as _;
 
     let home = home.ok_or(SaveError::NoHome)?;
-    let path = auth_path(home);
-
-    // Fresh from disk, not from memory. A file that no longer
-    // parses is refused, never clobbered.
-    let mut auth = load_auth_file(&path).map_err(|reason| SaveError::Malformed {
-        path: path.clone(),
-        reason,
-    })?;
-    change(&mut auth);
-
-    std::fs::create_dir_all(home).map_err(|e| SaveError::Io {
-        path: home.to_path_buf(),
-        reason: e.to_string(),
-    })?;
-
-    let mut body = serde_json::to_string_pretty(&auth).map_err(|e| SaveError::Io {
-        path: path.clone(),
-        reason: e.to_string(),
-    })?;
-    body.push('\n');
-
-    // Same directory temp file, owner only before any token byte lands
-    // on disk, rename carries the mode over a pre existing looser file.
-    let tmp = home.join("auth.json.tmp");
-    let _ = std::fs::remove_file(&tmp);
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&tmp).map_err(|e| SaveError::Io {
-        path: tmp.clone(),
-        reason: e.to_string(),
-    })?;
-    let written = file
-        .write_all(body.as_bytes())
-        .and_then(|()| file.sync_all());
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(SaveError::Io {
-            path: tmp,
-            reason: e.to_string(),
-        });
-    }
-    drop(file);
-    if let Err(e) = std::fs::rename(&tmp, &path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(SaveError::Io {
-            path: path.clone(),
-            reason: e.to_string(),
-        });
-    }
-    Ok(path)
+    let Some(directory) = Directory::open(home, Create::IfMissing)? else {
+        return Err(SaveError::NoHome);
+    };
+    let (update, mut auth) = directory.begin_update(ReadMode::Provider)?;
+    change(auth.providers_mut());
+    update.commit(&auth)?;
+    Ok(auth_path(home))
 }
 
 /// The refresh decision, pure for tests, inside the margin (or past
@@ -276,6 +210,30 @@ fn token_after_refresh(
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    pub(super) struct TestHome(PathBuf);
+
+    #[cfg(unix)]
+    impl TestHome {
+        pub(super) fn new() -> Self {
+            let name = format!("cupel-auth-{}", file::nonce().unwrap());
+            let path = std::env::temp_dir().join(name);
+            assert!(!path.exists(), "fixture would reuse an existing home");
+            Self(path)
+        }
+
+        pub(super) fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for TestHome {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     fn temp_home(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("cupel-auth-{name}"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -283,7 +241,7 @@ mod tests {
         dir
     }
 
-    fn credential_fixture(expires: u64) -> OAuthCredential {
+    pub(super) fn credential_fixture(expires: u64) -> OAuthCredential {
         OAuthCredential {
             access: "access-1".to_string(),
             refresh: "refresh-1".to_string(),
@@ -319,6 +277,10 @@ mod tests {
         let json: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(home.join("auth.json")).unwrap())
                 .unwrap();
+        assert!(
+            json.get("version").is_none(),
+            "provider save must not upgrade the store"
+        );
         let entry = &json["openai-codex"];
         // The stored credential uses a tagged enum and camelCase fields.
         assert_eq!(entry["type"], "oauth");

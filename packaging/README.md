@@ -127,6 +127,9 @@ Cupel does not save MCP credentials in this mode.
 | macOS x86_64 | No native isolation run. |
 | Linux x86_64 and aarch64 | No native isolation run or protected workspace executor. |
 
+Disposable Keychain migration passed on macOS arm64. Keychain access in the
+signed release client and credential storage on native Linux remain unverified.
+
 Run `python3 packaging/probe-macos-workspace.py` on macOS with the Xcode
 command-line tools. The probe uses synthetic files, a loopback listener, and a
 test process. macOS may create an App Sandbox container for
