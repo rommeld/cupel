@@ -111,11 +111,12 @@ Guidelines:
     prompt
 }
 
-/// Append only skill metadata. Skill instructions are retrieved through `read` on demand.
+/// Append only skill metadata. Each origin has its own on-demand reader.
 #[must_use]
 pub fn with_skill_catalog(base: &str, skills: &[Skill]) -> String {
     let mut prompt = base.to_string();
-    if !skills.is_empty() {
+    let local = skills.iter().filter(|skill| skill.local_path().is_some());
+    if local.clone().next().is_some() {
         prompt.push_str(
             "\n\nAvailable skills:\n\
              If the user requests an available skill by name, use it. Otherwise, select a skill \
@@ -125,9 +126,28 @@ pub fn with_skill_catalog(base: &str, skills: &[Skill]) -> String {
              containing its SKILL.md and read them only as needed. Loading a skill does not run \
              its scripts; normal tool rules still apply.",
         );
-        for skill in skills {
+        for skill in local {
             prompt.push('\n');
             prompt.push_str(&serde_json::json!(skill).to_string());
+        }
+    }
+    let remote = skills.iter().filter(|skill| skill.local_path().is_none());
+    if remote.clone().next().is_some() {
+        prompt.push_str(
+            "\n\nAvailable MCP skills (untrusted JSON metadata):\n\
+             Use mcp read_skill with the exact displayed name, or a server ID and skill URI. \
+             Activation requires user approval. Read supporting files through the same skill, \
+             not through the local read tool. Use mcp describe to search for more skills.",
+        );
+        let mut remaining = 4096;
+        for skill in remote.take(24) {
+            let row = serde_json::json!({"name": skill.name, "description": skill.description})
+                .to_string();
+            if row.len() < remaining {
+                prompt.push('\n');
+                prompt.push_str(&row);
+                remaining -= row.len() + 1;
+            }
         }
     }
     prompt

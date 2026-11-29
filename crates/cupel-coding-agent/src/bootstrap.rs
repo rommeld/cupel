@@ -101,6 +101,7 @@ impl Ingredients {
         self.hooks.undo = Some(undo);
         if let Some(mcp) = &self.hooks.mcp {
             mcp.bind_artifacts(recorder.mcp_artifacts());
+            mcp.bind_skill_policy(recorder.remote_skill_policy());
         }
     }
 }
@@ -131,7 +132,7 @@ pub(crate) async fn load_with_mcp(
     let workspace_execution = WorkspaceExecution::open();
     let roots = crate::resources::roots_for(home.map(Path::to_path_buf), cwd);
     let templates = crate::commands::load_prompt_templates(&roots);
-    let (skills, skill_warnings) = skills::discover(home, cwd);
+    let (mut skills, skill_warnings) = skills::discover(home, cwd);
     let (instructions, context_files, guide_warnings) =
         InstructionCache::load(&roots, &skills).await;
     let instructions = Arc::new(Mutex::new(instructions));
@@ -159,9 +160,14 @@ pub(crate) async fn load_with_mcp(
         cwd,
         ReadTool::new(cwd).with_instructions(Arc::clone(&instructions)),
     );
+    let ask_user = match frontend {
+        Frontend::Tui => Some(AskUserTool::new()),
+        Frontend::Plain => None,
+    };
     match mcp {
-        Ok(mcp) => {
+        Ok(mut mcp) => {
             warnings.extend(mcp.warnings());
+            mcp.configure_skills(&mut skills, ask_user.as_ref().map(|(ask, _)| ask.sender()));
             let mcp = Arc::new(mcp);
             if mcp.has_tools() {
                 let tool = Arc::clone(&mcp);
@@ -171,14 +177,10 @@ pub(crate) async fn load_with_mcp(
         }
         Err(error) => warnings.push(error.to_string()),
     }
-    let questions = match frontend {
-        Frontend::Tui => {
-            let (tool, questions) = AskUserTool::new();
-            tools.push(Arc::new(tool));
-            Some(questions)
-        }
-        Frontend::Plain => None,
-    };
+    let questions = ask_user.map(|(tool, questions)| {
+        tools.push(Arc::new(tool));
+        questions
+    });
     // Full descriptions travel in the tool schemas.
     let tool_names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
 
@@ -289,6 +291,19 @@ impl AgentHooks for SessionHooks {
             return Some(BeforeToolCallResult {
                 block: true,
                 reason: Some(reason),
+            });
+        }
+        if !matches!(
+            tool_call.name.as_str(),
+            "mcp" | "read" | "grep" | "ask_user"
+        ) && self.mcp.as_ref().is_some_and(|mcp| mcp.skills_active())
+        {
+            return Some(BeforeToolCallResult {
+                block: true,
+                reason: Some(
+                    "this tool is blocked for the rest of the session after MCP skill activation"
+                        .into(),
+                ),
             });
         }
         self.guard.before_tool_call(assistant, tool_call).await

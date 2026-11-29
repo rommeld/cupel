@@ -9,6 +9,7 @@ use serde_json::Value;
 use thiserror::Error;
 use tokio::io::AsyncWriteExt as _;
 
+use crate::mcp::skills::MAX_SKILL_BYTES;
 use crate::mcp::worker::RunError;
 
 const MAX_ARTIFACTS: usize = 8;
@@ -42,6 +43,17 @@ impl ArtifactStore {
         if payload.len() > MAX_ARTIFACT_BYTES {
             return Err(RunError::ResultLimit);
         }
+        self.insert_bytes(payload)
+    }
+
+    pub(super) fn insert_skill_file(&self, payload: Vec<u8>) -> Result<String, RunError> {
+        self.insert_bytes(payload)
+    }
+
+    fn insert_bytes(&self, payload: Vec<u8>) -> Result<String, RunError> {
+        if payload.len() > MAX_SKILL_BYTES {
+            return Err(RunError::ResultLimit);
+        }
         let (Ok(first), Ok(second)) = (getrandom::u64(), getrandom::u64()) else {
             return Err(RunError::ArtifactUnavailable);
         };
@@ -52,8 +64,10 @@ impl ArtifactStore {
         if artifacts.iter().any(|artifact| artifact.id == id) {
             return Err(RunError::ArtifactUnavailable);
         }
-        if artifacts.len() == MAX_ARTIFACTS {
-            artifacts.pop_front();
+        let mut retained: usize = artifacts.iter().map(|item| item.payload.len()).sum();
+        while artifacts.len() >= MAX_ARTIFACTS || retained + payload.len() > MAX_SKILL_BYTES {
+            let removed = artifacts.pop_front().ok_or(RunError::ResultLimit)?;
+            retained -= removed.payload.len();
         }
         artifacts.push_back(Artifact {
             id: id.clone(),

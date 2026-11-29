@@ -13,6 +13,7 @@ mod dispatch;
 mod http;
 mod outcomes;
 mod session;
+mod skills;
 mod worker;
 
 #[cfg(test)]
@@ -22,6 +23,7 @@ pub use artifacts::ArtifactExportError;
 pub(crate) use artifacts::ArtifactStore;
 pub use session::ServerStatus;
 pub(crate) use session::{McpSession, StartupError};
+pub(crate) use skills::{SkillPolicy, is_remote_skill_result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]

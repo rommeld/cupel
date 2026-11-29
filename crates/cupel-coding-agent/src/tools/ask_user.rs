@@ -97,6 +97,7 @@ pub enum Answer {
 pub struct PendingQuestion {
     question: Question,
     reply: oneshot::Sender<Answer>,
+    host_approval: bool,
 }
 
 impl PendingQuestion {
@@ -105,7 +106,26 @@ impl PendingQuestion {
     #[must_use]
     pub fn new(question: Question) -> (Self, oneshot::Receiver<Answer>) {
         let (reply, answer) = oneshot::channel();
-        (Self { question, reply }, answer)
+        (
+            Self {
+                question,
+                reply,
+                host_approval: false,
+            },
+            answer,
+        )
+    }
+
+    pub(crate) fn approval(question: Question) -> (Self, oneshot::Receiver<Answer>) {
+        let (mut pending, answer) = Self::new(question);
+        pending.host_approval = true;
+        (pending, answer)
+    }
+
+    /// Host-generated requests are distinct from a model's design questions.
+    #[must_use]
+    pub fn is_host_approval(&self) -> bool {
+        self.host_approval
     }
 
     /// The question, for the frontend to show.
@@ -132,6 +152,10 @@ pub struct AskUserTool {
 }
 
 impl AskUserTool {
+    pub(crate) fn sender(&self) -> mpsc::UnboundedSender<PendingQuestion> {
+        self.questions.clone()
+    }
+
     /// The tool and the receiver its questions arrive on. They are made together,
     /// so every tool starts out with someone who can answer.
     #[must_use]

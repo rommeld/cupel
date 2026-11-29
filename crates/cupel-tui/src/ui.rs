@@ -370,7 +370,7 @@ struct QuestionPane {
 /// Construct the same block for measurement and painting. Small panes shed padding
 /// first, then border, rather than reserving every row for chrome.
 fn question_pane(app: &App, area: Rect, theme: &Theme) -> Option<QuestionPane> {
-    app.question.as_ref()?;
+    let open = app.question.as_ref()?;
     if area.is_empty() {
         return None;
     }
@@ -390,7 +390,12 @@ fn question_pane(app: &App, area: Rect, theme: &Theme) -> Option<QuestionPane> {
         .border_style(theme.pane_border)
         .padding(Padding::new(horizontal, horizontal, vertical, vertical));
     let block = if framed {
-        block.title(Span::styled(" Decision required ", theme.question))
+        let title = if open.pending.is_host_approval() {
+            " MCP skill approval "
+        } else {
+            " Decision required "
+        };
+        block.title(Span::styled(title, theme.question))
     } else {
         block
     };

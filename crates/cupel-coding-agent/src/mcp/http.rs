@@ -1,6 +1,9 @@
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderValue};
 use reqwest::{Client, Request, Response, StatusCode, Url};
 use serde::Deserialize;
@@ -119,11 +122,16 @@ pub(super) struct Connection {
     protocol: Protocol,
     next_id: AtomicU32,
     title: Option<String>,
+    supports_skills: bool,
 }
 
 impl Connection {
     pub(super) fn endpoint(&self) -> &Url {
         &self.endpoint
+    }
+
+    pub(super) fn supports_skills(&self) -> bool {
+        self.supports_skills
     }
 
     pub(super) fn display_title(&self) -> &str {
@@ -143,6 +151,7 @@ impl Connection {
             protocol: Protocol::Modern,
             next_id: AtomicU32::new(1),
             title: None,
+            supports_skills: false,
         };
         let discovery = connection.open().await?;
         let server_info = match connection.protocol {
@@ -153,6 +162,10 @@ impl Connection {
         let Some(capabilities) = discovery.get("capabilities").and_then(Value::as_object) else {
             return Err(DiscoveryError::InvalidReply);
         };
+        connection.supports_skills = matches!(connection.protocol, Protocol::Modern)
+            && discovery["capabilities"]["resources"].is_object()
+            && discovery["capabilities"]["extensions"]["io.modelcontextprotocol/skills"]
+                .is_object();
         let tools = if capabilities.contains_key("tools") {
             connection.list_tools().await?
         } else {
@@ -176,7 +189,7 @@ impl Connection {
             return Err(DiscoveryError::Status(status));
         }
 
-        let body = read_bytes(response).await?;
+        let body = read_bytes(response, MAX_REPLY_BYTES).await?;
         let decoded = serde_json::from_slice::<Value>(&body).ok();
         let error = decoded
             .as_ref()
@@ -278,6 +291,30 @@ impl Connection {
         Err(DiscoveryError::CatalogLimit)
     }
 
+    pub(super) async fn skill_request(
+        &self,
+        method: &str,
+        params: Value,
+        limit: usize,
+    ) -> Result<Value, DiscoveryError> {
+        if !self.supports_skills {
+            return Err(DiscoveryError::InvalidReply);
+        }
+        let (id, response) = self.request(method, params).await?;
+        let status = response.status();
+        if !(status.is_success() || status.is_client_error() || status.is_server_error()) {
+            return Err(DiscoveryError::Status(status));
+        }
+        let result = read_reply_body(response, id, limit).await?;
+        if !status.is_success() {
+            return Err(DiscoveryError::Status(status));
+        }
+        if result["resultType"] != "complete" {
+            return Err(DiscoveryError::UnsupportedResultType);
+        }
+        Ok(result)
+    }
+
     pub(super) async fn call(
         &self,
         name: &str,
@@ -303,7 +340,7 @@ impl Connection {
                 if !(status.is_success() || status.is_client_error() || status.is_server_error()) {
                     return Err(RunError::RemoteReply);
                 }
-                match read_reply_body(response, id).await {
+                match read_reply_body(response, id, MAX_REPLY_BYTES).await {
                     Ok(result) if status.is_success() => Ok(result),
                     Err(DiscoveryError::Rpc(code)) => Err(RunError::RemoteRejected(code)),
                     _ => Err(RunError::RemoteReply),
@@ -360,11 +397,14 @@ impl Connection {
                 request = request
                     .header(PROTOCOL_VERSION, MODERN_VERSION)
                     .header("mcp-method", method);
-                if method == "tools/call" {
-                    let name = params["name"]
-                        .as_str()
-                        .ok_or(DiscoveryError::InvalidReply)?;
-                    request = request.header("mcp-name", name);
+                let name_field = match method {
+                    "tools/call" | "prompts/get" => Some("name"),
+                    "resources/read" => Some("uri"),
+                    _ => None,
+                };
+                if let Some(field) = name_field {
+                    let name = params[field].as_str().ok_or(DiscoveryError::InvalidReply)?;
+                    request = request.header("mcp-name", encode_mcp_name(name).as_ref());
                 }
             }
             Protocol::Legacy { version, session } => {
@@ -381,6 +421,22 @@ impl Connection {
             message["id"] = json!(id);
         }
         request.json(&message).build().map_err(transport_error)
+    }
+}
+
+fn encode_mcp_name(value: &str) -> Cow<'_, str> {
+    const PREFIX: &str = "=?base64?";
+    const SUFFIX: &str = "?=";
+
+    let matches_sentinel = value.starts_with(PREFIX) && value.ends_with(SUFFIX);
+    let plain_ascii = value.trim_matches([' ', '\t']) == value
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'\t' | b' '..=b'~'));
+    if plain_ascii && !matches_sentinel {
+        Cow::Borrowed(value)
+    } else {
+        Cow::Owned(format!("{PREFIX}{}{SUFFIX}", STANDARD.encode(value)))
     }
 }
 
@@ -406,10 +462,10 @@ fn check_session_id(mut session: HeaderValue) -> Result<HeaderValue, DiscoveryEr
     Ok(session)
 }
 
-async fn read_bytes(mut response: Response) -> Result<Vec<u8>, DiscoveryError> {
+async fn read_bytes(mut response: Response, limit: usize) -> Result<Vec<u8>, DiscoveryError> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
-        if chunk.len() > MAX_REPLY_BYTES - bytes.len() {
+        if chunk.len() > limit - bytes.len() {
             return Err(DiscoveryError::ReplyLimit);
         }
         bytes.extend_from_slice(&chunk);
@@ -421,10 +477,14 @@ async fn read_reply(response: Response, id: u32) -> Result<Value, DiscoveryError
     if !response.status().is_success() {
         return Err(DiscoveryError::Status(response.status()));
     }
-    read_reply_body(response, id).await
+    read_reply_body(response, id, MAX_REPLY_BYTES).await
 }
 
-async fn read_reply_body(response: Response, id: u32) -> Result<Value, DiscoveryError> {
+async fn read_reply_body(
+    response: Response,
+    id: u32,
+    limit: usize,
+) -> Result<Value, DiscoveryError> {
     let mime = response
         .headers()
         .get(CONTENT_TYPE)
@@ -433,20 +493,20 @@ async fn read_reply_body(response: Response, id: u32) -> Result<Value, Discovery
         .map(str::trim);
     match mime {
         Some(mime) if mime.eq_ignore_ascii_case("application/json") => {
-            decode_reply(&read_bytes(response).await?, id, false)?
+            decode_reply(&read_bytes(response, limit).await?, id, false)?
                 .ok_or(DiscoveryError::InvalidReply)
         }
         Some(mime) if mime.eq_ignore_ascii_case("text/event-stream") => {
-            read_sse(response, id).await
+            read_sse(response, id, limit).await
         }
         _ => Err(DiscoveryError::InvalidReply),
     }
 }
 
-async fn read_sse(mut response: Response, id: u32) -> Result<Value, DiscoveryError> {
+async fn read_sse(mut response: Response, id: u32, limit: usize) -> Result<Value, DiscoveryError> {
     let mut decoder = SseDecoder::new();
     let mut events = Vec::new();
-    let mut remaining = MAX_REPLY_BYTES;
+    let mut remaining = limit;
     while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
         if chunk.len() > remaining {
             return Err(DiscoveryError::ReplyLimit);
@@ -512,5 +572,23 @@ fn decode_reply(body: &[u8], id: u32, streamed: bool) -> Result<Option<Value>, D
             error["code"].as_i64().ok_or(DiscoveryError::InvalidReply)?,
         )),
         _ => Err(DiscoveryError::InvalidReply),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::encode_mcp_name;
+
+    #[test]
+    fn mcp_name_encodes_unsafe_ascii_unicode_and_literal_sentinels() {
+        for (value, expected) in [
+            ("a\tb c", "a\tb c"),
+            (" padded ", "=?base64?IHBhZGRlZCA=?="),
+            ("Hello, 世界", "=?base64?SGVsbG8sIOS4lueVjA==?="),
+            ("line1\nline2", "=?base64?bGluZTEKbGluZTI=?="),
+            ("=?base64?literal?=", "=?base64?PT9iYXNlNjQ/bGl0ZXJhbD89?="),
+        ] {
+            assert_eq!(encode_mcp_name(value), expected, "source: {value:?}");
+        }
     }
 }

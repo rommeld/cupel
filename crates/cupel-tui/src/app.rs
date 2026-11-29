@@ -577,6 +577,9 @@ impl App {
         if self.is_running() {
             return Some("is still working");
         }
+        if self.recorder.has_active_remote_skill() {
+            return Some("used an MCP skill and cannot be resumed");
+        }
         if !self.input.is_empty() {
             return Some("has unsent text in its input box");
         }
@@ -987,6 +990,10 @@ impl App {
     /// start, and only a unified diff of what changed on disk is appended
     /// to the conversation the full file is never sent twice.
     async fn reload_in_place(mut self, cwd: &std::path::Path) -> Self {
+        if self.recorder.has_active_remote_skill() {
+            self.notice("start a new session to reload configuration after MCP skill activation");
+            return self;
+        }
         self.recorder.reset_jobs().await;
         let state = self.agent.state();
         let registry = self.agent.registry();
