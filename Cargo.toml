@@ -46,6 +46,7 @@ similar = "3"
 thiserror = "2"
 tokio = { version = "1.53.3", features = ["full"] }
 tokio-util = "0.7"
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unicode-normalization = "0.1"
