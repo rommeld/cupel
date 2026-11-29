@@ -158,7 +158,7 @@ impl<'home> Store<'home> {
         let backend = Backend::Keychain(keychain::Keychain::protected(home, &protection)?);
         #[cfg(target_os = "linux")]
         let backend = {
-            let _protection = protection;
+            let _ = protection;
             Backend::File
         };
         Self::from_backend(directory, backend)
