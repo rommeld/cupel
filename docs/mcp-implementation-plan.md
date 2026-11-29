@@ -4,7 +4,7 @@ Start from `develop`. The [code-mode design](mcp-code-mode.md) defines the model
 
 ## First PR: select servers without contacting them
 
-The [MCP registry](../crates/cupel-coding-agent/src/mcp.rs) implements this milestone. Session startup does not load the registry or contact servers yet.
+The [MCP registry](../crates/cupel-coding-agent/src/mcp.rs) implements this milestone. Loading the registry itself does not contact servers.
 
 1. In `cupel-coding-agent`, parse the home-only `config.toml` example in the plugin design. Keep registration IDs, endpoint bindings, and selection separate from secrets. A missing file means an empty registry. Leave `settings.json` and `auth.json` alone.
 2. Implement selection as a pure function of global defaults, the exact canonical project directory, and in-memory session overrides. Return the effective IDs **and the winning scope** so the popup does not need its own resolver.
@@ -15,6 +15,8 @@ The [MCP registry](../crates/cupel-coding-agent/src/mcp.rs) implements this mile
 ## Build sequence
 
 Keep the integration opt-in and use test accounts or synthetic credentials throughout development. Steps 2 and 3 can run in parallel with step 4. The platform work in step 4 is the feasibility test: start it early, even though the first code-mode demonstration does not depend on it.
+
+The discovery preview contacts selected `auth = "none"` endpoints at startup and reload. Discovery runs up to four attempts at once, with a one-second limit per attempt and a shared three-second deadline. Warnings distinguish timed-out attempts from servers that were never attempted. `mcp` accepts `{"operation":"describe","query":"…"}` when at least one server returns tools. The Python declarations are hints, not runtime validation. Discovery uses Streamable HTTP with `2026-07-28` metadata or the earlier `initialize` handshake. The preview does not call remote tools, start a sign-in, or load remote skills.
 
 | Step and dependency | Deliverable and owner | Acceptance check |
 | --- | --- | --- |

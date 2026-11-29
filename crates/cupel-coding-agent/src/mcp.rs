@@ -7,6 +7,16 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 use thiserror::Error;
 
+mod catalog;
+mod http;
+mod session;
+
+#[cfg(test)]
+mod tests;
+
+pub use session::ServerStatus;
+pub(crate) use session::{McpSession, StartupError};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AuthMethod {

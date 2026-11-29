@@ -5,6 +5,7 @@
 //! it, and the two paths would drift.
 
 use async_trait::async_trait;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -19,6 +20,7 @@ use crate::guard::BashGuard;
 use crate::instruction_cache::InstructionCache;
 use crate::jobs::Jobs;
 use crate::loop_killer::LoopKiller;
+use crate::mcp::{McpSession, ServerStatus, StartupError};
 use crate::search::GrepSearch;
 use crate::settings::Settings;
 use crate::skills::{self, Skill};
@@ -108,34 +110,59 @@ pub async fn load(
     registry: &cupel_core::provider::Registry,
     frontend: Frontend,
 ) -> Ingredients {
-    let roots = crate::resources::roots_for(home.clone(), cwd);
+    let home = home.as_deref();
+    load_with_mcp(cwd, home, registry, frontend, McpSession::load(home, cwd)).await
+}
+
+pub(crate) async fn load_with_mcp(
+    cwd: &Path,
+    home: Option<&Path>,
+    registry: &cupel_core::provider::Registry,
+    frontend: Frontend,
+    mcp: impl Future<Output = Result<McpSession, StartupError>>,
+) -> Ingredients {
+    let roots = crate::resources::roots_for(home.map(Path::to_path_buf), cwd);
     let templates = crate::commands::load_prompt_templates(&roots);
-    let (skills, skill_warnings) = skills::discover(home.as_deref(), cwd);
+    let (skills, skill_warnings) = skills::discover(home, cwd);
     let (instructions, context_files, guide_warnings) =
         InstructionCache::load(&roots, &skills).await;
     let instructions = Arc::new(Mutex::new(instructions));
-    let (home_settings, mut warnings) = crate::settings::load_home_settings(home.as_deref());
+    let (home_settings, mut warnings) = crate::settings::load_home_settings(home);
     warnings.extend(skill_warnings);
     warnings.extend(guide_warnings);
     let (project_settings, project_warnings) = crate::settings::load_project_settings(cwd);
     warnings.extend(project_warnings);
     warnings.extend(crate::settings::project_settings_warning(cwd));
-    let (models, model_warnings) =
-        crate::models::build_catalog(registry, home.as_deref(), cwd, &home_settings).await;
+    let ((models, model_warnings), mcp) = tokio::join!(
+        crate::models::build_catalog(registry, home, cwd, &home_settings),
+        mcp,
+    );
     warnings.extend(model_warnings);
-    let (guard, guard_warnings) = BashGuard::from_config(home.as_deref(), cwd);
+    let (guard, guard_warnings) = BashGuard::from_config(home, cwd);
     warnings.extend(guard_warnings);
     let settings = Settings::layered(home_settings, project_settings);
-    let hooks = SessionHooks::new(
+    let mut hooks = SessionHooks::new(
         guard,
         LoopKiller::new(settings.loop_killer_max_repeats()),
-        home.clone(),
+        home.map(Path::to_path_buf),
     );
 
     let mut tools = coding_tools_with_reader(
         cwd,
         ReadTool::new(cwd).with_instructions(Arc::clone(&instructions)),
     );
+    match mcp {
+        Ok(mcp) => {
+            warnings.extend(mcp.warnings());
+            let mcp = Arc::new(mcp);
+            if mcp.has_tools() {
+                let tool = Arc::clone(&mcp);
+                tools.push(tool);
+            }
+            hooks.mcp = Some(mcp);
+        }
+        Err(error) => warnings.push(error.to_string()),
+    }
     let questions = match frontend {
         Frontend::Tui => {
             let (tool, questions) = AskUserTool::new();
@@ -192,6 +219,7 @@ pub struct SessionHooks {
     home: Option<PathBuf>,
     http: reqwest::Client,
     undo: Option<Arc<crate::undo::UndoJournal>>,
+    mcp: Option<Arc<McpSession>>,
 }
 
 impl SessionHooks {
@@ -203,7 +231,12 @@ impl SessionHooks {
             home,
             http: reqwest::Client::new(),
             undo: None,
+            mcp: None,
         }
+    }
+
+    pub fn mcp_servers(&self) -> impl Iterator<Item = (&str, ServerStatus<'_>)> + '_ {
+        self.mcp.iter().flat_map(|session| session.statuses())
     }
 }
 
