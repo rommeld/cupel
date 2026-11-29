@@ -25,6 +25,7 @@ pub struct ServerSentEvent {
 #[derive(Debug, Default)]
 pub struct SseDecoder {
     buffer: Vec<u8>,
+    scan_from: usize,
     event: Option<String>,
     data: Vec<String>,
 }
@@ -45,10 +46,18 @@ impl SseDecoder {
         // Repeatedly carve complete lines off the front of the buffer.
         // A "line" ends at \n, \r, or \r\n (the SSE spec allows all three).
         // The loop ends when no complete line remains, wait for more bytes.
-        while let Some(break_at) = self.buffer.iter().position(|b| *b == b'\n' || *b == b'\r') {
+        loop {
+            let found = self.buffer[self.scan_from..]
+                .iter()
+                .position(|b| matches!(*b, b'\n' | b'\r'));
+            let Some(break_at) = found.map(|offset| self.scan_from + offset) else {
+                self.scan_from = self.buffer.len();
+                break;
+            };
             // If the buffer ends exactly at a '\r' we cannot yet know whether
             // a '\n' follows (a CRLF pair split across chunks). Wait.
             if self.buffer[break_at] == b'\r' && break_at + 1 == self.buffer.len() {
+                self.scan_from = break_at;
                 break;
             }
 
@@ -59,6 +68,7 @@ impl SseDecoder {
 
             // `drain` removes the line *and* its terminator from the buffer.
             let line_bytes: Vec<u8> = self.buffer.drain(..next).collect();
+            self.scan_from = 0;
             let line = String::from_utf8_lossy(&line_bytes[..break_at]).into_owned();
 
             if let Some(event) = self.consume_line(&line) {
@@ -71,6 +81,7 @@ impl SseDecoder {
     /// Some servers omit the final blank line, so a trailing event may only
     /// become visible here.
     pub fn finish(&mut self, out: &mut Vec<ServerSentEvent>) {
+        self.scan_from = 0;
         if !self.buffer.is_empty() {
             let rest: Vec<u8> = core::mem::take(&mut self.buffer);
             let line = String::from_utf8_lossy(&rest).into_owned();
