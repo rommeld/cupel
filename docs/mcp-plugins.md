@@ -44,6 +44,21 @@ With 100 definitions, reading 100 TOML entries is fine. Contact **only selected*
 
 Reject conflicting `enable`/`disable` entries and unknown IDs with a diagnostic, not a broader inherited selection for the affected ID. On invalid TOML, do not connect on startup or overwrite the file. Refuse new dispatch on an invalid reload until the user restores a valid snapshot. Edit config under a cross-process lock: reread, patch only the requested key, preserve comments and unrelated tables, and atomically replace. Refuse stale conflicting edits. A popup displaying an old snapshot must not erase another session's change.
 
+## Startup display
+
+At TUI startup, show `Loaded MCPs` immediately above the existing `Loaded skills` list. Use the same bold heading, `* name [description]` rows, and hanging indent for wrapped text. Draw one horizontal line across the transcript width between the two lists:
+
+```text
+Loaded MCPs
+* cf-docs [Cloudflare documentation]
+* github [GitHub]
+─────────────────────────────────────
+Loaded skills
+* review [Review a pull request]
+```
+
+List only servers connected and ready for this session, ordered by registered ID. Use that ID as the name and the sanitized server title in brackets, or the hostname if no title is available. Disabled, failed, and sign-in-required servers belong in `/plugin`, not under `Loaded MCPs`. Omit empty sections and draw the line only when both lists have entries. With no loaded MCPs, the skills display stays unchanged.
+
 ## One command, scope inside the popup
 
 `/plugin` opens a searchable TUI list. No subcommand or flag. Each row shows the server ID, endpoint, effective selection and its source, and **separate** connection and account status. For example: `github · On (Project default) · Sign-in required`. A stored credential alone is not proof that a server is connected.
