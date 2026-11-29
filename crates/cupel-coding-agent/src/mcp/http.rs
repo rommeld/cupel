@@ -12,6 +12,8 @@ use thiserror::Error;
 
 use cupel_core::sse::{ServerSentEvent, SseDecoder};
 
+use crate::auth::mcp::AuthError;
+use crate::mcp::account::Account;
 use crate::mcp::outcomes::CallOutcomes;
 use crate::mcp::worker::RunError;
 
@@ -27,8 +29,10 @@ const PROTOCOL_VERSION: &str = "mcp-protocol-version";
 
 #[derive(Debug, Error)]
 pub(super) enum DiscoveryError {
-    #[error("the MCP endpoint requires authentication, which this installation cannot provide")]
+    #[error("the MCP endpoint requires sign-in")]
     AuthenticationRequired,
+    #[error("authenticated MCP request failed: {0}")]
+    Account(#[source] AuthError),
     #[error("cannot reach the MCP endpoint")]
     Transport(#[source] reqwest::Error),
     #[error("MCP endpoint returned HTTP {0}")]
@@ -119,6 +123,7 @@ enum Protocol {
 pub(super) struct Connection {
     client: Client,
     endpoint: Url,
+    account: Option<Account>,
     protocol: Protocol,
     next_id: AtomicU32,
     title: Option<String>,
@@ -134,6 +139,10 @@ impl Connection {
         self.supports_skills
     }
 
+    pub(super) fn account_current(&self) -> bool {
+        self.account.as_ref().is_none_or(Account::current)
+    }
+
     pub(super) fn display_title(&self) -> &str {
         self.title
             .as_deref()
@@ -144,15 +153,9 @@ impl Connection {
     pub(super) async fn discover(
         client: Client,
         endpoint: Url,
+        account: Option<Account>,
     ) -> Result<(Self, DiscoveredTools), DiscoveryError> {
-        let mut connection = Self {
-            client,
-            endpoint,
-            protocol: Protocol::Modern,
-            next_id: AtomicU32::new(1),
-            title: None,
-            supports_skills: false,
-        };
+        let mut connection = Self::new(client, endpoint, account);
         let discovery = connection.open().await?;
         let server_info = match connection.protocol {
             Protocol::Modern => &discovery["_meta"]["io.modelcontextprotocol/serverInfo"],
@@ -172,6 +175,18 @@ impl Connection {
             DiscoveredTools::default()
         };
         Ok((connection, tools))
+    }
+
+    pub(super) fn new(client: Client, endpoint: Url, account: Option<Account>) -> Self {
+        Self {
+            client,
+            endpoint,
+            account,
+            protocol: Protocol::Modern,
+            next_id: AtomicU32::new(1),
+            title: None,
+            supports_skills: false,
+        }
     }
 
     async fn open(&mut self) -> Result<Value, DiscoveryError> {
@@ -331,11 +346,10 @@ impl Connection {
             .map_err(|_error| RunError::RequestNotSent)?;
         outcomes
             .dispatch(async {
-                let response = self
-                    .client
-                    .execute(request)
-                    .await
-                    .map_err(|_error| RunError::RemoteReply)?;
+                let response = self.send(request).await.map_err(|error| match error {
+                    DiscoveryError::AuthenticationRequired => RunError::RequestNotSent,
+                    _ => RunError::RemoteReply,
+                })?;
                 let status = response.status();
                 if !(status.is_success() || status.is_client_error() || status.is_server_error()) {
                     return Err(RunError::RemoteReply);
@@ -366,15 +380,23 @@ impl Connection {
         params: Value,
     ) -> Result<Response, DiscoveryError> {
         let request = self.prepare_post(method, id, params)?;
-        let response = self
-            .client
-            .execute(request)
-            .await
-            .map_err(transport_error)?;
+        let response = self.send(request).await?;
         if response.status() == StatusCode::UNAUTHORIZED {
             return Err(DiscoveryError::AuthenticationRequired);
         }
         Ok(response)
+    }
+
+    async fn send(&self, request: Request) -> Result<Response, DiscoveryError> {
+        if let Some(account) = &self.account {
+            return account.send(request).await.map_err(|error| match error {
+                AuthError::SignInRequired | AuthError::Changed => {
+                    DiscoveryError::AuthenticationRequired
+                }
+                other => DiscoveryError::Account(other),
+            });
+        }
+        self.client.execute(request).await.map_err(transport_error)
     }
 
     fn prepare_post(

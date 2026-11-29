@@ -484,7 +484,7 @@ async fn registration_changes_while_skill_replies_are_in_flight() {
                         let mut session =
                             McpSession::discover(&registry, &root.0, &BTreeMap::new(), workspace)
                                 .await?;
-                        session.track_registry(root.0.clone(), move || {
+                        session.track_registry(move || {
                             let mut registry = Registry::default();
                             if let Some(server) = live.lock().unwrap().clone() {
                                 registry.servers.insert("docs".into(), server);
@@ -586,6 +586,85 @@ async fn registration_changes_while_skill_replies_are_in_flight() {
 }
 
 #[tokio::test]
+#[ignore = "requires the pinned Monty runtime binary in CUPEL_TEST_MONTY"]
+async fn selection_edits_preserve_the_other_connections_and_skill_consent() {
+    use crate::mcp::{PluginChange, PluginConfig, ServerStatus, SessionOverride, SessionOverrides};
+
+    let root = ExportDir::new();
+    let docs_connections = Cell::new(0);
+    let ((), requests) = with_fixture(&[("docs", AuthMethod::None), ("tracker", AuthMethod::None)], &["docs"], |request| {
+        let result = match (request.path.as_str(), request.body["method"].as_str().unwrap()) {
+            ("/docs", "server/discover") => {
+                docs_connections.set(docs_connections.get() + 1);
+                let mut result = discovery();
+                result["capabilities"]["tools"] = json!({});
+                result
+            }
+            ("/tracker", "server/discover") => json!({"supportedVersions": ["2026-07-28"], "capabilities": {}}),
+            ("/docs", "tools/list") => json!({"tools": [{"name": "lookup", "annotations": {"readOnlyHint": true}, "inputSchema": {"type": "object"}}]}),
+            ("/docs", "skills/list") => complete(json!({"skills": [top_entry("guide")]})),
+            ("/docs", "resources/read") => {
+                let uri = request.body["params"]["uri"].as_str().unwrap();
+                let text = match uri { TOP => TOP_BODY, GUIDE => "guide", _ => panic!("unexpected resource {uri}") };
+                complete(json!({"contents": [{"uri": uri, "text": text}]}))
+            }
+            ("/docs", "tools/call") => json!({"structuredContent": 2, "content": []}),
+            (path, method) => panic!("unexpected request {path} {method}"),
+        };
+        reply(request, result)
+    }, async |mut registry| {
+        registry.servers.get_mut("docs").unwrap().allow_read.insert("lookup".into());
+        let mut config = PluginConfig { registry, project: root.0.clone(), home: None, overrides: SessionOverrides::default() };
+        let mut ingredients = bootstrap::load_with_mcp(&root.0, None, &ProviderRegistry::new(), Frontend::Tui, async |workspace| {
+            let mut session = McpSession::connect(config.clone(), workspace).await?;
+            session.set_worker_path(Some(std::env::var_os("CUPEL_TEST_MONTY").expect("set the Monty 1.7.0 binary path").into())).await;
+            Ok(session)
+        }).await;
+        let recorder = SessionRecorder::new(None, &root.0, "selection-edit", "test");
+        ingredients.bind_session(&recorder, &root.0);
+        let mut questions = ingredients.questions.take().unwrap();
+        let mut plugins = ingredients.plugins;
+        let original_tool = plugins.tool().unwrap();
+        let describe = json!({"operation": "describe", "query": "lookup"});
+        let catalog = original_tool.execute("describe", describe.clone(), CancellationToken::new(), None).await.unwrap();
+        let tool = &payload(&catalog)["tools"][0];
+        let alias = tool["name"].as_str().unwrap();
+        assert!(tool["revision"].is_string());
+        let run = json!({"operation": "run", "server": "docs", "revision": tool["revision"], "code": format!("{alias}({{}})['data']")});
+        with_answer(&mut questions, original_tool.execute("activate", skill_args(TOP), CancellationToken::new(), None), Answer::Picked(1), || {}).await.unwrap();
+
+        for change in [PluginChange::Global(false), PluginChange::Session(Some(SessionOverride::On))] {
+            config = config.changed("tracker", change).unwrap();
+            (plugins, _, _) = plugins.apply_accepted(config.clone(), &mut ingredients.skills, &recorder).await;
+            assert_eq!(docs_connections.get(), 1, "{change:?} must not reconnect docs");
+        }
+        assert!(matches!(plugins.statuses().find(|(id, _)| *id == "tracker"), Some((_, ServerStatus::Ready { .. }))));
+        let updated_tool = plugins.tool().unwrap();
+        let result = updated_tool.execute("run", run, CancellationToken::new(), None).await.unwrap();
+        assert_eq!(payload(&result), json!(2));
+        let mut guide = skill_args(TOP);
+        guide["path"] = json!("field%20guide.md");
+        let result = updated_tool.execute("guide", guide.clone(), CancellationToken::new(), None).await.unwrap();
+        assert_eq!(payload(&result)["content"], "guide");
+        assert!(questions.try_recv().is_err(), "supporting reads must reuse consent");
+
+        config = config.changed("docs", PluginChange::Session(Some(SessionOverride::Off))).unwrap();
+        (plugins, _, _) = plugins.apply_accepted(config, &mut ingredients.skills, &recorder).await;
+        assert!(plugins.tool().is_none());
+        assert!(ingredients.skills.is_empty());
+        assert!(original_tool.execute("guide", guide, CancellationToken::new(), None).await.is_err());
+        assert!(recorder.has_active_remote_skill(), "disabling docs must not lift its tool restrictions");
+    }).await;
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.body["method"] == "server/discover")
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
 async fn skill_activation_blocks_batched_and_post_compaction_shell_and_resume() {
     let root = ExportDir::new();
     let ((), requests) = with_fixture(&[("docs", AuthMethod::None)], &["docs"], |request| {
@@ -599,12 +678,12 @@ async fn skill_activation_blocks_batched_and_post_compaction_shell_and_resume() 
     }, async |registry| {
         let first = vec![tool_call("activate", "mcp", skill_args(TOP)), tool_call("batched", "bash", json!({"command": "touch ran-in-batch"}))];
         let after = vec![tool_call("later", "bash", json!({"command": "touch ran-after-compaction"}))];
-        let provider = ScriptedProvider(Mutex::new(VecDeque::from([
+        let provider = ScriptedProvider::new([
             (false, first, StopReason::ToolUse, 4000),
             (true, vec![AssistantContent::Text(TextContent::plain("Checkpoint"))], StopReason::Stop, 0),
             (false, after, StopReason::ToolUse, 0),
             (false, vec![AssistantContent::Text(TextContent::plain("Done"))], StopReason::Stop, 0),
-        ])));
+        ]);
         let mut providers = ProviderRegistry::new();
         providers.register(Arc::new(provider));
         let mut ingredients = ingredients(&root, &providers, registry).await;
@@ -867,7 +946,7 @@ fn payload(result: &AgentToolResult) -> Value {
     serde_json::from_str(&text.text).unwrap()
 }
 
-fn tool_call(id: &str, name: &str, arguments: Value) -> AssistantContent {
+pub(super) fn tool_call(id: &str, name: &str, arguments: Value) -> AssistantContent {
     AssistantContent::ToolCall(ToolCall {
         id: id.into(),
         name: name.into(),
@@ -876,8 +955,14 @@ fn tool_call(id: &str, name: &str, arguments: Value) -> AssistantContent {
     })
 }
 
-type ReplyScript = (bool, Vec<AssistantContent>, StopReason, u64);
-struct ScriptedProvider(Mutex<VecDeque<ReplyScript>>);
+pub(super) type ReplyScript = (bool, Vec<AssistantContent>, StopReason, u64);
+pub(super) struct ScriptedProvider(Mutex<VecDeque<ReplyScript>>);
+
+impl ScriptedProvider {
+    pub(super) fn new(script: impl IntoIterator<Item = ReplyScript>) -> Self {
+        Self(Mutex::new(script.into_iter().collect()))
+    }
+}
 
 impl Provider for ScriptedProvider {
     fn api(&self) -> &str {

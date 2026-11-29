@@ -18,6 +18,9 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthChar;
 
+use cupel_coding_agent::mcp::ServerStatus;
+use cupel_coding_agent::skills::{Skill, SkillOrigin};
+
 use crate::terminal_text::sanitize;
 use crate::theme::Theme;
 
@@ -75,8 +78,9 @@ pub enum Cell {
     Notice {
         text: String,
     },
-    LoadedSkills {
+    LoadedResources {
         text: String,
+        skills_start: Option<usize>,
     },
     Usage {
         text: String,
@@ -202,6 +206,62 @@ impl Transcript {
         self.cells.insert(index, cell);
         self.rebuild_running_tools();
         self.dirty = Dirty::Rebuild;
+    }
+
+    pub(crate) fn set_loaded_resources<'a>(
+        &mut self,
+        statuses: impl Iterator<Item = (&'a str, ServerStatus<'a>)>,
+        skills: &[Skill],
+    ) {
+        let mcps: Vec<_> = statuses
+            .filter_map(|(id, status)| match status {
+                ServerStatus::Ready { title, .. } => Some((id, title)),
+                _ => None,
+            })
+            .collect();
+        let mut skills = skills
+            .iter()
+            .filter(|skill| match &skill.origin {
+                SkillOrigin::Mcp { server, .. } => mcps.iter().any(|(id, _)| *id == server),
+                SkillOrigin::Local { .. } => true,
+            })
+            .peekable();
+        let mut text = String::new();
+        let mut skills_start = None;
+        if !mcps.is_empty() {
+            text.push_str("Loaded MCPs");
+            for (id, title) in &mcps {
+                text.push_str(&format!("\n* {} [{title}]", crate::plugins::label(id)));
+            }
+        }
+        if skills.peek().is_some() {
+            if !text.is_empty() {
+                text.push('\n');
+                skills_start = Some(text.len());
+            }
+            text.push_str("Loaded skills");
+            for skill in skills {
+                text.push_str(&format!("\n* {} [{}]", skill.name, skill.description));
+            }
+        }
+        if let Some((index, (previous, previous_start))) =
+            self.cells
+                .iter()
+                .enumerate()
+                .find_map(|(index, cell)| match cell {
+                    Cell::LoadedResources { text, skills_start } => {
+                        Some((index, (text, *skills_start)))
+                    }
+                    _ => None,
+                })
+        {
+            if *previous != text || previous_start != skills_start {
+                self.cells[index] = Cell::LoadedResources { text, skills_start };
+                self.mark_dirty(index);
+            }
+        } else if !text.is_empty() {
+            self.push(Cell::LoadedResources { text, skills_start });
+        }
     }
 
     pub fn clear(&mut self) {
@@ -415,7 +475,7 @@ impl Transcript {
         let mut promoted = None;
         for (index, cell) in self.cells.iter_mut().enumerate().rev() {
             match cell {
-                Cell::Usage { .. } | Cell::Notice { .. } | Cell::LoadedSkills { .. } => {}
+                Cell::Usage { .. } | Cell::Notice { .. } | Cell::LoadedResources { .. } => {}
                 Cell::Assistant { text } => {
                     // take() moves the String out (leaving an empty one
                     // behind) so the cell can be replaced without cloning
@@ -655,7 +715,7 @@ impl Transcript {
             | Cell::Thinking { text, .. }
             | Cell::Error { text }
             | Cell::Notice { text }
-            | Cell::LoadedSkills { text }
+            | Cell::LoadedResources { text, .. }
             | Cell::Usage { text }
             | Cell::Summary { text } => Some(text),
             Cell::Tool { .. } => None,
@@ -859,25 +919,14 @@ fn cell_lines(cell: &Cell, width: usize, theme: &Theme) -> Vec<Line<'static>> {
         Cell::Notice { text } => {
             push_wrapped(&mut out, text, width, theme.notice);
         }
-        Cell::LoadedSkills { text } => {
-            let (heading, items) = text.split_once('\n').unwrap_or((text, ""));
-            push_wrapped(
-                &mut out,
-                heading,
-                width,
-                theme.notice.add_modifier(Modifier::BOLD),
-            );
-            // Skill metadata is single-line, so sanitize each entry separately.
-            for item in items.lines() {
-                let item = sanitize(item.strip_prefix("* ").unwrap_or(item));
-                let chunks = wrap_line(&item, width.saturating_sub(2));
-                for (index, chunk) in chunks.into_iter().enumerate() {
-                    let prefix = if index == 0 { "* " } else { "  " };
-                    out.push(Line::from(Span::styled(
-                        format!("{prefix}{chunk}"),
-                        theme.notice,
-                    )));
-                }
+        Cell::LoadedResources { text, skills_start } => {
+            if let Some(start) = *skills_start {
+                let (mcps, skills) = text.split_at(start);
+                loaded_rows(&mut out, mcps, width, theme);
+                out.push(Line::styled("─".repeat(width), theme.notice));
+                loaded_rows(&mut out, skills, width, theme);
+            } else {
+                loaded_rows(&mut out, text, width, theme);
             }
         }
         Cell::Usage { text } => {
@@ -890,6 +939,26 @@ fn cell_lines(cell: &Cell, width: usize, theme: &Theme) -> Vec<Line<'static>> {
         Cell::Tool { .. } => out.extend(tool_lines(cell, width, theme)),
     }
     out
+}
+
+fn loaded_rows(out: &mut Vec<Line<'static>>, text: &str, width: usize, theme: &Theme) {
+    let Some((heading, items)) = text.split_once('\n') else {
+        return;
+    };
+    push_wrapped(
+        out,
+        heading,
+        width,
+        theme.notice.add_modifier(Modifier::BOLD),
+    );
+    for item in items.lines() {
+        let item = sanitize(item.strip_prefix("* ").unwrap_or(item));
+        let chunks = wrap_line(&item, width.saturating_sub(2));
+        for (index, chunk) in chunks.into_iter().enumerate() {
+            let prefix = if index == 0 { "* " } else { "  " };
+            out.push(Line::styled(format!("{prefix}{chunk}"), theme.notice));
+        }
+    }
 }
 
 fn reasoning_lines(text: &str, collapsed: bool, width: usize, theme: &Theme) -> Vec<Line<'static>> {

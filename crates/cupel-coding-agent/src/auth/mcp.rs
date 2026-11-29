@@ -140,9 +140,9 @@ enum Backend {
     Keychain(keychain::Keychain),
 }
 
-struct InFlightRequest {
+struct InFlightRequest<T = ResourceReply> {
     request: Request,
-    completion: oneshot::Sender<Result<ResourceReply, AuthError>>,
+    completion: oneshot::Sender<Result<T, AuthError>>,
 }
 
 pub struct ResourceReply {
@@ -153,6 +153,10 @@ pub struct ResourceReply {
 impl<'home> Store<'home> {
     pub fn open(home: &'home Path, workspace: WorkspaceExecution) -> Result<Self, AuthError> {
         let protection = workspace.credential_access()?;
+        #[cfg(test)]
+        if workspace == WorkspaceExecution::synthetic() {
+            return Self::synthetic(home);
+        }
         let directory = Self::open_directory(home)?;
         #[cfg(target_os = "macos")]
         let backend = Backend::Keychain(keychain::Keychain::protected(home, &protection)?);
@@ -227,6 +231,10 @@ impl<'home> Store<'home> {
             return Err(AuthError::Changed);
         }
         Ok(record)
+    }
+
+    pub(crate) fn generation(&self, binding: &Binding) -> Result<String, AuthError> {
+        self.load(binding).map(|record| record.generation)
     }
 
     pub fn install(&self, binding: Binding, grant: Grant) -> Result<(), AuthError> {
@@ -329,11 +337,26 @@ impl<'home> Store<'home> {
         request: Request,
         oauth: Option<&OAuthClient<HttpIssuer>>,
     ) -> Result<ResourceReply, AuthError> {
+        let response = self
+            .dispatch_response(binding, request, oauth, |_| true)
+            .await?;
+        HttpIssuer::read_response(response)
+            .await
+            .map_err(|_error| AuthError::ResponseLost)
+    }
+
+    pub(crate) async fn dispatch_response(
+        &self,
+        binding: &Binding,
+        request: Request,
+        oauth: Option<&OAuthClient<HttpIssuer>>,
+        permits: impl Fn(&str) -> bool,
+    ) -> Result<reqwest::Response, AuthError> {
         if oauth.is_some_and(|oauth| !oauth.matches(binding)) {
             return Err(AuthError::Binding);
         }
         let (transport, mut requests) = mpsc::channel(1);
-        let mut operation = std::pin::pin!(self.dispatch(
+        let mut operation = std::pin::pin!(self.dispatch_pinned(
             binding,
             request,
             cupel_core::types::now_ms,
@@ -343,7 +366,8 @@ impl<'home> Store<'home> {
                     .refresh(grant, cupel_core::types::now_ms())
                     .await
             },
-            &transport
+            &transport,
+            permits,
         ));
         let admitted = tokio::select! {
             result = &mut operation => return result,
@@ -351,6 +375,7 @@ impl<'home> Store<'home> {
         };
         let response = self
             .http
+            .0
             .execute(admitted.request)
             .await
             .map_err(|_transport| AuthError::ResponseLost);
@@ -361,18 +386,35 @@ impl<'home> Store<'home> {
         operation.await
     }
 
+    #[cfg(test)]
     async fn dispatch(
+        &self,
+        binding: &Binding,
+        request: Request,
+        now_ms: impl Fn() -> u64,
+        refresh: impl AsyncFnOnce(&OAuthGrant) -> Result<OAuthGrant, AuthError>,
+        transport: &mpsc::Sender<InFlightRequest>,
+    ) -> Result<ResourceReply, AuthError> {
+        self.dispatch_pinned(binding, request, now_ms, refresh, transport, |_| true)
+            .await
+    }
+
+    async fn dispatch_pinned<T>(
         &self,
         binding: &Binding,
         mut request: Request,
         now_ms: impl Fn() -> u64,
         refresh: impl AsyncFnOnce(&OAuthGrant) -> Result<OAuthGrant, AuthError>,
-        transport: &mpsc::Sender<InFlightRequest>,
-    ) -> Result<ResourceReply, AuthError> {
+        transport: &mpsc::Sender<InFlightRequest<T>>,
+        permits: impl Fn(&str) -> bool,
+    ) -> Result<T, AuthError> {
         if request.url().as_str() != binding.endpoint {
             return Err(AuthError::Binding);
         }
         let mut record = self.load(binding)?;
+        if !permits(&record.generation) {
+            return Err(AuthError::Changed);
+        }
         if needs_refresh(&record.grant, now_ms()) {
             let _refresh = self.refresh_lock(binding).await?;
             let generation = record.generation;
@@ -409,7 +451,7 @@ impl<'home> Store<'home> {
         let response = {
             let _admission = self.directory.lock()?;
             let current = self.load(binding).map_err(changed_if_missing)?;
-            if current.generation != record.generation {
+            if current.generation != record.generation || !permits(&current.generation) {
                 return Err(AuthError::Changed);
             }
             if needs_refresh(&current.grant, now_ms()) {
@@ -442,7 +484,7 @@ impl<'home> Store<'home> {
         .await
     }
 
-    async fn sign_out(
+    pub(crate) async fn sign_out(
         &self,
         binding: &Binding,
         revoke: impl for<'a> AsyncFnOnce(Option<&'a OAuthGrant>) -> Revocation,
@@ -497,12 +539,16 @@ impl HttpIssuer {
     }
 
     async fn execute(&self, request: Request) -> Result<ResourceReply, AuthError> {
-        const LIMIT: usize = 256 * 1024;
-        let mut response = self
+        let response = self
             .0
             .execute(request)
             .await
             .map_err(|_transport| AuthError::IssuerUnavailable)?;
+        Self::read_response(response).await
+    }
+
+    async fn read_response(mut response: reqwest::Response) -> Result<ResourceReply, AuthError> {
+        const LIMIT: usize = 256 * 1024;
         let status = response.status();
         let mut body = Vec::new();
         while let Some(chunk) = response

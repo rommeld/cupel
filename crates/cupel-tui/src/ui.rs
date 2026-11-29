@@ -123,14 +123,22 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &Theme) {
     );
     let question_gap = u16::from(app.question.is_some() && available >= 9);
     let question_budget = (area.height / 2).min(available.saturating_sub(2 * question_gap));
-    let question = question_pane(
-        app,
-        Rect {
-            height: question_budget,
-            ..area
-        },
-        theme,
-    );
+    let mutation = app
+        .question
+        .as_ref()
+        .is_some_and(|open| open.pending.is_mutation_approval());
+    let question = if mutation {
+        None
+    } else {
+        question_pane(
+            app,
+            Rect {
+                height: question_budget,
+                ..area
+            },
+            theme,
+        )
+    };
     let question_rows = question.as_ref().map_or(0, |pane| pane.height);
     let [
         transcript_area,
@@ -153,6 +161,9 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &Theme) {
     ])
     .areas(area);
 
+    let plugins = app.meta.plugins.clone();
+    let plugin_view = plugins.view();
+    app.refresh_loaded_view(&plugin_view);
     render_transcript(frame, app, transcript_area, theme);
     if let Some(question) = question {
         render_question(frame, question, question_area, theme);
@@ -166,6 +177,22 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &Theme) {
     render_autocomplete(frame, app, area, transcript_area, model_area, theme);
     if let Some(popup) = &mut app.usage_popup {
         crate::usage::render(frame, popup, area, theme);
+    }
+    if let Some(popup) = app.plugin_popup() {
+        popup.render(frame, area, theme, &plugins, &plugin_view);
+    }
+    if app.plugin_account_pending() {
+        let area = area.inner(ratatui::layout::Margin::new(2, 1));
+        frame.render_widget(Clear, area);
+        frame.render_widget(
+            Paragraph::new("Waiting for MCP account action · Esc close")
+                .block(Block::bordered().title(" MCP account "))
+                .style(theme.popup),
+            area,
+        );
+    }
+    if mutation {
+        render_mutation(frame, app, area, theme);
     }
 }
 
@@ -412,6 +439,50 @@ fn question_pane(app: &App, area: Rect, theme: &Theme) -> Option<QuestionPane> {
 
 /// Paint a viewport derived from the selection, no second scroll state can become
 /// stale after Up/Down, a resize, or a switch to another session.
+fn render_mutation(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &Theme) {
+    let block = Block::bordered()
+        .title(" Review one MCP mutation ")
+        .style(theme.popup);
+    let inner = block.inner(area);
+    let Some(open) = &mut app.question else {
+        return;
+    };
+    let question = open.pending.question();
+    let mut lines: Vec<_> = question
+        .question
+        .lines()
+        .flat_map(|line| {
+            line.as_bytes()
+                .chunks(usize::from(inner.width.max(1)))
+                .map(|part| Line::from(String::from_utf8_lossy(part).into_owned()))
+        })
+        .collect();
+    lines.push(Line::default());
+    for (index, option) in question.options.iter().enumerate() {
+        lines.push(Line::styled(
+            option.label.clone(),
+            if index == open.selected {
+                theme.popup_selected
+            } else {
+                theme.popup_row
+            },
+        ));
+    }
+    let fits = inner.width >= 40 && lines.len() < usize::from(inner.height);
+    open.review_visible = fits;
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+    if fits {
+        lines.push(Line::from("↑/↓ choose · Enter confirm · Esc cancel"));
+        frame.render_widget(Paragraph::new(lines), inner);
+    } else {
+        frame.render_widget(
+            Paragraph::new("Review does not fit. Enlarge the terminal or press Esc to cancel."),
+            inner,
+        );
+    }
+}
+
 fn render_question(frame: &mut Frame<'_>, pane: QuestionPane, area: Rect, theme: &Theme) {
     let inner = pane.block.inner(area);
     let visible = usize::from(inner.height);
@@ -648,6 +719,7 @@ fn render_input(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &Theme)
     // Place the real terminal cursor at the editing position. (ratatui hides
     // it unless the app explicitly positions it each frame.)
     if app.usage_popup.is_none()
+        && app.plugin_popup().is_none()
         && !inner.is_empty()
         && (scroll..scroll + visible).contains(&cursor_line)
     {
@@ -805,6 +877,7 @@ pub(crate) mod tests {
                 warnings: Vec::new(),
                 context_files: Vec::new(),
                 skills: Vec::new(),
+                plugins: cupel_coding_agent::mcp::Plugins::default(),
                 base_system_prompt: String::new(),
             },
             recorder,
@@ -1239,6 +1312,7 @@ pub(crate) mod tests {
                 warnings: Vec::new(),
                 context_files: Vec::new(),
                 skills: Vec::new(),
+                plugins: cupel_coding_agent::mcp::Plugins::default(),
                 base_system_prompt: String::new(),
             },
             recorder,
@@ -1559,6 +1633,7 @@ pub(crate) mod tests {
                 warnings: Vec::new(),
                 context_files: Vec::new(),
                 skills: Vec::new(),
+                plugins: cupel_coding_agent::mcp::Plugins::default(),
                 base_system_prompt: String::new(),
             },
             recorder,
@@ -1655,6 +1730,7 @@ pub(crate) mod tests {
                 warnings: Vec::new(),
                 context_files: Vec::new(),
                 skills: Vec::new(),
+                plugins: cupel_coding_agent::mcp::Plugins::default(),
                 base_system_prompt: String::new(),
             },
             recorder,
@@ -2196,6 +2272,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn skills_refresh_on_new_session_and_hot_reload_with_tui_notices() {
         use crate::app::ReloadTarget;
+        use cupel_coding_agent::mcp::ServerStatus;
 
         let root = std::env::temp_dir().join(format!("cupel-ui-skills-{}", std::process::id()));
         let app = test_app_with_home(&root, "cupel-current");
@@ -2211,14 +2288,56 @@ pub(crate) mod tests {
             "[mcp.servers.login]\nurl = \"https://example.invalid/mcp\"\nauth = \"oauth\"\n";
         std::fs::write(&config, registration).unwrap();
 
-        let app = app.hot_reload(ReloadTarget::New).await;
+        let mut app = app.hot_reload(ReloadTarget::New).await;
         assert!(app.agent.state().system_prompt.contains("First skill"));
         assert!(app.transcript.cells().iter().any(|cell| matches!(
             cell,
-            Cell::LoadedSkills { text } if text == "Loaded skills\n* first [First skill]"
+            Cell::LoadedResources { text, skills_start: None } if text == "Loaded skills\n* first [First skill]"
         )));
         let session_id = app.recorder.session_id().to_string();
         assert!(!has_notice(&app, "authenticated MCP is unsupported"));
+        app.transcript.set_loaded_resources(
+            [
+                (
+                    "docs",
+                    ServerStatus::Ready {
+                        title: "Example documentation",
+                        tool_count: 2,
+                    },
+                ),
+                ("login", ServerStatus::AuthenticationRequired),
+                ("offline", ServerStatus::Unavailable),
+            ]
+            .into_iter(),
+            &app.meta.skills,
+        );
+        let rendered = app.transcript.to_lines(16, None, &CUPEL);
+        let loaded_cell = app
+            .transcript
+            .cells()
+            .iter()
+            .position(|cell| matches!(cell, Cell::LoadedResources { .. }))
+            .unwrap();
+        let loaded: Vec<_> = rendered
+            .lines
+            .iter()
+            .zip(&rendered.cell_at)
+            .filter_map(|(line, cell)| (*cell == Some(loaded_cell)).then_some(line))
+            .map(ToString::to_string)
+            .map(|line| line.trim_end().to_owned())
+            .collect();
+        assert_eq!(
+            loaded,
+            [
+                "Loaded MCPs",
+                "* docs [Example",
+                "  documentation]",
+                "────────────────",
+                "Loaded skills",
+                "* first [First",
+                "  skill]",
+            ],
+        );
 
         std::fs::remove_file(&first).unwrap();
         let broken = root.join("home/skills/broken/SKILL.md");
@@ -2257,7 +2376,9 @@ pub(crate) mod tests {
             .cells()
             .iter()
             .enumerate()
-            .filter_map(|(index, cell)| matches!(cell, Cell::LoadedSkills { .. }).then_some(index))
+            .filter_map(|(index, cell)| {
+                matches!(cell, Cell::LoadedResources { .. }).then_some(index)
+            })
             .collect();
         let [index] = loaded.as_slice() else {
             panic!("expected one loaded skills notice, found {loaded:?}");
@@ -2268,6 +2389,12 @@ pub(crate) mod tests {
         );
 
         let rendered = app.transcript.to_lines(16, None, &CUPEL);
+        assert!(
+            rendered
+                .lines
+                .iter()
+                .all(|line| !line.to_string().contains('─'))
+        );
         let lines: Vec<_> = rendered
             .lines
             .iter()
@@ -2297,6 +2424,370 @@ pub(crate) mod tests {
             cell,
             Cell::Notice { text } if text.starts_with("It was not possible to load the skill.")
         )));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn plugin_popup_applies_scopes_without_overwriting_other_sessions() {
+        use crate::app::ReloadTarget;
+        use cupel_coding_agent::mcp::SelectionSource;
+
+        fn choose(app: &mut App, down: usize) {
+            run_command(app, "/plugin");
+            type_text(app, "example.invalid");
+            press(app, KeyCode::Enter);
+            for _ in 0..down {
+                press(app, KeyCode::Down);
+            }
+        }
+
+        fn selection(app: &App) -> (bool, SelectionSource) {
+            let row = app
+                .meta
+                .plugins
+                .rows()
+                .find(|row| row.id == "tracker")
+                .unwrap();
+            (row.enabled, row.source)
+        }
+
+        let root =
+            std::env::temp_dir().join(format!("cupel-ui-plugin-scopes-{}", std::process::id()));
+        let first = test_app_with_home(&root, "first");
+        let config = root.join("home/config.toml");
+        let unrelated = "# keep this comment\n[other]\nvalue = 7 # keep this too\n";
+        let original = format!(
+            "{unrelated}\n[mcp.servers.tracker]\nurl = \"https://example.invalid/mcp\"\nauth = \"oauth\"\n"
+        );
+        std::fs::write(&config, &original).unwrap();
+        let mut first = first.hot_reload(ReloadTarget::Current).await;
+        let other_project = root.join("other-project");
+        std::fs::create_dir_all(&other_project).unwrap();
+        let mut second = App::open(
+            &other_project,
+            first.meta.home.clone(),
+            first.agent.registry(),
+            first.carry(),
+            "second".into(),
+            Vec::new(),
+        )
+        .await;
+        let mut stale = test_app_with_home(&root, "stale")
+            .hot_reload(ReloadTarget::Current)
+            .await;
+
+        choose(&mut first, 4);
+        let screen = draw(&mut first, 100, 22);
+        assert!(
+            screen.contains("After applying: On (Project default)"),
+            "{screen}"
+        );
+        choose(&mut second, 6);
+        press(&mut first, KeyCode::Enter);
+        press(&mut second, KeyCode::Enter);
+        tokio::join!(first.apply_pending_plugin(), second.apply_pending_plugin());
+        assert_eq!(selection(&first), (true, SelectionSource::Project));
+        assert_eq!(selection(&second), (true, SelectionSource::Global));
+        assert_eq!(selection(&stale), (false, SelectionSource::DefaultOff));
+        let saved = std::fs::read_to_string(&config).unwrap();
+        assert!(saved.contains(unrelated), "{saved}");
+        assert!(saved.contains("default = [\"tracker\"]"), "{saved}");
+        assert!(saved.contains("enable = [\"tracker\"]"), "{saved}");
+
+        choose(&mut stale, 7);
+        press(&mut stale, KeyCode::Enter);
+        stale.apply_pending_plugin().await;
+        assert!(draw(&mut stale, 100, 22).contains("the registration or selected default changed"));
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), saved);
+
+        choose(&mut first, 2);
+        press(&mut first, KeyCode::Enter);
+        first.apply_pending_plugin().await;
+        assert_eq!(selection(&first), (false, SelectionSource::Session));
+        let first = first.hot_reload(ReloadTarget::Current).await;
+        assert_eq!(selection(&first), (false, SelectionSource::Session));
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), saved);
+        assert!(first.agent.state().messages.is_empty());
+
+        let dir = first.recorder.sessions_dir().unwrap();
+        std::fs::create_dir_all(dir).unwrap();
+        let header = serde_json::json!({"version": 1, "sessionId": "saved", "cwd": first.meta.cwd, "model": "test-model", "startedAt": 1_000});
+        let prompt =
+            serde_json::to_string(&cupel_agent::AgentMessage::user_text("saved prompt")).unwrap();
+        std::fs::write(dir.join("saved.jsonl"), format!("{header}\n{prompt}\n")).unwrap();
+        let resumed = first
+            .hot_reload(ReloadTarget::Resume("saved prompt".into()))
+            .await;
+        assert_eq!(resumed.recorder.session_id(), "saved");
+        assert_eq!(selection(&resumed), (true, SelectionSource::Project));
+        assert!(
+            resumed
+                .agent
+                .tools()
+                .iter()
+                .all(|tool| tool.name() != "mcp")
+        );
+        let mut new = resumed.hot_reload(ReloadTarget::New).await;
+        assert_eq!(selection(&new), (true, SelectionSource::Project));
+        assert!(!root.join("home/auth.json").exists());
+
+        choose(&mut new, 7);
+        press(&mut new, KeyCode::Enter);
+        new.apply_pending_plugin().await;
+        assert_eq!(selection(&new), (true, SelectionSource::Project));
+        let after_global_off = std::fs::read_to_string(&config).unwrap();
+        assert!(
+            after_global_off.contains("default = []"),
+            "{after_global_off}"
+        );
+
+        choose(&mut new, 7);
+        assert!(draw(&mut new, 100, 22).contains("https://example.invalid/mcp"));
+        std::fs::write(&config, unrelated).unwrap();
+        let screen = draw(&mut new, 100, 22);
+        assert!(screen.contains("Registration changed"), "{screen}");
+        assert!(!screen.contains("https://example.invalid/mcp"), "{screen}");
+        press(&mut new, KeyCode::Enter);
+        new.apply_pending_plugin().await;
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), unrelated);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn plugin_popup_registers_rebinds_and_removes_without_touching_other_aliases() {
+        use crate::app::ReloadTarget;
+        use cupel_coding_agent::mcp::SelectionSource;
+        use tokio::net::TcpListener;
+
+        fn control(app: &mut App, ch: char) {
+            app.on_terminal_event(Event::Key(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::CONTROL,
+            )));
+        }
+
+        fn choose(app: &mut App, id: &str, index: usize) {
+            run_command(app, "/plugin");
+            type_text(app, id);
+            press(app, KeyCode::Enter);
+            for _ in 0..index {
+                press(app, KeyCode::Down);
+            }
+            press(app, KeyCode::Enter);
+        }
+
+        async fn register(app: &mut App, id: &str, url: &str) {
+            run_command(app, "/plugin");
+            control(app, 'r');
+            type_text(app, id);
+            press(app, KeyCode::Tab);
+            app.on_terminal_event(Event::Paste(url.to_owned()));
+            press(app, KeyCode::Enter);
+            assert!(draw(app, 108, 22).contains("New registrations start off."));
+            press(app, KeyCode::Enter);
+            app.apply_pending_plugin().await;
+        }
+
+        async fn observe_connection(listener: &TcpListener) {
+            let (socket, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            drop(socket);
+        }
+
+        let root =
+            std::env::temp_dir().join(format!("cupel-ui-plugin-registry-{}", std::process::id()));
+        let initial = test_app_with_home(&root, "registry");
+        let path = root.join("home/config.toml");
+        let unrelated = "# keep this comment\n[other]\nvalue = 7\n";
+        std::fs::write(&path, unrelated).unwrap();
+        let mut app = initial.hot_reload(ReloadTarget::Current).await;
+        let original = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        original.set_nonblocking(true).unwrap();
+        let url = format!("https://{}/mcp", original.local_addr().unwrap());
+        register(&mut app, "tracker", &url).await;
+        register(&mut app, "alias", &url).await;
+        assert_eq!(app.meta.plugins.rows().count(), 2);
+        assert!(
+            app.meta
+                .plugins
+                .rows()
+                .all(|row| !row.enabled && row.source == SelectionSource::DefaultOff)
+        );
+        assert_eq!(
+            original.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        let original = TcpListener::from_std(original).unwrap();
+
+        choose(&mut app, "tracker", 6);
+        tokio::join!(app.apply_pending_plugin(), observe_connection(&original));
+        assert!(app.meta.plugins.rows().any(|row| row.id == "tracker"
+            && row.enabled
+            && row.source == SelectionSource::Global));
+        let project = root.join("proj");
+        let (sibling, ()) = tokio::join!(
+            App::open(
+                &project,
+                app.meta.home.clone(),
+                app.agent.registry(),
+                app.carry(),
+                "registry-sibling".into(),
+                Vec::new()
+            ),
+            observe_connection(&original),
+        );
+        assert!(sibling.meta.plugins.rows().any(|row| row.id == "tracker"));
+
+        let replacement = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let new_url = format!("https://{}/new", replacement.local_addr().unwrap());
+        let before = std::fs::read_to_string(&path).unwrap();
+        choose(&mut app, "tracker", 8);
+        control(&mut app, 'u');
+        app.on_terminal_event(Event::Paste(new_url.clone()));
+        press(&mut app, KeyCode::Enter);
+        let screen = draw(&mut app, 108, 22);
+        assert!(
+            screen.contains(&format!("Current: {url} · none")),
+            "{screen}"
+        );
+        assert!(
+            screen.contains(&format!("Proposed: {new_url} · none")),
+            "{screen}"
+        );
+        app.apply_pending_plugin().await;
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        press(&mut app, KeyCode::Enter);
+        tokio::join!(app.apply_pending_plugin(), observe_connection(&replacement));
+        assert!(
+            app.meta
+                .plugins
+                .rows()
+                .any(|row| row.id == "tracker" && row.server.url().as_str() == new_url)
+        );
+        assert_eq!(
+            sibling
+                .meta
+                .plugins
+                .rows()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            ["alias"]
+        );
+
+        choose(&mut app, "alias", 5);
+        app.apply_pending_plugin().await;
+        choose(&mut app, "tracker", 4);
+        app.apply_pending_plugin().await;
+        let with_defaults = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            with_defaults.contains("enable = [\"tracker\"]")
+                && with_defaults.contains("disable = [\"alias\"]")
+        );
+        let with_defaults = format!(
+            "{with_defaults}\n[mcp.projects.\"/other-project\"]\nenable = [\"alias\"] # keep this default\ndisable = [\"tracker\"]\n"
+        );
+        std::fs::write(&path, &with_defaults).unwrap();
+        choose(&mut app, "tracker", 9);
+        assert!(draw(&mut app, 108, 22).contains("Remove registration: tracker?"));
+        app.apply_pending_plugin().await;
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), with_defaults);
+        press(&mut app, KeyCode::Enter);
+        app.apply_pending_plugin().await;
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !saved.contains("tracker") && saved.contains(unrelated),
+            "{saved}"
+        );
+        assert!(saved.contains("disable = [\"alias\"]"), "{saved}");
+        assert!(
+            saved.contains("enable = [\"alias\"] # keep this default"),
+            "{saved}"
+        );
+        assert_eq!(
+            app.meta
+                .plugins
+                .rows()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            ["alias"]
+        );
+
+        register(&mut app, "tracker", &url).await;
+        assert_eq!(
+            sibling
+                .meta
+                .plugins
+                .rows()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            ["alias"]
+        );
+        assert!(!root.join("home/auth.json").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn hot_reload_discards_overrides_for_removed_or_rebound_plugins() {
+        use crate::app::ReloadTarget;
+        use cupel_coding_agent::mcp::SelectionSource;
+
+        async fn enable(app: &mut App, id: &str) {
+            run_command(app, "/plugin");
+            type_text(app, id);
+            press(app, KeyCode::Enter);
+            press(app, KeyCode::Down);
+            press(app, KeyCode::Enter);
+            app.apply_pending_plugin().await;
+        }
+
+        fn selection(app: &App, id: &str) -> Option<(bool, SelectionSource)> {
+            app.meta
+                .plugins
+                .rows()
+                .find(|row| row.id == id)
+                .map(|row| (row.enabled, row.source))
+        }
+
+        let root =
+            std::env::temp_dir().join(format!("cupel-ui-plugin-bindings-{}", std::process::id()));
+        let app = test_app_with_home(&root, "bindings");
+        let path = root.join("home/config.toml");
+        let docs = "[mcp.servers.docs]\nurl = 'https://docs.invalid/mcp'\nauth = 'oauth'\n";
+        let original = format!(
+            "{docs}[mcp.servers.tracker]\nurl = 'https://tracker.invalid/mcp'\nauth = 'oauth'\n"
+        );
+        let rebound = original.replace("tracker.invalid", "replacement.invalid");
+        std::fs::write(&path, &original).unwrap();
+        let mut app = app.hot_reload(ReloadTarget::Current).await;
+        let on = Some((true, SelectionSource::Session));
+        let off = Some((false, SelectionSource::DefaultOff));
+        enable(&mut app, "docs").await;
+        for (edited, expected) in [(rebound.as_str(), off), (docs, None)] {
+            enable(&mut app, "tracker").await;
+            app = app.hot_reload(ReloadTarget::Current).await;
+            assert_eq!(selection(&app, "tracker"), on);
+            assert_eq!(selection(&app, "docs"), on);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+            std::fs::write(&path, edited).unwrap();
+            app = app.hot_reload(ReloadTarget::Current).await;
+            assert_eq!(selection(&app, "tracker"), expected);
+            assert_eq!(selection(&app, "docs"), on);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+
+            std::fs::write(&path, &original).unwrap();
+            app = app.hot_reload(ReloadTarget::Current).await;
+            assert_eq!(
+                selection(&app, "tracker"),
+                off,
+                "restoring a binding must not restore its override"
+            );
+            assert_eq!(selection(&app, "docs"), on);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -3209,6 +3700,7 @@ pub(crate) mod tests {
                 warnings: Vec::new(),
                 context_files: Vec::new(),
                 skills: Vec::new(),
+                plugins: cupel_coding_agent::mcp::Plugins::default(),
                 base_system_prompt: String::new(),
             },
             recorder,
@@ -3730,6 +4222,7 @@ pub(crate) mod tests {
                 warnings: Vec::new(),
                 context_files: Vec::new(),
                 skills: Vec::new(),
+                plugins: cupel_coding_agent::mcp::Plugins::default(),
                 base_system_prompt: String::new(),
             },
             recorder,
@@ -4117,6 +4610,7 @@ pub(crate) mod tests {
                 warnings: Vec::new(),
                 context_files: Vec::new(),
                 skills: Vec::new(),
+                plugins: cupel_coding_agent::mcp::Plugins::default(),
                 base_system_prompt: String::new(),
             },
             recorder,

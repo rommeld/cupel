@@ -360,6 +360,7 @@ async fn run() -> Result<Option<cupel_tui::sessions::Restart>, AppError> {
         warnings: ingredients.warnings,
         context_files: ingredients.context_files,
         skills: ingredients.skills,
+        plugins: ingredients.plugins,
         base_system_prompt: ingredients.base_system_prompt,
     };
 
