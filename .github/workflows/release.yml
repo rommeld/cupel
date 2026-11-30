@@ -16,6 +16,10 @@ concurrency:
   group: release
   queue: max
 
+env:
+  LEGACY_RELEASE: https://github.com/rommeld/cupel/releases/download/v0.54.0
+  LEGACY_CHECKSUMS: .github/requirements/cupel-v0.54.0.sha256sums
+
 jobs:
   prepare:
     if: >-
@@ -125,23 +129,53 @@ jobs:
 
       - name: Package
         run: |
-          tar -czf ${{ matrix.artifact }}.tar.gz cupel cupel-acp LICENSE README.md \
+          set -euo pipefail
+          worker=$(python3 packaging/mcp_worker.py ${{ matrix.artifact }})
+          tar -czf ${{ matrix.artifact }}.tar.gz cupel-bundle cupel cupel-acp "$worker" LICENSE-monty LICENSE README.md \
             -C crates/cupel-acp examples
           shasum -a 256 ${{ matrix.artifact }}.tar.gz > sha256sums.txt
 
-      - name: Verify release archive and clean installation
-        run: python3 packaging/check-release.py ${{ matrix.artifact }}.tar.gz sha256sums.txt
+      - name: Verify release archive, installation, and upgrade
+        run: |
+          previous="$RUNNER_TEMP/${{ matrix.artifact }}.tar.gz"
+          curl -fsSL "$LEGACY_RELEASE/${{ matrix.artifact }}.tar.gz" -o "$previous"
+          python3 packaging/check-release.py ${{ matrix.artifact }}.tar.gz sha256sums.txt \
+            "$previous" "$LEGACY_CHECKSUMS"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ matrix.artifact }}
-          path: ${{ matrix.artifact }}.tar.gz
+          path: |
+            ${{ matrix.artifact }}.tar.gz
+            sha256sums.txt
           if-no-files-found: error
           overwrite: true
 
-  publish:
+  verify-macos-intel:
     needs: [prepare, build]
     if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.prepare.outputs.tag && format('refs/tags/{0}', needs.prepare.outputs.tag) || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cupel-macos-universal
+          path: dist
+      - run: |
+          previous="$RUNNER_TEMP/cupel-macos-universal.tar.gz"
+          curl -fsSL "$LEGACY_RELEASE/cupel-macos-universal.tar.gz" -o "$previous"
+          python3 packaging/check-release.py dist/cupel-macos-universal.tar.gz dist/sha256sums.txt \
+            "$previous" "$LEGACY_CHECKSUMS"
+
+  publish:
+    needs: [prepare, build, verify-macos-intel]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.verify-macos-intel.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -152,12 +186,13 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          merge-multiple: true
           path: dist
 
       - name: Checksums
         working-directory: dist
-        run: sha256sum cupel-*.tar.gz > sha256sums.txt
+        run: |
+          mv cupel-*/cupel-*.tar.gz .
+          sha256sum cupel-*.tar.gz > sha256sums.txt
 
       - name: Publish GitHub release
         working-directory: dist

@@ -1,9 +1,9 @@
 # Releasing and packaging cupel
 
-Each release has three platform archives. Starting with the ACP packaging
-release, each contains `cupel`, `cupel-acp`, `LICENSE`, `README.md`, and ACP client
-examples under `examples/`. Archive names and the published `sha256sums.txt`
-stay unchanged, so existing Cupel installers and `/update` remain compatible.
+Each release has three platform archives. Each contains `cupel`, `cupel-acp`, the
+versioned Monty worker, a `cupel-bundle` declaration, both licenses, `README.md`,
+and the ACP client examples under `examples/`. Archive names and `sha256sums.txt`
+stay unchanged.
 
 ## Automatic releases
 
@@ -54,24 +54,54 @@ that the tag matches the committed workspace version and changelog section.
 
 Re-running a release uses the workflow definition from the original run.
 
-Both executables go into `${CUPEL_INSTALL_DIR:-${CUPEL_HOME:-$HOME/.cupel}/bin}`.
-The installer preserves compatibility with older `cupel`-only archives and
-warns that ACP needs a newer release. Re-running it updates both executables;
-the TUI's `/update` still updates only `cupel`.
+The installer and `/update` verify the release archive and install the worker
+and both frontends into `${CUPEL_INSTALL_DIR:-${CUPEL_HOME:-$HOME/.cupel}/bin}`.
+Both take a lock in that directory before replacing executables. If replacement
+fails, they restore the previous files before returning an error. If the process
+is killed and cannot roll back, the next verified installation attempt restores
+the previous files before applying the archive. Keep `.cupel-install-pending`
+in place until recovery completes. This protects writer operations, not a
+process that starts while files are being replaced.
+
+Older worker files stay in place for processes that still need them. Archives
+with no declaration and no Monty files use the legacy layout: `cupel` and an
+optional `cupel-acp`.
+
+If the `/update` you run predates bundle support, it replaces only `cupel`.
+Rerun `install.sh` once to install `cupel-acp` and the worker. Future updates
+install all three. The installer requires `sha256sum` or `shasum`. Installation
+and updates use the system `lockf` on macOS and require `flock` on Linux.
 
 ### Artifact verification
 
-Before upload, every release runner verifies the actual archive's checksum,
-both executable files and their `--help`, installation into a clean default and
-custom home/bin directory without Rust, and an ACP initialize/session/prompt
-exchange using loopback fake inference. macOS also checks both universal slices.
-All three build/run checks must pass before the release can be published.
+The release build downloads [hash-pinned Monty wheels](../.github/requirements/mcp-worker.txt)
+and extracts the worker and its license. It writes one line, `v1 <worker-version>`,
+to `cupel-bundle` using the version in `Cargo.lock`. The installer and `/update`
+use the version in the incoming declaration, not the version in the running
+Cupel. They require both frontends, `LICENSE-monty`, and exactly one executable
+named `cupel-monty-<worker-version>`. The worker must report the declared version
+before any live executable is replaced.
 
-To repeat the checks locally on a matching host (Python 3.12+, no Python packages):
+The macOS archive has a universal worker. The Linux archives use static musl
+workers. Installed executables do not need a Python distribution.
+
+Before publication, release jobs check the archive checksum, both frontends,
+and the worker version. They exercise a clean install and an upgrade from the
+published v0.54.0 archive. After both, the installed ACP completes a prompt
+with no registry and joins two dependent MCP reads with its sibling worker.
+The MCP fixture checks that the intermediate data stays out of inference. It
+also removes or replaces the worker and checks that `describe` survives but
+`run` fails without an interpreter fallback. Both servers run on loopback.
+The macOS checks run on native Apple Silicon and Intel runners.
+
+To repeat the checks locally on a matching host, use Python 3.12+ and OpenSSL.
+Download the candidate and the matching v0.54.0 archive first. The checks run
+offline and need no Python packages, credentials, or system trust changes.
 
 ```sh
 python3 -m unittest discover -s packaging -p 'test_*.py' -v
-python3 packaging/check-release.py /path/to/cupel-<platform>.tar.gz /path/to/sha256sums.txt
+python3 packaging/check-release.py candidate/cupel-macos-universal.tar.gz candidate/sha256sums.txt \
+	previous/cupel-macos-universal.tar.gz .github/requirements/cupel-v0.54.0.sha256sums
 ```
 
 The installer test serves local fixtures through a fake `curl`; it never fetches
@@ -112,6 +142,19 @@ delete `release.yml` + `install.sh`, run `dist init`, commit its output.
 | macOS (Apple Silicon + Intel) | universal binary |
 | Linux x86_64 / aarch64 | static musl binaries, any distro (kill/timeout handling verified by CI since v0.1.1-beta) |
 | Windows | not yet: the bash tool is Unix-only (process groups, `kill`) |
+
+### MCP preview release evidence
+
+| Target | Worker in the archive | Local evidence |
+| --- | --- | --- |
+| macOS arm64 | Monty 1.7.0, universal | Native on macOS 26.7.3. The installed ACP passed both smoke tests after a clean install and after upgrade from v0.54.0. |
+| macOS x86_64 | Same universal worker | The ACP and worker slices passed the MCP smoke test under Rosetta after warmup. The first attempt advertised only `describe`. Native Intel remains unverified locally. |
+| Linux x86_64 | Monty 1.7.0, static musl | Hash and ELF inspection only. Native install and upgrade are release checks. |
+| Linux aarch64 | Monty 1.7.0, static musl | Hash and ELF inspection only. Native install and upgrade are release checks. |
+
+The seven Rust tests that require Monty passed on macOS arm64 with the bundled
+worker. The dependent join test also checked that a missing or wrong-version
+worker leaves `describe` available but rejects `run`.
 
 ### Persistent MCP authentication
 

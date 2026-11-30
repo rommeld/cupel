@@ -40,7 +40,7 @@ def load_script(path):
 
 
 def installed(release, archive, sums, root):
-    release.verify_archive(archive, sums, root / "archive")
+    release.verify_archive(archive, sums, root / "archive", require_worker=False)
     result, binaries, home = release.install(archive, sums, root / "install")
     require(result.returncode == 0, result.stdout)
     for name in ("cupel", "cupel-acp"):
