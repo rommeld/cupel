@@ -267,7 +267,7 @@ impl<T: IssuerTransport> OAuthClient<T> {
         decode(&reply)
     }
 
-    pub(super) async fn revoke(&self, grant: Option<&OAuthGrant>) -> Revocation {
+    pub(crate) async fn revoke(&self, grant: Option<&OAuthGrant>) -> Revocation {
         let (Some(url), Some(grant)) = (&self.revoke, grant) else {
             return Revocation::NotSupported;
         };

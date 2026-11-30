@@ -98,6 +98,7 @@ pub struct PendingQuestion {
     question: Question,
     reply: oneshot::Sender<Answer>,
     host_approval: bool,
+    mutation_approval: bool,
 }
 
 impl PendingQuestion {
@@ -111,6 +112,7 @@ impl PendingQuestion {
                 question,
                 reply,
                 host_approval: false,
+                mutation_approval: false,
             },
             answer,
         )
@@ -126,6 +128,17 @@ impl PendingQuestion {
     #[must_use]
     pub fn is_host_approval(&self) -> bool {
         self.host_approval
+    }
+
+    pub(crate) fn mutation(question: Question) -> (Self, oneshot::Receiver<Answer>) {
+        let (mut pending, reply) = Self::approval(question);
+        pending.mutation_approval = true;
+        (pending, reply)
+    }
+
+    #[must_use]
+    pub fn is_mutation_approval(&self) -> bool {
+        self.mutation_approval
     }
 
     /// The question, for the frontend to show.

@@ -16,7 +16,29 @@ auth = "none"
 allow_read = ["list_issues", "get_owners"]
 ```
 
-Use only operations you have verified are read-only. Cupel also requires the server to declare `readOnlyHint: true`, but that claim is not proof. Omitting `allow_read` grants no calls. There is no write approval, authenticated MCP, or cross-server dispatch in this preview.
+Use only operations you have verified are read-only. Cupel also requires the server to declare `readOnlyHint: true`, but that claim is not proof. Omitting `allow_read` grants no calls from Python. There is no cross-server dispatch.
+
+## Manage plugins in the TUI
+
+Open `/plugin` and press **Ctrl+R** to register an endpoint. Enter an ID and an HTTPS URL. Use **Tab** to move between fields and the arrow keys to choose an authentication method. Press **Enter** to review the registration, then **Enter** to save it. New registrations start off and Cupel does not contact them until you enable them.
+
+Search by ID or endpoint, select a row, and press **Enter** to open its actions. Choose **Edit registration** to review the current and proposed endpoint and authentication method. A binding change clears read grants and the session override for that ID. Choose **Remove registration** to delete the registration and its defaults after confirmation. Removal stops use in other live sessions without affecting other IDs at the same endpoint.
+
+Choose a scope to change selection without editing the registration. Check the effective selection before applying the change.
+
+- **Session** changes the open session. In-place hot reload keeps the override. A new or resumed session uses saved defaults.
+- **Default → This project** saves a choice for the exact project directory shown in the popup. **Inherit** removes the project choice.
+- **Default → All projects** changes the global default. Project defaults and session overrides still take precedence.
+
+If a default edit conflicts with a change from another session, reload and review it again. Plain mode and ACP use saved defaults without opening the popup.
+
+## Protected installations
+
+No installation currently verifies the workspace isolation needed for authenticated MCP and mutation approval. These actions stay unavailable on unsupported installations. A setting cannot enable them.
+
+On a protected installation, the registration's popup actions include **Sign in** for OAuth or **Set token** for a static header. Tokens go in a masked field, not into chat or `config.toml`. OAuth uses the registration's approved issuer, public client ID, and optional scopes under `[mcp.servers.<id>.oauth]`. The client must accept a loopback `/oauth/callback` redirect with a dynamic port. **Sign out** removes the local credential in all sessions without changing selection defaults. The TUI reports whether the provider confirmed revocation.
+
+The protected TUI can review a single `mcp.mutate` request outside Python. Check the registration, endpoint, tool, and complete JSON arguments before selecting **Send this operation once**. If the review does not fit, enlarge the terminal or cancel. Cancelling sends nothing. Cupel does not replay a request if its outcome is uncertain. Plain mode and ACP cannot approve a mutation.
 
 ## Run the preview
 

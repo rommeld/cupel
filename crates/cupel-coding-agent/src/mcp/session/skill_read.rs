@@ -24,7 +24,8 @@ const SKILL_IO_BUDGET: Duration = Duration::from_secs(5);
 #[derive(Default)]
 pub(super) struct SessionSkills {
     policy: OnceLock<Arc<SkillPolicy>>,
-    dispatch: Mutex<()>,
+    unbound_policy: Arc<SkillPolicy>,
+    dispatch: Arc<Mutex<()>>,
     // Only skills/list assigns public aliases. skills/get may refresh an entry, not list it.
     aliases: BTreeMap<String, BTreeMap<String, String>>,
     approval: Option<UnboundedSender<PendingQuestion>>,
@@ -43,8 +44,8 @@ impl SessionSkills {
         let _ = self.policy.set(policy);
     }
 
-    pub(super) fn active(&self) -> bool {
-        self.policy.get().is_some_and(|policy| policy.active())
+    pub(super) fn policy(&self) -> &Arc<SkillPolicy> {
+        self.policy.get().unwrap_or(&self.unbound_policy)
     }
 
     pub(super) fn approval_channel(&self) -> Result<&UnboundedSender<PendingQuestion>, SkillError> {
@@ -59,19 +60,55 @@ impl SessionSkills {
         entry.check_activation_size()
     }
 
-    pub(super) fn configure(
-        &mut self,
-        servers: &mut BTreeMap<String, ServerState>,
-        rows: &mut Vec<Skill>,
-        approval: Option<UnboundedSender<PendingQuestion>>,
-    ) {
+    pub(super) fn set_approval(&mut self, approval: Option<UnboundedSender<PendingQuestion>>) {
         self.approval = approval;
+    }
+
+    pub(super) fn retaining(
+        &self,
+        servers: &BTreeMap<String, Arc<ServerState>>,
+        rows: &mut Vec<Skill>,
+    ) -> Self {
+        rows.retain(|skill| match &skill.origin {
+            SkillOrigin::Local { .. } => true,
+            SkillOrigin::Mcp { server, .. } => servers.contains_key(server),
+        });
+        let aliases = self
+            .aliases
+            .iter()
+            .filter(|(id, _)| servers.contains_key(*id))
+            .map(|(id, aliases)| (id.clone(), aliases.clone()))
+            .collect();
+        Self {
+            policy: self.policy.clone(),
+            unbound_policy: Arc::clone(&self.unbound_policy),
+            dispatch: Arc::clone(&self.dispatch),
+            aliases,
+            approval: self.approval.clone(),
+        }
+    }
+
+    pub(super) async fn add_listed(
+        &mut self,
+        servers: &BTreeMap<String, Arc<ServerState>>,
+        rows: &mut Vec<Skill>,
+    ) {
         let mut used: BTreeSet<String> = rows.iter().map(|skill| skill.name.clone()).collect();
+        used.extend(
+            self.aliases
+                .values()
+                .flat_map(|aliases| aliases.values().cloned()),
+        );
         for (id, state) in servers {
-            let ServerState::Ready(server) = state else {
+            let ServerState::Ready(server) = state.as_ref() else {
                 continue;
             };
-            for entry in server.skills.get_mut().latest_entries() {
+            if self.aliases.contains_key(id) {
+                continue;
+            }
+            let catalog = server.skills.lock().await;
+            let mut aliases = BTreeMap::new();
+            for entry in catalog.latest_entries() {
                 let base = format!("mcp:{}/{}", skills::label(id, 96), entry.name());
                 let mut name = base.clone();
                 let mut number = 1;
@@ -82,29 +119,24 @@ impl SessionSkills {
                 if self.check_activation(entry).is_ok() {
                     rows.push(listed_row(id, &name, entry));
                 }
-                self.aliases
-                    .entry(id.clone())
-                    .or_default()
-                    .insert(entry.uri().to_owned(), name);
+                aliases.insert(entry.uri().to_owned(), name);
             }
+            self.aliases.insert(id.clone(), aliases);
         }
     }
 
-    pub(super) async fn describe(
+    pub(super) async fn describe<'a>(
         &self,
-        session: &McpSession,
+        connected: impl Iterator<Item = (&'a str, &'a ReadyServer)> + Send,
         query: &str,
     ) -> (Vec<SkillMatch>, bool) {
         let query = query.to_lowercase();
         let mut rows = Vec::new();
-        for (id, aliases) in &self.aliases {
-            let Some(ServerState::Ready(server)) = session.servers.get(id) else {
+        for (id, server) in connected {
+            let Some(aliases) = self.aliases.get(id) else {
                 continue;
             };
             let catalog = server.skills.lock().await;
-            if session.check_current_grant(id, server, None).is_err() {
-                continue;
-            }
             for (uri, name) in aliases {
                 let Some(entry) = catalog.latest_entry(uri) else {
                     continue;
@@ -156,7 +188,7 @@ impl SessionSkills {
                 );
             }
         };
-        let Some(ServerState::Ready(server)) = session.servers.get(id) else {
+        let Some(ServerState::Ready(server)) = session.servers.get(id).map(Arc::as_ref) else {
             return Err("MCP skill server is not connected".into());
         };
         if !server.connection.supports_skills() {
@@ -169,11 +201,11 @@ impl SessionSkills {
             () = cancel.cancelled() => return Err(SkillError::Cancelled.into()),
             lock = self.dispatch.lock() => lock,
         };
-        let policy = self.policy.get_or_init(Arc::default);
+        let policy = self.policy();
         if !policy.permits_origin(id) {
             return Err(SkillError::Origin.into());
         }
-        let check_grant = || session.check_current_grant(id, server, None);
+        let check_grant = || session.check_current_grants(id, server, &[]);
         check_grant()?;
         let (entry, approved) = {
             let catalog = server.skills.lock().await;

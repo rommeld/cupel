@@ -65,6 +65,7 @@ pub struct SessionMeta {
     pub warnings: Vec<String>,
     pub context_files: Vec<crate::resources::ContextFile>,
     pub skills: Vec<crate::skills::Skill>,
+    pub plugins: crate::mcp::Plugins,
     pub base_system_prompt: String,
 }
 

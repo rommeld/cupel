@@ -262,6 +262,10 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         description: "Save a selected MCP artifact: /mcp-export <id> <path>",
     },
     BuiltinCommand {
+        name: "plugin",
+        description: "Manage MCP selection and defaults",
+    },
+    BuiltinCommand {
         name: "model",
         description: "Switch model: /model <id> (no argument lists them)",
     },

@@ -256,7 +256,7 @@ fn finish(home: Option<PathBuf>, credential: &OAuthCredential) -> Result<String,
 /// never through a shell (cmd.exe re parses metacharacters, which would
 /// make URLs injectable), always detached, always best effort (the
 /// notice above shows the URL either way).
-fn open_browser(url: &str) {
+pub(crate) fn open_browser(url: &str) {
     let (command, args): (&str, Vec<&str>) = if cfg!(target_os = "macos") {
         ("open", vec![url])
     } else if cfg!(windows) {
