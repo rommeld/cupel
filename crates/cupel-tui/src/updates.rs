@@ -409,13 +409,15 @@ mod tests {
         );
         assert!(has_notice(sessions.active(), &text));
 
-        let failed = Err(UpdateError::Network("offline".to_string()));
+        let failed = Err(UpdateError::Install(
+            "bundle replacement stopped".to_string(),
+        ));
         assert!(
             updates
                 .on_event(UpdateEvent::Done(failed), &mut sessions)
                 .is_none()
         );
-        let text = "update failed: cannot reach GitHub: offline";
+        let text = "update failed: cannot install: bundle replacement stopped";
         assert!(has_notice(sessions.active(), text));
         assert!(matches!(updates.state, State::Idle));
     }

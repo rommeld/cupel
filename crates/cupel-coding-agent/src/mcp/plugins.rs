@@ -486,6 +486,7 @@ impl PluginConfig {
                 set_string(registration, "binding_revision", &revision);
                 registration.remove("allow_read");
                 registration.remove("oauth");
+                registration.remove("tls_ca_pem");
                 server.binding_revision = Some(revision);
                 if registering {
                     self.clear_references(id);

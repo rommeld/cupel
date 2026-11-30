@@ -70,7 +70,7 @@ enum Unavailable {
     #[error("discovery not attempted because the session reached its MCP connection limit")]
     Limit,
     #[error("cannot initialize the MCP HTTP client: {0}")]
-    Client(#[source] reqwest::Error),
+    Client(#[source] Arc<reqwest::Error>),
     #[error(transparent)]
     Connection(#[from] http::DiscoveryError),
 }
@@ -373,16 +373,7 @@ impl McpSession {
             return session;
         }
 
-        let client = match http::client() {
-            Ok(client) => client,
-            Err(error) => {
-                let state = Arc::new(ServerState::Unavailable(Unavailable::Client(error)));
-                for (id, _) in selected {
-                    session.servers.insert(id, Arc::clone(&state));
-                }
-                return session;
-            }
-        };
+        let client = http::client(None).map_err(Arc::new);
         let startup_deadline = Instant::now() + STARTUP_BUDGET;
         let attempts = stream::iter(selected)
             .map(|(id, server)| {
@@ -394,6 +385,11 @@ impl McpSession {
                     }
                     let deadline = startup_deadline.min(started + ATTEMPT_BUDGET);
                     let discovery = async {
+                        let client = match server.tls_ca_pem.as_deref() {
+                            Some(pem) => http::client(Some(pem)).map_err(Arc::new),
+                            None => client,
+                        }
+                        .map_err(Unavailable::Client)?;
                         let account = if server.auth() == AuthMethod::None {
                             None
                         } else {
