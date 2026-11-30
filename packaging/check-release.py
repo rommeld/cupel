@@ -154,6 +154,12 @@ def main():
                  str(install_dir / "cupel-acp"), str(install_dir / worker)],
                 check=True, timeout=120,
             )
+            if not upgrade:
+                subprocess.run(
+                    [sys.executable, str(extracted / "examples/mcp_benchmark.py"),
+                     "--acp", str(install_dir / "cupel-acp"), "--output", str(root / "offline-benchmark.json")],
+                    check=True, timeout=90,
+                )
         print(f"PASS: {args.archive.name}: clean install, upgrade, ACP with and without MCP")
 
 

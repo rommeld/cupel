@@ -156,6 +156,72 @@ The seven Rust tests that require Monty passed on macOS arm64 with the bundled
 worker. The dependent join test also checked that a missing or wrong-version
 worker leaves `describe` available but rejects `run`.
 
+### Code-mode benchmark
+
+Run the [benchmark](../crates/cupel-acp/examples/mcp_benchmark.py) against an
+installed `cupel-acp` with its sibling Monty worker. It needs Python 3.12+ and
+OpenSSL. The default uses scripted inference and needs no credentials:
+
+```sh
+python3 crates/cupel-acp/examples/mcp_benchmark.py --acp "$HOME/.cupel/bin/cupel-acp" \
+	--rounds 3 --warm-runs 2 --output offline-benchmark.json
+```
+
+The eager baseline exposes all 50 tool schemas. The searchable baseline starts
+with `search_tools` and adds matching schemas after a search. Code mode runs
+through the installed ACP frontend and its real `mcp` tool. The inference relay
+exposes only that tool and sends the same system and user prompts as the direct
+baselines. All three call the same loopback tracker. Remote call counts include
+`tools/call` requests, not catalog requests or searches.
+
+Each cold sample starts a fresh client. Warm samples reuse that client with a
+fresh conversation, so no task answers carry over. Time includes session setup,
+catalog discovery, inference, and tool execution. Cold and warm refer to the
+client, not to the provider's cache. The report records each sample and compares
+the median of each phase. It reports lookup deltas separately from join deltas.
+
+For live evidence, set `CUPEL_BENCHMARK_API_KEY` in the environment. Pass the
+provider's HTTPS base URL and exact model ID. **`--live` can incur charges.**
+By default the run has 12 conversations with at most eight model turns each.
+Use a new report filename:
+
+```sh
+python3 crates/cupel-acp/examples/mcp_benchmark.py --acp "$HOME/.cupel/bin/cupel-acp" \
+	--live --api-base https://api.openai.com/v1 --model "$BENCHMARK_MODEL" --output live-benchmark.json
+```
+
+The report sums the provider's `usage.prompt_tokens` for each conversation and
+records cached input tokens separately when the provider reports them. These
+are token counts, not prices. If usage is missing, the report leaves the count
+unavailable. The join gate requires correct answers backed by both reads. Code
+mode must use fewer turns and fewer provider-reported input tokens than both
+baselines in both phases. Keep the report if the gate fails. Do not remove the
+preview label until the live benchmark and release checks pass.
+
+#### Recorded offline run
+
+Native macOS arm64, three rounds and two warm conversations per round. Each
+row has three cold and six warm samples. Wall time is the local median in
+milliseconds. Scripted inference reports no input tokens and does not measure
+provider latency or billing.
+
+| Task | Mode | Correct | Turns, cold / warm | Remote calls, cold / warm | Provider input tokens | Wall ms, cold / warm |
+| --- | --- | --- | --- | --- | --- | --- |
+| Lookup | Eager | 9/9 | 2 / 2 | 1 / 1 | Not measured | 4.5 / 3.7 |
+| Lookup | Searchable | 9/9 | 3 / 3 | 1 / 1 | Not measured | 4.2 / 3.8 |
+| Lookup | Code | 9/9 | 3 / 3 | 1 / 1 | Not measured | 58.9 / 31.7 |
+| Join | Eager | 9/9 | 3 / 3 | 2 / 2 | Not measured | 5.5 / 4.9 |
+| Join | Searchable | 9/9 | 4 / 4 | 2 / 2 | Not measured | 5.0 / 4.5 |
+| Join | Code | 9/9 | 3 / 3 | 2 / 2 | Not measured | 63.8 / 35.5 |
+
+**Single lookup.** Code mode took one more scripted turn than eager direct
+tools and matched searchable direct tools. It was slower than both in this
+local run.
+
+**Dependent join.** Code mode saved one scripted turn over searchable direct
+tools and tied eager direct tools. Live provider evidence is still pending.
+MCP remains in preview.
+
 ### Persistent MCP authentication
 
 No release target supports persistent MCP authentication. TUI, plain mode, and ACP

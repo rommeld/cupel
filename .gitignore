@@ -6,6 +6,7 @@
 !/crates/cupel-coding-agent/examples/grep-ranking.rs
 !/crates/cupel-coding-agent/examples/grep-ranking.tsv
 /crates/cupel-acp/examples/*
+!/crates/cupel-acp/examples/mcp_benchmark.py
 !/crates/cupel-acp/examples/mcp_smoke.py
 /crates/.DS_Store
 
