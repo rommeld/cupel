@@ -55,12 +55,15 @@ fn transport_error(error: reqwest::Error) -> DiscoveryError {
     DiscoveryError::Transport(error.without_url())
 }
 
-pub(super) fn client() -> Result<Client, reqwest::Error> {
-    Client::builder()
+pub(super) fn client(tls_ca_pem: Option<&str>) -> Result<Client, reqwest::Error> {
+    let mut builder = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .build()
-        .map_err(reqwest::Error::without_url)
+        .retry(reqwest::retry::never());
+    if let Some(pem) = tls_ca_pem {
+        let ca = reqwest::Certificate::from_pem(pem.as_bytes())?;
+        builder = builder.tls_certs_only([ca]);
+    }
+    builder.build().map_err(reqwest::Error::without_url)
 }
 
 #[derive(Deserialize, PartialEq)]

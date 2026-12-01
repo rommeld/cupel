@@ -132,6 +132,7 @@ async fn with_fixture<T>(
                         allow_read: BTreeSet::new(),
                         binding_revision: None,
                         oauth: None,
+                        tls_ca_pem: None,
                     },
                 )
             })
@@ -322,7 +323,12 @@ async fn code_mode_joins_dependent_reads_and_only_returns_the_selection() {
         )
         .await
         .unwrap();
-        for worker in [None, Some(std::env::current_exe().unwrap())] {
+        use std::os::unix::fs::PermissionsExt as _;
+        let workers = ExportDir::new();
+        let mismatched = workers.0.join("monty");
+        std::fs::write(&mismatched, "#!/bin/sh\necho 'monty-runtime 0.0.0'\n").unwrap();
+        std::fs::set_permissions(&mismatched, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for worker in [None, Some(mismatched)] {
             session.set_worker_path(worker).await;
             assert_eq!(session.parameters()["properties"]["operation"]["enum"], json!(["describe"]));
             let discovered = describe(&session, "").await;
@@ -628,7 +634,7 @@ async fn interrupted_synthetic_writes_preserve_outcomes_without_replay() {
             FixtureReply::Send(Reply::json(json!({"jsonrpc": "2.0", "id": request.body["id"], "result": result})))
         }, async |registry| {
             let endpoint = registry.servers["fixture"].url().clone();
-            let (connection, _) = Connection::discover(http::client().unwrap(), endpoint, None).await.unwrap();
+            let (connection, _) = Connection::discover(http::client(None).unwrap(), endpoint, None).await.unwrap();
             let outcomes = CallOutcomes::default();
             let cancel = CancellationToken::new();
             let code = "write_fixture({'step': 'first', 'marker': 'fixture-private-argument'})\nwrite_fixture({'step': 'second'})";

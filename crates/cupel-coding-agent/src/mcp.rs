@@ -64,6 +64,7 @@ pub struct Server {
     allow_read: BTreeSet<String>,
     binding_revision: Option<String>,
     oauth: Option<Box<OAuthSettings>>,
+    tls_ca_pem: Option<Box<str>>,
 }
 
 impl Server {
@@ -75,6 +76,7 @@ impl Server {
             allow_read: BTreeSet::new(),
             binding_revision: None,
             oauth: None,
+            tls_ca_pem: None,
         })
     }
 
@@ -92,6 +94,7 @@ impl Server {
         self.binding_revision == other.binding_revision
             && self.same_destination(other)
             && self.oauth == other.oauth
+            && self.tls_ca_pem == other.tls_ca_pem
     }
 
     pub(super) fn same_destination(&self, other: &Self) -> bool {
@@ -149,6 +152,10 @@ pub enum ConfigError {
     InvalidEndpoint { id: String, reason: &'static str },
     #[error("invalid binding revision for MCP server {id:?}")]
     InvalidBindingRevision { id: String },
+    #[error(
+        "tls_ca_pem for MCP server {id:?} requires auth = \"none\" and a nonempty PEM of at most 16 KiB"
+    )]
+    InvalidTlsCa { id: String },
     #[error("unknown MCP registration in {scope}")]
     UnknownServer { scope: &'static str },
     #[error("MCP project key {project:?} must use the exact canonical session directory")]
@@ -197,6 +204,7 @@ struct ServerConfig {
     auth: AuthMethod,
     binding_revision: Option<String>,
     oauth: Option<Box<OAuthSettings>>,
+    tls_ca_pem: Option<Box<str>>,
     #[serde(default)]
     allow_read: BTreeSet<String>,
 }
@@ -325,6 +333,11 @@ impl Registry {
             }) {
                 return Err(ConfigError::InvalidBindingRevision { id });
             }
+            if server.tls_ca_pem.as_ref().is_some_and(|pem| {
+                server.auth != AuthMethod::None || pem.trim().is_empty() || pem.len() > 16 * 1024
+            }) {
+                return Err(ConfigError::InvalidTlsCa { id });
+            }
             registry.servers.insert(
                 id,
                 Server {
@@ -333,6 +346,7 @@ impl Registry {
                     allow_read: server.allow_read,
                     binding_revision: server.binding_revision,
                     oauth: server.oauth,
+                    tls_ca_pem: server.tls_ca_pem,
                 },
             );
         }

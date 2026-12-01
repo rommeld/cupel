@@ -1,9 +1,9 @@
 # Releasing and packaging cupel
 
-Each release has three platform archives. Starting with the ACP packaging
-release, each contains `cupel`, `cupel-acp`, `LICENSE`, `README.md`, and ACP client
-examples under `examples/`. Archive names and the published `sha256sums.txt`
-stay unchanged, so existing Cupel installers and `/update` remain compatible.
+Each release has three platform archives. Each contains `cupel`, `cupel-acp`, the
+versioned Monty worker, a `cupel-bundle` declaration, both licenses, `README.md`,
+and the ACP client examples under `examples/`. Archive names and `sha256sums.txt`
+stay unchanged.
 
 ## Automatic releases
 
@@ -54,24 +54,54 @@ that the tag matches the committed workspace version and changelog section.
 
 Re-running a release uses the workflow definition from the original run.
 
-Both executables go into `${CUPEL_INSTALL_DIR:-${CUPEL_HOME:-$HOME/.cupel}/bin}`.
-The installer preserves compatibility with older `cupel`-only archives and
-warns that ACP needs a newer release. Re-running it updates both executables;
-the TUI's `/update` still updates only `cupel`.
+The installer and `/update` verify the release archive and install the worker
+and both frontends into `${CUPEL_INSTALL_DIR:-${CUPEL_HOME:-$HOME/.cupel}/bin}`.
+Both take a lock in that directory before replacing executables. If replacement
+fails, they restore the previous files before returning an error. If the process
+is killed and cannot roll back, the next verified installation attempt restores
+the previous files before applying the archive. Keep `.cupel-install-pending`
+in place until recovery completes. This protects writer operations, not a
+process that starts while files are being replaced.
+
+Older worker files stay in place for processes that still need them. Archives
+with no declaration and no Monty files use the legacy layout: `cupel` and an
+optional `cupel-acp`.
+
+If the `/update` you run predates bundle support, it replaces only `cupel`.
+Rerun `install.sh` once to install `cupel-acp` and the worker. Future updates
+install all three. The installer requires `sha256sum` or `shasum`. Installation
+and updates use the system `lockf` on macOS and require `flock` on Linux.
 
 ### Artifact verification
 
-Before upload, every release runner verifies the actual archive's checksum,
-both executable files and their `--help`, installation into a clean default and
-custom home/bin directory without Rust, and an ACP initialize/session/prompt
-exchange using loopback fake inference. macOS also checks both universal slices.
-All three build/run checks must pass before the release can be published.
+The release build downloads [hash-pinned Monty wheels](../.github/requirements/mcp-worker.txt)
+and extracts the worker and its license. It writes one line, `v1 <worker-version>`,
+to `cupel-bundle` using the version in `Cargo.lock`. The installer and `/update`
+use the version in the incoming declaration, not the version in the running
+Cupel. They require both frontends, `LICENSE-monty`, and exactly one executable
+named `cupel-monty-<worker-version>`. The worker must report the declared version
+before any live executable is replaced.
 
-To repeat the checks locally on a matching host (Python 3.12+, no Python packages):
+The macOS archive has a universal worker. The Linux archives use static musl
+workers. Installed executables do not need a Python distribution.
+
+Before publication, release jobs check the archive checksum, both frontends,
+and the worker version. They exercise a clean install and an upgrade from the
+published v0.54.0 archive. After both, the installed ACP completes a prompt
+with no registry and joins two dependent MCP reads with its sibling worker.
+The MCP fixture checks that the intermediate data stays out of inference. It
+also removes or replaces the worker and checks that `describe` survives but
+`run` fails without an interpreter fallback. Both servers run on loopback.
+The macOS checks run on native Apple Silicon and Intel runners.
+
+To repeat the checks locally on a matching host, use Python 3.12+ and OpenSSL.
+Download the candidate and the matching v0.54.0 archive first. The checks run
+offline and need no Python packages, credentials, or system trust changes.
 
 ```sh
 python3 -m unittest discover -s packaging -p 'test_*.py' -v
-python3 packaging/check-release.py /path/to/cupel-<platform>.tar.gz /path/to/sha256sums.txt
+python3 packaging/check-release.py candidate/cupel-macos-universal.tar.gz candidate/sha256sums.txt \
+	previous/cupel-macos-universal.tar.gz .github/requirements/cupel-v0.54.0.sha256sums
 ```
 
 The installer test serves local fixtures through a fake `curl`; it never fetches
@@ -112,6 +142,85 @@ delete `release.yml` + `install.sh`, run `dist init`, commit its output.
 | macOS (Apple Silicon + Intel) | universal binary |
 | Linux x86_64 / aarch64 | static musl binaries, any distro (kill/timeout handling verified by CI since v0.1.1-beta) |
 | Windows | not yet: the bash tool is Unix-only (process groups, `kill`) |
+
+### MCP preview release evidence
+
+| Target | Worker in the archive | Local evidence |
+| --- | --- | --- |
+| macOS arm64 | Monty 1.7.0, universal | Native on macOS 26.7.3. The installed ACP passed both smoke tests after a clean install and after upgrade from v0.54.0. |
+| macOS x86_64 | Same universal worker | The ACP and worker slices passed the MCP smoke test under Rosetta after warmup. The first attempt advertised only `describe`. Native Intel remains unverified locally. |
+| Linux x86_64 | Monty 1.7.0, static musl | Hash and ELF inspection only. Native install and upgrade are release checks. |
+| Linux aarch64 | Monty 1.7.0, static musl | Hash and ELF inspection only. Native install and upgrade are release checks. |
+
+The seven Rust tests that require Monty passed on macOS arm64 with the bundled
+worker. The dependent join test also checked that a missing or wrong-version
+worker leaves `describe` available but rejects `run`.
+
+### Code-mode benchmark
+
+Run the [benchmark](../crates/cupel-acp/examples/mcp_benchmark.py) against an
+installed `cupel-acp` with its sibling Monty worker. It needs Python 3.12+ and
+OpenSSL. The default uses scripted inference and needs no credentials:
+
+```sh
+python3 crates/cupel-acp/examples/mcp_benchmark.py --acp "$HOME/.cupel/bin/cupel-acp" \
+	--rounds 3 --warm-runs 2 --output offline-benchmark.json
+```
+
+The eager baseline exposes all 50 tool schemas. The searchable baseline starts
+with `search_tools` and adds matching schemas after a search. Code mode runs
+through the installed ACP frontend and its real `mcp` tool. The inference relay
+exposes only that tool and sends the same system and user prompts as the direct
+baselines. All three call the same loopback tracker. Remote call counts include
+`tools/call` requests, not catalog requests or searches.
+
+Each cold sample starts a fresh client. Warm samples reuse that client with a
+fresh conversation, so no task answers carry over. Time includes session setup,
+catalog discovery, inference, and tool execution. Cold and warm refer to the
+client, not to the provider's cache. The report records each sample and compares
+the median of each phase. It reports lookup deltas separately from join deltas.
+
+For live evidence, set `CUPEL_BENCHMARK_API_KEY` in the environment. Pass the
+provider's HTTPS base URL and exact model ID. **`--live` can incur charges.**
+By default the run has 12 conversations with at most eight model turns each.
+Use a new report filename:
+
+```sh
+python3 crates/cupel-acp/examples/mcp_benchmark.py --acp "$HOME/.cupel/bin/cupel-acp" \
+	--live --api-base https://api.openai.com/v1 --model "$BENCHMARK_MODEL" --output live-benchmark.json
+```
+
+The report sums the provider's `usage.prompt_tokens` for each conversation and
+records cached input tokens separately when the provider reports them. These
+are token counts, not prices. If usage is missing, the report leaves the count
+unavailable. The join gate requires correct answers backed by both reads. Code
+mode must use fewer turns and fewer provider-reported input tokens than both
+baselines in both phases. Keep the report if the gate fails. Do not remove the
+preview label until the live benchmark and release checks pass.
+
+#### Recorded offline run
+
+Native macOS arm64, three rounds and two warm conversations per round. Each
+row has three cold and six warm samples. Wall time is the local median in
+milliseconds. Scripted inference reports no input tokens and does not measure
+provider latency or billing.
+
+| Task | Mode | Correct | Turns, cold / warm | Remote calls, cold / warm | Provider input tokens | Wall ms, cold / warm |
+| --- | --- | --- | --- | --- | --- | --- |
+| Lookup | Eager | 9/9 | 2 / 2 | 1 / 1 | Not measured | 4.5 / 3.7 |
+| Lookup | Searchable | 9/9 | 3 / 3 | 1 / 1 | Not measured | 4.2 / 3.8 |
+| Lookup | Code | 9/9 | 3 / 3 | 1 / 1 | Not measured | 58.9 / 31.7 |
+| Join | Eager | 9/9 | 3 / 3 | 2 / 2 | Not measured | 5.5 / 4.9 |
+| Join | Searchable | 9/9 | 4 / 4 | 2 / 2 | Not measured | 5.0 / 4.5 |
+| Join | Code | 9/9 | 3 / 3 | 2 / 2 | Not measured | 63.8 / 35.5 |
+
+**Single lookup.** Code mode took one more scripted turn than eager direct
+tools and matched searchable direct tools. It was slower than both in this
+local run.
+
+**Dependent join.** Code mode saved one scripted turn over searchable direct
+tools and tied eager direct tools. Live provider evidence is still pending.
+MCP remains in preview.
 
 ### Persistent MCP authentication
 

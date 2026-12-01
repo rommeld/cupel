@@ -18,6 +18,8 @@ allow_read = ["list_issues", "get_owners"]
 
 Use only operations you have verified are read-only. Cupel also requires the server to declare `readOnlyHint: true`, but that claim is not proof. Omitting `allow_read` grants no calls from Python. There is no cross-server dispatch.
 
+For an anonymous server with a private certificate authority, set `tls_ca_pem` in its registration to the trusted CA certificate in PEM format. Use a TOML multiline string. Cupel uses only that CA for this registration and still checks the HTTPS hostname. The setting does not affect other registrations or system trust. Editing the endpoint or authentication method in `/plugin` clears the CA.
+
 ## Manage plugins in the TUI
 
 Open `/plugin` and press **Ctrl+R** to register an endpoint. Enter an ID and an HTTPS URL. Use **Tab** to move between fields and the arrow keys to choose an authentication method. Press **Enter** to review the registration, then **Enter** to save it. New registrations start off and Cupel does not contact them until you enable them.
@@ -42,7 +44,9 @@ The protected TUI can review a single `mcp.mutate` request outside Python. Check
 
 ## Run the preview
 
-Development builds look for the trusted Monty 1.7.0 runtime next to the Cupel executable, named `cupel-monty-1.7.0` with the platform's executable suffix. Without it, `run` is unavailable. A version mismatch stops execution. Release packaging does not install the worker yet. Cupel never falls back to system Python.
+Release archives include the version of Monty that Cupel expects. The installer places the worker beside `cupel` and `cupel-acp`. If your older `/update` replaced only `cupel`, rerun `install.sh` once to install the full bundle. See [release packaging](../packaging/README.md) for platform support.
+
+For source builds, put the trusted Monty runtime beside the Cupel executable. Use the version in `Cargo.lock` and name the file `cupel-monty-<version>`. If the worker is missing or incompatible, `describe` remains available but `run` does not. Cupel never falls back to system Python or `bash`.
 
 The `describe` operation returns Python names and a `revision` for eligible tools. Pass the server ID, that revision, and the script as `server`, `revision`, and `code` in a `run` request. If the catalog changes, describe again before running.
 

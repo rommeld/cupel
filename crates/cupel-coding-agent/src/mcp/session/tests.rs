@@ -71,7 +71,7 @@ async fn account_actions_are_gated_and_sign_out_invalidates_two_sessions() {
             .await
             .unwrap();
         let connection = Connection::new(
-            http::client().unwrap(),
+            http::client(None).unwrap(),
             registration.url().clone(),
             Some(account),
         );
