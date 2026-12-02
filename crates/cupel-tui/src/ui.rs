@@ -106,11 +106,12 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &Theme) {
     if let Some(popup) = app.plugin_popup() {
         popup.render(frame, area, theme, &plugins, &plugin_view);
     }
-    if app.plugin_account_pending() {
+    if let Some(prompt) = app.plugin_account_prompt() {
         let area = area.inner(ratatui::layout::Margin::new(2, 1));
         frame.render_widget(Clear, area);
         frame.render_widget(
-            Paragraph::new("Waiting for MCP account action · Esc close")
+            Paragraph::new(prompt)
+                .wrap(ratatui::widgets::Wrap { trim: false })
                 .block(Block::bordered().title(" MCP account "))
                 .style(theme.popup),
             area,

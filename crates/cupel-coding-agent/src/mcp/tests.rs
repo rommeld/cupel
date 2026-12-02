@@ -825,7 +825,8 @@ async fn mutations_require_an_exact_host_approval_and_dispatch_once() {
             "tools/call" => {
                 calls.set(calls.get() + 1);
                 assert_eq!(request.body["params"], json!({"name": "rename", "arguments": arguments, "_meta": request.body["params"]["_meta"]}));
-                json!({"content": []})
+                if calls.get() == 2 { return FixtureReply::Disconnect; }
+                json!({"content": [{"type": "text", "text": "https://tracker.example/issue/42"}]})
             }
             other => panic!("unexpected request {other}"),
         };
@@ -846,7 +847,8 @@ async fn mutations_require_an_exact_host_approval_and_dispatch_once() {
                 assert_eq!(calls.get(), 0);
                 continue;
             }
-            for answer in [Answer::Typed("approve".into()), Answer::Picked(0), Answer::Picked(1)] {
+            for answer in [Answer::Typed("approve".into()), Answer::Picked(0), Answer::Picked(1), Answer::Picked(1)] {
+                let before = calls.get();
                 let run = session.execute("mutation", args.clone(), CancellationToken::new(), None);
                 let approved = answer == Answer::Picked(1);
                 let review = async {
@@ -857,11 +859,20 @@ async fn mutations_require_an_exact_host_approval_and_dispatch_once() {
                     assert!(text.contains("Registration: \"tracker\"") && text.contains("Tool: \"rename\""), "{text}");
                     let (_, payload) = text.rsplit_once("Arguments:\n").unwrap();
                     assert_eq!(serde_json::from_str::<Value>(payload).unwrap(), arguments);
-                    assert_eq!(calls.get(), 0, "review must precede dispatch");
+                    assert_eq!(calls.get(), before, "review must precede dispatch");
                     question.answer(answer);
                 };
                 let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(run, review) }).await.unwrap();
+                if before == 1 {
+                    let error = result.unwrap_err().to_string();
+                    assert!(error.contains("unknown") && error.contains("no calls were replayed"), "{error}");
+                    assert_eq!(calls.get(), 2);
+                    continue;
+                }
                 assert_eq!(result.is_ok(), approved);
+                if let Ok(result) = result {
+                    assert!(matches!(result.content.as_slice(), [ToolResultContent::Text(text)] if text.text.contains("https://tracker.example/issue/42")));
+                }
                 assert_eq!(calls.get(), usize::from(approved));
             }
         }
@@ -871,7 +882,7 @@ async fn mutations_require_an_exact_host_approval_and_dispatch_once() {
             .iter()
             .filter(|request| request.body["method"] == "tools/call")
             .count(),
-        1
+        2
     );
 }
 

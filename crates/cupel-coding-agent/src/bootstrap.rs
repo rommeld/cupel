@@ -76,29 +76,22 @@ impl Ingredients {
     /// observations. Unbound tools remain useful for standalone callers/tests.
     pub fn bind_session(&mut self, recorder: &crate::session::SessionRecorder, cwd: &Path) {
         let undo = recorder.undo();
-        let observations = recorder.source_observations();
-        let jobs = recorder.jobs();
-        for tool in &mut self.tools {
-            match tool.name() {
-                "apply_patch" => {
-                    *tool = Arc::new(
-                        ApplyPatchTool::new(cwd)
-                            .with_undo(Arc::clone(&undo))
-                            .with_observations(Arc::clone(&observations)),
-                    );
-                }
-                "read" => {
-                    *tool = Arc::new(
-                        ReadTool::new(cwd)
-                            .with_observations(Arc::clone(&observations))
-                            .with_instructions(Arc::clone(&self.instructions)),
-                    );
-                }
-                "bash" => *tool = Arc::new(BashTool::new(cwd).with_jobs(Arc::clone(&jobs))),
-                "jobs" => *tool = Arc::new(JobsTool::new(Arc::clone(&jobs))),
-                _ => {}
+        let bound = workspace_tools(
+            cwd,
+            ReadTool::new(cwd).with_instructions(Arc::clone(&self.instructions)),
+            Some(&undo),
+            &recorder.source_observations(),
+            &recorder.jobs(),
+        );
+        for tool in bound {
+            if let Some(slot) = self.tools.iter_mut().find(|t| t.name() == tool.name()) {
+                *slot = match recorder.worker() {
+                    Some(worker) => worker.tool(tool),
+                    None => tool,
+                };
             }
         }
+        self.hooks.worker = recorder.worker().cloned();
         self.hooks.undo = Some(undo);
         self.hooks.skill_policy = Some(recorder.remote_skill_policy());
         self.plugins.bind(recorder);
@@ -176,6 +169,13 @@ pub(crate) async fn load_with_mcp(
         cwd,
         ReadTool::new(cwd).with_instructions(Arc::clone(&instructions)),
     );
+    if WorkspaceExecution::requested() {
+        let unbound = Arc::new(crate::workspace_worker::Client::default());
+        tools = tools
+            .into_iter()
+            .map(|schema| unbound.tool(schema))
+            .collect();
+    }
     let ask_user = match frontend {
         Frontend::Tui => Some(AskUserTool::new()),
         Frontend::Plain => None,
@@ -231,15 +231,27 @@ pub fn coding_tools(cwd: &Path) -> Vec<Arc<dyn AgentTool>> {
 }
 
 fn coding_tools_with_reader(cwd: &Path, reader: ReadTool) -> Vec<Arc<dyn AgentTool>> {
+    workspace_tools(cwd, reader, None, &Arc::default(), &Arc::default())
+}
+
+pub(crate) fn workspace_tools(
+    cwd: &Path,
+    reader: ReadTool,
+    undo: Option<&Arc<crate::undo::UndoJournal>>,
+    observations: &Arc<SourceObservations>,
+    jobs: &Arc<Jobs>,
+) -> Vec<Arc<dyn AgentTool>> {
     let backend = Arc::new(GrepSearch::new(cwd));
-    let observations = Arc::new(SourceObservations::new());
-    let jobs = Arc::new(Jobs::default());
+    let mut patch = ApplyPatchTool::new(cwd).with_observations(Arc::clone(observations));
+    if let Some(undo) = undo {
+        patch = patch.with_undo(Arc::clone(undo));
+    }
     vec![
-        Arc::new(reader.with_observations(Arc::clone(&observations))),
-        Arc::new(BashTool::new(cwd).with_jobs(Arc::clone(&jobs))),
-        Arc::new(ApplyPatchTool::new(cwd).with_observations(observations)),
+        Arc::new(reader.with_observations(Arc::clone(observations))),
+        Arc::new(BashTool::new(cwd).with_jobs(Arc::clone(jobs))),
+        Arc::new(patch),
         Arc::new(GrepTool::new(cwd, backend)),
-        Arc::new(JobsTool::new(jobs)),
+        Arc::new(JobsTool::new(Arc::clone(jobs))),
     ]
 }
 
@@ -254,6 +266,7 @@ pub struct SessionHooks {
     home: Option<PathBuf>,
     http: reqwest::Client,
     undo: Option<Arc<crate::undo::UndoJournal>>,
+    worker: Option<Arc<crate::workspace_worker::Client>>,
     skill_policy: Option<Arc<SkillPolicy>>,
 }
 
@@ -266,6 +279,7 @@ impl SessionHooks {
             home,
             http: reqwest::Client::new(),
             undo: None,
+            worker: None,
             skill_policy: None,
         }
     }
@@ -281,7 +295,13 @@ impl AgentHooks for SessionHooks {
             )
         }) && let Some(undo) = &self.undo
         {
-            undo.begin_turn().await;
+            if let Some(worker) = &self.worker {
+                worker
+                    .notify(crate::workspace_worker::Request::BeginTurn)
+                    .await;
+            } else {
+                undo.begin_turn().await;
+            }
         }
     }
 

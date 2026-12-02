@@ -213,12 +213,26 @@ fn use_plain_mode(args: &CliArgs, stdin_is_terminal: bool, stdout_is_terminal: b
 
 /// `Some` when `/update` installed a release that cupel should restart into.
 async fn run() -> Result<Option<cupel_tui::sessions::Restart>, AppError> {
+    use cupel_coding_agent::workspace_execution::WorkspaceExecution;
     let mut command = std::env::args_os().skip(1).peekable();
+    if command.next_if(|arg| arg == "workspace-worker").is_some() {
+        cupel_coding_agent::workspace_worker::serve()
+            .await
+            .map_err(AppError::InteractiveMode)?;
+        return Ok(None);
+    }
+    let protected = WorkspaceExecution::requested();
+    if protected {
+        cupel_coding_agent::workspace_execution::verify_installation().map_err(|error| {
+            AppError::Session(format!("cannot verify the protected workspace: {error}"))
+        })?;
+    }
     if command.next_if(|arg| arg == "mcp").is_some() {
         mcp_command::run(command)?;
         return Ok(None);
     }
-    let args = parse_args(std::env::args().skip(1)).map_err(AppError::Arguments)?;
+    let args = parse_args(std::env::args().skip(1 + usize::from(protected)))
+        .map_err(AppError::Arguments)?;
     let use_plain = use_plain_mode(
         &args,
         std::io::stdin().is_terminal(),
