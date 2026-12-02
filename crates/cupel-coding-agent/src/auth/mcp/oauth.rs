@@ -27,6 +27,7 @@ struct IssuerMetadata {
     authorization_response_iss_parameter_supported: bool,
     authorization_endpoint: String,
     token_endpoint: String,
+    registration_endpoint: Option<String>,
     revocation_endpoint: Option<String>,
     code_challenge_methods_supported: Vec<String>,
     scopes_supported: Option<BTreeSet<String>>,
@@ -54,6 +55,11 @@ pub struct ClientRegistration {
     secret: Option<String>,
 }
 
+pub(super) enum Registration<'a> {
+    Known(ClientRegistration),
+    Dynamic { redirect: &'a Url },
+}
+
 impl ClientRegistration {
     #[must_use]
     pub fn new(id: String, secret: Option<String>) -> Self {
@@ -77,10 +83,26 @@ impl<T: IssuerTransport> OAuthClient<T> {
         registration: ClientRegistration,
         scopes: BTreeSet<String>,
     ) -> Result<Self, AuthError> {
+        Self::resolve(
+            transport,
+            endpoint,
+            Some(approved_issuer),
+            Registration::Known(registration),
+            scopes,
+        )
+        .await
+    }
+
+    pub(super) async fn resolve(
+        transport: T,
+        endpoint: &str,
+        approved_issuer: Option<&str>,
+        registration: Registration<'_>,
+        scopes: BTreeSet<String>,
+    ) -> Result<Self, AuthError> {
         let endpoint =
             crate::mcp::parse_endpoint(endpoint).map_err(|_endpoint| AuthError::Binding)?;
-        let issuer = https_url(approved_issuer)?;
-        if registration.id.is_empty() || scopes.iter().any(|scope| !valid_scope(scope)) {
+        if scopes.iter().any(|scope| !valid_scope(scope)) {
             return Err(AuthError::Binding);
         }
         let requests = Client::builder()
@@ -98,6 +120,10 @@ impl<T: IssuerTransport> OAuthClient<T> {
             reply = transport.send(Request::new(Method::GET, root)).await?;
         }
         let resource: ResourceMetadata = decode(&reply)?;
+        let approved_issuer = approved_issuer
+            .or_else(|| resource.authorization_servers.first().map(String::as_str))
+            .ok_or(AuthError::OAuth)?;
+        let issuer = https_url(approved_issuer)?;
         if resource.resource != endpoint.as_str()
             || !resource
                 .authorization_servers
@@ -129,6 +155,40 @@ impl<T: IssuerTransport> OAuthClient<T> {
             .as_deref()
             .map(|url| issuer_url(&issuer, url))
             .transpose()?;
+        let registration = match registration {
+            Registration::Known(client) => client,
+            Registration::Dynamic { redirect } => {
+                let url = issuer_url(
+                    &issuer,
+                    metadata
+                        .registration_endpoint
+                        .as_deref()
+                        .ok_or(AuthError::RegistrationRequired)?,
+                )?;
+                let request = requests.post(url).json(&serde_json::json!({
+                    "client_name": "Cupel", "redirect_uris": [redirect.as_str()],
+                    "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"],
+                    "token_endpoint_auth_method": "none",
+                })).build().map_err(|_request| AuthError::OAuth)?;
+                #[derive(Deserialize)]
+                struct Registered {
+                    client_id: String,
+                    token_endpoint_auth_method: Option<String>,
+                }
+                let client: Registered = decode(&transport.send(request).await?)?;
+                if client
+                    .token_endpoint_auth_method
+                    .as_deref()
+                    .is_some_and(|method| method != "none")
+                {
+                    return Err(AuthError::OAuth);
+                }
+                ClientRegistration::new(client.client_id, None)
+            }
+        };
+        if registration.id.is_empty() {
+            return Err(AuthError::Binding);
+        }
         Ok(Self {
             transport,
             requests,
@@ -187,8 +247,12 @@ impl<T: IssuerTransport> OAuthClient<T> {
             .append_pair("state", &state)
             .append_pair("code_challenge", &challenge)
             .append_pair("code_challenge_method", "S256")
-            .append_pair("scope", &scope_list(&self.scopes))
             .append_pair("resource", self.authorization.resource.as_str());
+        if !self.scopes.is_empty() {
+            authorization_url
+                .query_pairs_mut()
+                .append_pair("scope", &scope_list(&self.scopes));
+        }
         Ok(Login {
             authorization: &self.authorization,
             authorization_url,
@@ -216,7 +280,9 @@ impl<T: IssuerTransport> OAuthClient<T> {
             ("code_verifier", &login.verifier),
         ];
         let token = self.exchange(&fields, secret.as_deref()).await?;
-        let oauth = token.into_grant(now_ms, &self.scopes, None, secret.clone())?;
+        // When scope is omitted, the issuer chooses the initial grant during consent.
+        let requested = (!self.scopes.is_empty()).then_some(&self.scopes);
+        let oauth = token.into_grant(now_ms, requested, None, None)?;
         Ok(Grant::OAuth(oauth))
     }
 
@@ -228,11 +294,18 @@ impl<T: IssuerTransport> OAuthClient<T> {
         let refresh = grant.refresh.as_deref().ok_or(AuthError::SignInRequired)?;
         let fields = [("grant_type", "refresh_token"), ("refresh_token", refresh)];
         let token = self
-            .exchange(&fields, grant.client_secret.as_deref())
+            .exchange(
+                &fields,
+                self.authorization
+                    .registration
+                    .secret
+                    .as_deref()
+                    .or(grant.client_secret.as_deref()),
+            )
             .await?;
         token.into_grant(
             now_ms,
-            &grant.scopes,
+            Some(&grant.scopes),
             Some(refresh),
             grant.client_secret.clone(),
         )
@@ -283,9 +356,11 @@ impl<T: IssuerTransport> OAuthClient<T> {
             ("client_id", &self.authorization.registration.id),
         ];
         fields.extend(
-            grant
-                .client_secret
+            self.authorization
+                .registration
+                .secret
                 .as_deref()
+                .or(grant.client_secret.as_deref())
                 .map(|value| ("client_secret", value)),
         );
         let Ok(request) = self.requests.post(url.clone()).form(&fields).build() else {
@@ -343,16 +418,17 @@ impl TokenReply {
     fn into_grant(
         self,
         now_ms: u64,
-        allowed: &BTreeSet<String>,
+        allowed: Option<&BTreeSet<String>>,
         previous: Option<&str>,
         client_secret: Option<String>,
     ) -> Result<OAuthGrant, AuthError> {
         let scopes = self.scope.map_or_else(
-            || allowed.clone(),
+            || allowed.cloned().unwrap_or_default(),
             |scope| scope.split_ascii_whitespace().map(str::to_owned).collect(),
         );
         if !self.token_type.eq_ignore_ascii_case("bearer")
-            || !scopes.is_subset(allowed)
+            || scopes.iter().any(|scope| !valid_scope(scope))
+            || allowed.is_some_and(|allowed| !scopes.is_subset(allowed))
             || self.refresh_token.as_ref().is_some_and(String::is_empty)
         {
             return Err(AuthError::OAuth);

@@ -2202,6 +2202,9 @@ pub(crate) mod tests {
 
         let root = std::env::temp_dir().join(format!("cupel-ui-skills-{}", std::process::id()));
         let app = test_app_with_home(&root, "cupel-current");
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(root.join("home"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
         let first = root.join("home/skills/first/SKILL.md");
         std::fs::create_dir_all(first.parent().unwrap()).unwrap();
         std::fs::write(
@@ -2221,7 +2224,7 @@ pub(crate) mod tests {
             Cell::LoadedResources { text, skills_start: None } if text == "Loaded skills\n* first [First skill]"
         )));
         let session_id = app.recorder.session_id().to_string();
-        assert!(!has_notice(&app, "authenticated MCP is unsupported"));
+        assert!(!has_notice(&app, "MCP sign-in required"));
         app.transcript.set_loaded_resources(
             [
                 (
@@ -2289,7 +2292,7 @@ pub(crate) mod tests {
 
         let app = app.hot_reload(ReloadTarget::Current).await;
         assert_eq!(app.recorder.session_id(), session_id);
-        assert!(has_notice(&app, "authenticated MCP is unsupported"));
+        assert!(has_notice(&app, "MCP sign-in required"));
         assert!(app.agent.tools().iter().all(|tool| tool.name() != "mcp"));
         let state = app.agent.state();
         assert!(state.system_prompt.contains("Second skill"));

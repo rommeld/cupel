@@ -70,7 +70,7 @@ async fn credential_worker() {
     };
     let home = std::path::PathBuf::from(home);
     let role = std::env::var(ROLE_ENV).unwrap();
-    let store = Store::synthetic(&home).unwrap();
+    let store = Store::open(&home).unwrap();
     let binding = binding();
     let checked = Cell::new(false);
     let header = dispatch_and_observe(
@@ -110,7 +110,7 @@ async fn credential_worker() {
 #[tokio::test]
 async fn versioned_file_serializes_refresh_across_processes_and_reuses_it_after_restart() {
     let home = TestHome::new();
-    let store = Store::synthetic(home.path()).unwrap();
+    let store = Store::open(home.path()).unwrap();
     store
         .install(binding(), Grant::OAuth(grant("expired", 1)))
         .unwrap();

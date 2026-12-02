@@ -80,18 +80,31 @@ impl FakeIssuer {
                     "issuer.example"
                 };
                 let mut metadata = json!({"issuer": self.metadata_issuer.unwrap_or(self.issuer()), "authorization_endpoint": "https://issuer.example/authorize",
-                    "token_endpoint": format!("https://{token_host}/token"), "revocation_endpoint": "https://issuer.example/revoke",
+                    "token_endpoint": format!("https://{token_host}/token"), "revocation_endpoint": "https://issuer.example/revoke", "registration_endpoint": "https://issuer.example/register",
                     "code_challenge_methods_supported": ["S256"], "scopes_supported": ["read", "write"]});
                 if let Some(supported) = self.response_iss_supported {
                     metadata["authorization_response_iss_parameter_supported"] = json!(supported);
                 }
                 metadata
             }
+            "https://issuer.example/register" => {
+                assert_eq!(request.method(), HttpMethod::POST);
+                let info: serde_json::Value =
+                    serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+                assert_eq!(info["redirect_uris"], json!([REDIRECT]));
+                assert_eq!(info["token_endpoint_auth_method"], "none");
+                json!({"client_id":"registered-client", "token_endpoint_auth_method":"none"})
+            }
             "https://issuer.example/token" => {
                 self.token_requests.update(|count| count + 1);
                 let form = form(request);
-                assert_eq!(form["client_id"], "fixture-client");
-                assert_eq!(form["client_secret"], "synthetic-client-secret");
+                match form["client_id"].as_str() {
+                    "fixture-client" => {
+                        assert_eq!(form["client_secret"], "synthetic-client-secret");
+                    }
+                    "registered-client" => assert!(!form.contains_key("client_secret")),
+                    other => panic!("unexpected client: {other}"),
+                }
                 assert_eq!(form["resource"], RESOURCE);
                 match form["grant_type"].as_str() {
                     "authorization_code" => {
@@ -119,6 +132,7 @@ impl FakeIssuer {
                 let form = form(request);
                 assert_eq!(form["token"], "refresh-after");
                 assert_eq!(form["token_type_hint"], "refresh_token");
+                assert_eq!(form["client_secret"], "synthetic-client-secret");
                 json!({})
             }
             other => panic!("unexpected issuer request: {other}"),
@@ -206,6 +220,37 @@ async fn dispatch_and_observe<T>(
         .map_err(|_dropped| AuthError::ResponseLost)?;
     dispatch.await?;
     Ok(observed)
+}
+
+#[tokio::test]
+async fn interactive_discovery_registers_a_public_client_and_pins_its_identity() {
+    let fake = FakeIssuer::default();
+    let redirect = Url::parse(REDIRECT).unwrap();
+    let oauth = OAuthClient::resolve(
+        &fake,
+        RESOURCE,
+        None,
+        super::oauth::Registration::Dynamic {
+            redirect: &redirect,
+        },
+        BTreeSet::new(),
+    )
+    .await
+    .unwrap();
+    let binding = oauth.binding("tracker", "default").unwrap();
+    assert!(
+        matches!(binding.method, Method::OAuth { issuer, client_id } if issuer == ISSUER && client_id == "registered-client")
+    );
+    let login = oauth.begin(redirect).unwrap();
+    let params: BTreeMap<_, _> = login.authorization_url().query_pairs().collect();
+    assert_eq!(params["client_id"], "registered-client");
+    assert!(!params.contains_key("scope"));
+    fake.challenge.set(params["code_challenge"].to_string());
+    let response = callback(&params["state"], Some(ISSUER));
+    let grant = oauth.finish(login, response, 0).await.unwrap();
+    assert!(
+        matches!(grant, Grant::OAuth(grant) if grant.scopes == BTreeSet::from(["read".to_owned()]))
+    );
 }
 
 #[tokio::test]
@@ -355,7 +400,11 @@ async fn pkce_restart_refresh_and_sign_out_preserve_provider_namespace() {
     fake.challenge.set(params["code_challenge"].to_string());
     let url = callback(&params["state"], Some(ISSUER));
     let grant = oauth.finish(login, url, 0).await.unwrap();
-    Store::synthetic(home)
+    assert!(
+        matches!(&grant, Grant::OAuth(grant) if grant.client_secret.is_none()),
+        "the client secret belongs in the config, not the user grant"
+    );
+    Store::open(home)
         .unwrap()
         .install(oauth.binding("tracker", "test-profile").unwrap(), grant)
         .unwrap();
@@ -385,7 +434,7 @@ async fn pkce_restart_refresh_and_sign_out_preserve_provider_namespace() {
     other.account_id = "unrelated".to_owned();
     crate::auth::save_credential(Some(home), "tracker", &other).unwrap();
 
-    let reopened = Store::synthetic(home).unwrap();
+    let reopened = Store::open(home).unwrap();
     let binding = oauth.binding("tracker", "test-profile").unwrap();
     let saved = dispatch_and_observe(
         &reopened,
@@ -443,7 +492,7 @@ async fn pkce_restart_refresh_and_sign_out_preserve_provider_namespace() {
 #[tokio::test]
 async fn headers_are_specific_to_the_approved_binding_and_destination() {
     let home = TestHome::new();
-    let store = Store::synthetic(home.path()).unwrap();
+    let store = Store::open(home.path()).unwrap();
     for (method, name, expected) in [
         (AuthMethod::Bearer, "authorization", "Bearer synthetic-key"),
         (AuthMethod::XApiKey, "x-api-key", "synthetic-key"),
@@ -523,8 +572,8 @@ fn install_static(store: &Store<'_>, registration: &str, profile: &str, token: &
 #[tokio::test]
 async fn admitted_request_finishes_once_after_sign_out_without_blocking_other_registrations() {
     let home = TestHome::new();
-    let store = Store::synthetic(home.path()).unwrap();
-    let other_session = Store::synthetic(home.path()).unwrap();
+    let store = Store::open(home.path()).unwrap();
+    let other_session = Store::open(home.path()).unwrap();
     let approved = install_static(&store, "tracker", "a", "synthetic-key");
     let unrelated = install_static(&store, "other", "a", "unrelated-key");
     let (transport, mut requests) = mpsc::channel(1);
@@ -602,8 +651,8 @@ async fn admitted_request_finishes_once_after_sign_out_without_blocking_other_re
 #[tokio::test]
 async fn queued_capacity_wait_does_not_admit_a_signed_out_or_rebound_request() {
     let home = TestHome::new();
-    let store = Store::synthetic(home.path()).unwrap();
-    let other_session = Store::synthetic(home.path()).unwrap();
+    let store = Store::open(home.path()).unwrap();
+    let other_session = Store::open(home.path()).unwrap();
     for rebind in [false, true] {
         let approved = install_static(&store, "tracker", "a", "synthetic-key");
         let (transport, mut requests) = mpsc::channel(1);
@@ -669,8 +718,8 @@ async fn overlapping_refresh_and_logout_neither_send_nor_restore_a_removed_gener
         )
         .unwrap()
     };
-    let store = Store::synthetic(home.path()).unwrap();
-    let other_session = Store::synthetic(home.path()).unwrap();
+    let store = Store::open(home.path()).unwrap();
+    let other_session = Store::open(home.path()).unwrap();
     let approved = binding();
     for logout in [false, true] {
         login(binding(), &store);
@@ -755,7 +804,7 @@ async fn overlapping_refresh_and_logout_neither_send_nor_restore_a_removed_gener
 fn upgrade_never_overwrites_an_unknown_or_denied_store() {
     let home = TestHome::new();
     let home = home.path();
-    let store = Store::synthetic(home).unwrap();
+    let store = Store::open(home).unwrap();
     let auth = crate::auth::auth_path(home);
     let binding = || Binding::static_header("tracker", RESOURCE, "a", AuthMethod::Bearer).unwrap();
     let grant = || Grant::Static {

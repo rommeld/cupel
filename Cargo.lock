@@ -1109,7 +1109,6 @@ dependencies = [
  "pulldown-cmark",
  "reqwest",
  "rustix",
- "security-framework",
  "semver",
  "serde",
  "serde_json",

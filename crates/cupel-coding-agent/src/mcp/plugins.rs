@@ -61,7 +61,7 @@ pub enum AccountStatus {
     Anonymous,
     SignedIn,
     SignInRequired,
-    Unsupported,
+    Environment,
 }
 
 pub struct PluginRow<'a> {
@@ -83,6 +83,8 @@ pub enum PluginEditError {
     DuplicateId,
     #[error("invalid MCP endpoint: {0}")]
     InvalidEndpoint(&'static str),
+    #[error("OAuth client ID and client secret must not be empty")]
+    InvalidOAuth,
     #[error("could not generate an MCP binding revision")]
     BindingRevision,
     #[error("the registration or selected default changed; reload and review it again")]
@@ -140,11 +142,6 @@ impl Plugins {
         action: AccountAction,
         open_browser: fn(&str),
     ) -> Result<&'static str, AccountError> {
-        let session = self.0.as_ref().ok_or(AccountError::Unavailable)?;
-        session
-            .workspace()
-            .credential_access()
-            .map_err(crate::auth::mcp::AuthError::from)?;
         if !self.can_manage_accounts() {
             return Err(AccountError::Unavailable);
         }
@@ -155,10 +152,13 @@ impl Plugins {
             .servers
             .get(id)
             .ok_or(AccountError::Changed)?;
+        if !server.has_managed_account() {
+            return Err(AccountError::Unavailable);
+        }
         if matches!(action, AccountAction::SignIn) {
-            account::sign_in(home, session.workspace(), id, server, open_browser).await
+            account::sign_in(home, id, server, open_browser).await
         } else {
-            account::edit(home, session.workspace(), id, server, action).await
+            account::edit(home, id, server, action).await
         }
     }
 
@@ -283,10 +283,10 @@ fn plugin_rows<'a>(
             .registry
             .selection(id, &config.project, overrides.as_ref()?);
         let account = match (server.auth(), connection) {
+            _ if server.bearer_token_env_var().is_some() => AccountStatus::Environment,
             (_, ServerStatus::AuthenticationRequired) => AccountStatus::SignInRequired,
             (AuthMethod::None, _) => AccountStatus::Anonymous,
             (_, ServerStatus::Ready { .. }) => AccountStatus::SignedIn,
-            (_, ServerStatus::AuthenticationUnsupported(_)) => AccountStatus::Unsupported,
             (_, _) => AccountStatus::SignInRequired,
         };
         Some(PluginRow {

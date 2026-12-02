@@ -62,7 +62,6 @@ pub(super) struct Versioned {
     mcp: BTreeMap<String, Record>,
 }
 
-#[cfg(any(test, target_os = "linux"))]
 impl Versioned {
     pub(super) fn mcp_mut(&mut self) -> &mut BTreeMap<String, Record> {
         &mut self.mcp
@@ -104,7 +103,6 @@ impl Document {
         }
     }
 
-    #[cfg(any(test, target_os = "linux"))]
     pub(super) fn into_versioned(self) -> Versioned {
         match self {
             Self::Versioned(doc) => doc,

@@ -11,41 +11,24 @@ use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 
-#[cfg(any(test, target_os = "linux"))]
 use crate::auth::document::Document;
 use crate::auth::document::Record;
-#[cfg(any(test, target_os = "linux"))]
 use crate::auth::file::ReadMode;
 use crate::auth::file::{self, Create, Directory};
 use crate::mcp::AuthMethod;
 use crate::settings::SaveError;
-use crate::workspace_execution::{UnsupportedWorkspace, WorkspaceExecution};
 
-#[cfg(target_os = "macos")]
-mod keychain;
-#[cfg(target_os = "macos")]
-mod keychain_migration;
 mod oauth;
 #[cfg(test)]
 mod tests;
 
 pub use crate::auth::document::{Binding, Grant, Method, OAuthGrant};
-#[cfg(target_os = "macos")]
-pub use keychain_migration::{MigrationConsent, MigrationError};
 pub use oauth::{ClientRegistration, Login, OAuthClient};
 
 #[derive(Debug, Error)]
 pub enum AuthError {
     #[error(transparent)]
-    Unsupported(#[from] UnsupportedWorkspace),
-    #[error(transparent)]
     Store(#[from] SaveError),
-    #[cfg(target_os = "macos")]
-    #[error("cannot access the protected Keychain item")]
-    Keychain(#[source] security_framework::base::Error),
-    #[cfg(target_os = "macos")]
-    #[error("could not verify the protected Keychain record")]
-    KeychainRecord,
     #[error("MCP sign-in required for this binding")]
     SignInRequired,
     #[error("MCP credential binding or generation changed")]
@@ -54,6 +37,10 @@ pub enum AuthError {
     Binding,
     #[error("invalid OAuth metadata, grant, or callback")]
     OAuth,
+    #[error(
+        "the MCP OAuth issuer does not advertise dynamic client registration; configure oauth.client_id"
+    )]
+    RegistrationRequired,
     #[error("OAuth issuer rejected the grant")]
     InvalidGrant,
     #[error("OAuth issuer is unavailable")]
@@ -105,7 +92,7 @@ impl Binding {
 }
 
 impl Grant {
-    fn header(&self, method: &Method) -> Result<(HeaderName, HeaderValue), AuthError> {
+    pub(crate) fn header(&self, method: &Method) -> Result<(HeaderName, HeaderValue), AuthError> {
         let (name, prefix, token) = match (self, method) {
             (Self::Static { token }, Method::Bearer) => (AUTHORIZATION, "Bearer ", token),
             (Self::Static { token }, Method::XApiKey) => {
@@ -129,15 +116,7 @@ impl Grant {
 
 pub struct Store<'home> {
     directory: Directory<'home>,
-    backend: Backend,
     http: HttpIssuer,
-}
-
-enum Backend {
-    #[cfg(any(test, target_os = "linux"))]
-    File,
-    #[cfg(target_os = "macos")]
-    Keychain(keychain::Keychain),
 }
 
 struct InFlightRequest<T = ResourceReply> {
@@ -151,47 +130,12 @@ pub struct ResourceReply {
 }
 
 impl<'home> Store<'home> {
-    pub fn open(home: &'home Path, workspace: WorkspaceExecution) -> Result<Self, AuthError> {
-        let protection = workspace.credential_access()?;
-        #[cfg(test)]
-        if workspace == WorkspaceExecution::synthetic() {
-            return Self::synthetic(home);
-        }
-        let directory = Self::open_directory(home)?;
-        #[cfg(target_os = "macos")]
-        let backend = Backend::Keychain(keychain::Keychain::protected(home, &protection)?);
-        #[cfg(target_os = "linux")]
-        let backend = {
-            let _ = protection;
-            Backend::File
-        };
-        Self::from_backend(directory, backend)
-    }
-
-    #[cfg(test)]
-    fn synthetic(home: &'home Path) -> Result<Self, AuthError> {
-        Self::open_backend(home, Backend::File)
-    }
-
-    #[cfg(test)]
-    fn open_backend(home: &'home Path, backend: Backend) -> Result<Self, AuthError> {
-        Self::from_backend(Self::open_directory(home)?, backend)
-    }
-
-    fn open_directory(home: &'home Path) -> Result<Directory<'home>, AuthError> {
+    pub fn open(home: &'home Path) -> Result<Self, AuthError> {
         let directory = Directory::open(home, Create::IfMissing)?.ok_or(SaveError::NoHome)?;
         directory.require_private_home()?;
-        Ok(directory)
-    }
-
-    fn from_backend(directory: Directory<'home>, backend: Backend) -> Result<Self, AuthError> {
-        #[cfg(any(test, target_os = "linux"))]
-        if matches!(backend, Backend::File) {
-            directory.read(ReadMode::Mcp)?;
-        }
+        directory.read(ReadMode::Mcp)?;
         Ok(Self {
             directory,
-            backend,
             http: HttpIssuer::new()?,
         })
     }
@@ -213,24 +157,39 @@ impl<'home> Store<'home> {
         .await
     }
 
-    fn load(&self, binding: &Binding) -> Result<Record, AuthError> {
-        let record: Option<Record> = match &self.backend {
-            #[cfg(any(test, target_os = "linux"))]
-            Backend::File => match self.directory.read(ReadMode::Mcp)? {
-                Document::Versioned(mut doc) => doc.mcp_mut().remove(&binding.registration),
-                Document::Legacy(_) => None,
-            },
-            #[cfg(target_os = "macos")]
-            Backend::Keychain(keychain) => {
-                self.directory.require_private_home()?;
-                keychain.read("mcp", &binding.registration)?
-            }
+    pub(crate) async fn prepare_login(
+        &self,
+        resource: &str,
+        issuer: Option<&str>,
+        client: Option<ClientRegistration>,
+        redirect: &reqwest::Url,
+        scopes: std::collections::BTreeSet<String>,
+    ) -> Result<OAuthClient<HttpIssuer>, AuthError> {
+        let registration = match client {
+            Some(client) => oauth::Registration::Known(client),
+            None => oauth::Registration::Dynamic { redirect },
         };
-        let record = record.ok_or(AuthError::SignInRequired)?;
+        OAuthClient::resolve(self.http.clone(), resource, issuer, registration, scopes).await
+    }
+
+    fn load(&self, binding: &Binding) -> Result<Record, AuthError> {
+        let record = self.record(&binding.registration)?;
         if record.binding != *binding {
             return Err(AuthError::Changed);
         }
         Ok(record)
+    }
+
+    fn record(&self, id: &str) -> Result<Record, AuthError> {
+        let record = match self.directory.read(ReadMode::Mcp)? {
+            Document::Versioned(mut doc) => doc.mcp_mut().remove(id),
+            Document::Legacy(_) => None,
+        };
+        record.ok_or(AuthError::SignInRequired)
+    }
+
+    pub(crate) fn saved_binding(&self, id: &str) -> Result<Binding, AuthError> {
+        self.record(id).map(|record| record.binding)
     }
 
     pub(crate) fn generation(&self, binding: &Binding) -> Result<String, AuthError> {
@@ -258,27 +217,14 @@ impl<'home> Store<'home> {
         id: &str,
         edit: impl FnOnce(Option<Record>) -> Result<(Option<Record>, T), AuthError>,
     ) -> Result<T, AuthError> {
-        match &self.backend {
-            #[cfg(any(test, target_os = "linux"))]
-            Backend::File => {
-                let (update, document) = self.directory.begin_update(ReadMode::Mcp)?;
-                let mut doc = document.into_versioned();
-                let (record, result) = edit(doc.mcp_mut().remove(id))?;
-                if let Some(record) = record {
-                    doc.mcp_mut().insert(id.to_owned(), record);
-                }
-                update.commit(&Document::Versioned(doc))?;
-                Ok(result)
-            }
-            #[cfg(target_os = "macos")]
-            Backend::Keychain(keychain) => {
-                let _update = self.directory.lock()?;
-                self.directory.require_private_home()?;
-                let (record, result) = edit(keychain.read("mcp", id)?)?;
-                keychain.replace("mcp", id, record.as_ref())?;
-                Ok(result)
-            }
+        let (update, document) = self.directory.begin_update(ReadMode::Mcp)?;
+        let mut doc = document.into_versioned();
+        let (record, result) = edit(doc.mcp_mut().remove(id))?;
+        if let Some(record) = record {
+            doc.mcp_mut().insert(id.to_owned(), record);
         }
+        update.commit(&Document::Versioned(doc))?;
+        Ok(result)
     }
 
     fn replace_current_grant(

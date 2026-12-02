@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::time::Duration;
 
+use reqwest::header::{AUTHORIZATION, HeaderValue};
 use reqwest::{Request, Response, Url};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -12,7 +13,6 @@ use crate::auth::mcp::{
     Store,
 };
 use crate::mcp::{AuthMethod, Registry, Server};
-use crate::workspace_execution::WorkspaceExecution;
 
 pub enum AccountAction {
     SignIn,
@@ -26,7 +26,9 @@ pub enum AccountError {
     Auth(#[from] AuthError),
     #[error("MCP account management is unavailable")]
     Unavailable,
-    #[error("configure an approved OAuth issuer and public client ID for this registration")]
+    #[error("the configured MCP bearer-token environment variable is missing or invalid")]
+    EnvironmentToken,
+    #[error("OAuth sign-in is not configured for this registration")]
     OAuthSetup,
     #[error("MCP registration changed; reload and review it again")]
     Changed,
@@ -36,9 +38,18 @@ pub enum AccountError {
 
 pub(super) struct Account {
     home: Box<Path>,
-    workspace: WorkspaceExecution,
-    binding: Binding,
+    id: String,
     registration: Server,
+    credential: Credential,
+}
+
+enum Credential {
+    Environment(HeaderValue),
+    Stored(Box<StoredAccount>),
+}
+
+struct StoredAccount {
+    binding: Binding,
     generation: String,
     oauth: Option<OAuthClient<HttpIssuer>>,
 }
@@ -46,42 +57,72 @@ pub(super) struct Account {
 impl Account {
     pub(super) async fn connect(
         home: &Path,
-        workspace: WorkspaceExecution,
         id: &str,
         server: &Server,
     ) -> Result<Self, AccountError> {
-        let store = Store::open(home, workspace)?;
-        let binding = binding(id, server)?;
-        let generation = store.generation(&binding)?;
-        let oauth = if server.auth() == AuthMethod::OAuth {
-            Some(discover_oauth(&store, server).await?)
+        let credential = if let Some(name) = server.bearer_token_env_var() {
+            let token = std::env::var(name).map_err(|_missing| AccountError::EnvironmentToken)?;
+            let (_, header) = Grant::Static { token }
+                .header(&Method::Bearer)
+                .map_err(|_invalid| AccountError::EnvironmentToken)?;
+            Credential::Environment(header)
         } else {
-            None
+            let store = Store::open(home)?;
+            let binding = binding(&store, id, server)?;
+            let generation = store.generation(&binding)?;
+            let oauth = if server.auth() == AuthMethod::OAuth {
+                Some(discover_saved(&store, server, &binding).await?)
+            } else {
+                None
+            };
+            Credential::Stored(Box::new(StoredAccount {
+                binding,
+                generation,
+                oauth,
+            }))
         };
         Ok(Self {
             home: home.into(),
-            workspace,
-            binding,
+            id: id.to_owned(),
             registration: server.clone(),
-            generation,
-            oauth,
+            credential,
         })
     }
 
     pub(super) fn current(&self) -> bool {
-        Store::open(&self.home, self.workspace)
-            .and_then(|store| store.generation(&self.binding))
-            .is_ok_and(|generation| generation == self.generation)
+        match &self.credential {
+            Credential::Environment(_) => true,
+            Credential::Stored(account) => Store::open(&self.home)
+                .and_then(|store| store.generation(&account.binding))
+                .is_ok_and(|generation| generation == account.generation),
+        }
     }
 
-    pub(super) async fn send(&self, request: Request) -> Result<Response, AuthError> {
-        Store::open(&self.home, self.workspace)?
-            .dispatch_response(&self.binding, request, self.oauth.as_ref(), |generation| {
-                generation == self.generation
-                    && require_binding(&self.home, &self.binding.registration, &self.registration)
-                        .is_ok()
-            })
-            .await
+    pub(super) async fn send(
+        &self,
+        mut request: Request,
+        send: impl AsyncFnOnce(Request) -> Result<Response, AuthError>,
+    ) -> Result<Response, AuthError> {
+        let current = || require_binding(&self.home, &self.id, &self.registration).is_ok();
+        match &self.credential {
+            Credential::Environment(header) => {
+                if request.url() != self.registration.url() || !current() {
+                    return Err(AuthError::Changed);
+                }
+                request.headers_mut().insert(AUTHORIZATION, header.clone());
+                send(request).await
+            }
+            Credential::Stored(account) => {
+                Store::open(&self.home)?
+                    .dispatch_response(
+                        &account.binding,
+                        request,
+                        account.oauth.as_ref(),
+                        |generation| generation == account.generation && current(),
+                    )
+                    .await
+            }
+        }
     }
 }
 
@@ -89,7 +130,7 @@ fn profile(server: &Server) -> &str {
     server.binding_revision.as_deref().unwrap_or("default")
 }
 
-fn binding(id: &str, server: &Server) -> Result<Binding, AccountError> {
+fn binding(store: &Store<'_>, id: &str, server: &Server) -> Result<Binding, AccountError> {
     if server.auth() != AuthMethod::OAuth {
         return Ok(Binding::static_header(
             id,
@@ -98,29 +139,47 @@ fn binding(id: &str, server: &Server) -> Result<Binding, AccountError> {
             server.auth(),
         )?);
     }
-    let settings = server.oauth.as_ref().ok_or(AccountError::OAuthSetup)?;
-    Ok(Binding {
-        registration: id.to_owned(),
-        endpoint: server.url().to_string(),
-        profile: profile(server).to_owned(),
-        method: Method::OAuth {
-            issuer: settings.issuer.clone(),
-            client_id: settings.client_id.clone(),
-        },
-    })
+    let saved = store.saved_binding(id)?;
+    let Method::OAuth { issuer, client_id } = &saved.method else {
+        return Err(AuthError::Changed.into());
+    };
+    if saved.registration != id
+        || saved.endpoint != server.url().as_str()
+        || saved.profile != profile(server)
+        || server.oauth.as_ref().is_some_and(|settings| {
+            settings.issuer.as_ref().is_some_and(|pin| pin != issuer)
+                || settings
+                    .client_id
+                    .as_ref()
+                    .is_some_and(|pin| pin != client_id)
+        })
+    {
+        return Err(AuthError::Changed.into());
+    }
+    Ok(saved)
 }
 
-async fn discover_oauth(
+async fn discover_saved(
     store: &Store<'_>,
     server: &Server,
+    binding: &Binding,
 ) -> Result<OAuthClient<HttpIssuer>, AccountError> {
-    let settings = server.oauth.as_ref().ok_or(AccountError::OAuthSetup)?;
+    let Method::OAuth { issuer, client_id } = &binding.method else {
+        return Err(AccountError::OAuthSetup);
+    };
     Ok(store
         .discover_oauth(
             server.url().as_str(),
-            &settings.issuer,
-            ClientRegistration::new(settings.client_id.clone(), None),
-            settings.scopes.clone(),
+            issuer,
+            server.oauth.as_ref().map_or_else(
+                || ClientRegistration::new(client_id.clone(), None),
+                |s| s.registration(client_id),
+            ),
+            server
+                .oauth
+                .as_ref()
+                .map(|settings| settings.scopes.clone())
+                .unwrap_or_default(),
         )
         .await?)
 }
@@ -140,14 +199,13 @@ fn require_binding(home: &Path, id: &str, server: &Server) -> Result<(), Account
 
 pub(super) async fn edit(
     home: &Path,
-    workspace: WorkspaceExecution,
     id: &str,
     server: &Server,
     action: AccountAction,
 ) -> Result<&'static str, AccountError> {
-    let store = Store::open(home, workspace)?;
+    let store = Store::open(home)?;
     require_binding(home, id, server)?;
-    let binding = binding(id, server)?;
+    let binding = binding(&store, id, server)?;
     match action {
         AccountAction::SignIn => Err(AccountError::OAuthSetup),
         AccountAction::SetToken(token) => {
@@ -160,8 +218,11 @@ pub(super) async fn edit(
                     let Some(grant) = grant else {
                         return Revocation::NotSupported;
                     };
-                    match time::timeout(Duration::from_secs(10), discover_oauth(&store, server))
-                        .await
+                    match time::timeout(
+                        Duration::from_secs(10),
+                        discover_saved(&store, server, &binding),
+                    )
+                    .await
                     {
                         Ok(Ok(oauth)) => oauth.revoke(Some(grant)).await,
                         _ => Revocation::Unconfirmed,
@@ -180,16 +241,13 @@ pub(super) async fn edit(
 
 pub(super) async fn sign_in(
     home: &Path,
-    workspace: WorkspaceExecution,
     id: &str,
     server: &Server,
     open_browser: impl FnOnce(&str) + Send,
 ) -> Result<&'static str, AccountError> {
-    let store = Store::open(home, workspace)?;
+    let store = Store::open(home)?;
     require_binding(home, id, server)?;
-    let oauth = discover_oauth(&store, server).await?;
-    let binding = oauth.binding(id, profile(server))?;
-    if binding != self::binding(id, server)? {
+    if server.auth() != AuthMethod::OAuth {
         return Err(AccountError::OAuthSetup);
     }
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -200,6 +258,18 @@ pub(super) async fn sign_in(
         .map_err(|_error| AccountError::Callback)?;
     let redirect = Url::parse(&format!("http://{address}/oauth/callback"))
         .map_err(|_error| AccountError::Callback)?;
+    let settings = server.oauth.as_deref();
+    let oauth = store
+        .prepare_login(
+            server.url().as_str(),
+            settings.and_then(|s| s.issuer.as_deref()),
+            settings.and_then(|s| s.client_id.as_deref().map(|id| s.registration(id))),
+            &redirect,
+            settings.map(|s| s.scopes.clone()).unwrap_or_default(),
+        )
+        .await?;
+    let binding = oauth.binding(id, profile(server))?;
+    require_binding(home, id, server)?;
     let login = oauth.begin(redirect.clone())?;
     open_browser(login.authorization_url().as_str());
     let grant = time::timeout(Duration::from_secs(180), async {
