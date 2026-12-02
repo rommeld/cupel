@@ -12,6 +12,8 @@ import sys
 import tarfile
 import tempfile
 
+import pyte
+
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "crates/cupel-acp/examples"))
 import mcp_smoke
@@ -60,7 +62,9 @@ def check(bundle, previous, root):
 
     with probe.loopback() as server, mcp_smoke.serve(reply, mcp_smoke.make_tls(root)) as port:
         probe.configure(HOME, server, [PROJECT])
-        with probe.terminal(PROJECT.parent / "start", HOME, PROJECT) as (send, wait, screen):
+        display = pyte.Screen(120, 35)
+        stream = pyte.ByteStream(display)
+        with probe.terminal(PROJECT.parent / "start", HOME, PROJECT, observe=stream.feed) as (send, wait, screen):
             for phase in ("startup", "reload"):
                 prompt = f"coding {phase}"
                 probe.workload(server, prompt, WORK, state)
@@ -108,9 +112,11 @@ tls_ca_pem = """
                 server.scripts[prompt] = ([("mcp", {"operation": "describe", "query": "save_issue"}),
                     ("mcp", lambda results: {"operation": "mutate", "server": "tracker", "name": json.loads(results[0])["tools"][0]["name"], "arguments": ARGS})], "finished")
                 send(prompt)
-                wait(lambda: b"Send this operation once" in screen, "operation review")
-                for field in [endpoint, "tracker", "save_issue", *ARGS, *ARGS.values()]:
-                    assert field.encode() in screen, f"missing review field {field}"
+                wait(lambda: any("Send this operation once" in row for row in display.display), "operation review")
+                review = [row.strip("│ ") for row in display.display]
+                for field in ['Registration: "tracker"', f"Endpoint: {endpoint}", 'Tool: "save_issue"']:
+                    assert field in review, review
+                assert json.loads(review[review.index("Arguments:") + 1]) == ARGS, review
                 assert not calls, "tools/call before approval"
                 send("\x1b[B" if approve else "")
                 wait(lambda: prompt in server.results, "mutation result")

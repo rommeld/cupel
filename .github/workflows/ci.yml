@@ -106,4 +106,4 @@ jobs:
           cargo build --locked -p cupel-tui
           previous="$RUNNER_TEMP/cupel-linux-x86_64.tar.gz"
           curl --retry 3 -fsSL https://github.com/rommeld/cupel/releases/download/v0.54.0/cupel-linux-x86_64.tar.gz -o "$previous"
-          sudo "$(command -v python3)" packaging/check-protected.py target/debug "$previous"
+          sh packaging/check-protected.sh target/debug "$previous"

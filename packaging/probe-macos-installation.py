@@ -123,7 +123,7 @@ def environment(home):
 
 
 @contextmanager
-def terminal(binary, home, workspace, *, plain=False):
+def terminal(binary, home, workspace, *, plain=False, observe=None):
     master, slave = pty.openpty()
     try:
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 35, 120, 0, 0))
@@ -143,6 +143,8 @@ def terminal(binary, home, workspace, *, plain=False):
                                 raise
                             chunk = b""
                         pending.extend(chunk)
+                        if observe:
+                            observe(chunk)
                         if b"\x1b[6n" in chunk:
                             os.write(master, b"\x1b[1;1R")
                 if not predicate():
