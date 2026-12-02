@@ -103,7 +103,10 @@ jobs:
       - name: Verify the protected coding TUI on Linux x86_64
         if: runner.os == 'Linux'
         run: |
-          cargo build --locked -p cupel-tui
+          target=x86_64-unknown-linux-musl
+          sudo apt-get update && sudo apt-get install -y musl-tools
+          rustup target add "$target"
+          cargo build --locked -p cupel-tui --target "$target"
           previous="$RUNNER_TEMP/cupel-linux-x86_64.tar.gz"
           curl --retry 3 -fsSL https://github.com/rommeld/cupel/releases/download/v0.54.0/cupel-linux-x86_64.tar.gz -o "$previous"
-          sh packaging/check-protected.sh target/debug "$previous"
+          sh packaging/check-protected.sh "target/$target/debug" "$previous"

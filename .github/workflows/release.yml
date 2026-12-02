@@ -131,10 +131,10 @@ jobs:
         run: |
           set -euo pipefail
           worker=$(python3 packaging/mcp_worker.py ${{ matrix.artifact }})
-          extras=()
-          if [[ '${{ matrix.artifact }}' == 'cupel-linux-x86_64' ]]; then extras+=(packaging/protected); fi
+          set --
+          if [[ '${{ matrix.artifact }}' == 'cupel-linux-x86_64' ]]; then set -- packaging/protected; fi
           tar -czf ${{ matrix.artifact }}.tar.gz cupel-bundle cupel cupel-acp "$worker" LICENSE-monty LICENSE README.md \
-            "${extras[@]}" -C crates/cupel-acp examples
+            "$@" -C crates/cupel-acp examples
           shasum -a 256 ${{ matrix.artifact }}.tar.gz > sha256sums.txt
 
       - name: Verify release archive, installation, and upgrade
