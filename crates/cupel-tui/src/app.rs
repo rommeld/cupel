@@ -100,11 +100,9 @@ pub struct App {
     pub scrollbar_dragging: bool,
     pub last_top_line: usize,
     pub last_answer: Status,
-    pub pending_spinoff: Option<cupel_coding_agent::commands::SpinoffCommand>,
     pub update_requested: bool,
     pub pending_theme: Option<ThemeRequest>,
     pub themes: Vec<std::sync::Arc<Theme>>,
-    pub run_finished: bool,
     pub activity: Activity,
     pub run_started: Option<Instant>,
     pub questions: Option<QuestionReceiver>,
@@ -309,8 +307,6 @@ impl App {
                 is_dir: false,
             })
             .collect();
-        // /new, /hot reload and every spinoff build a new App, so they
-        // see new and edited theme files as well as the startup App.
         let (theme_files, theme_warnings) =
             cupel_coding_agent::themes::load_theme_files(meta.home.as_deref());
         let themes = crate::theme::registry(&theme_files);
@@ -401,11 +397,9 @@ impl App {
             scrollbar_dragging: false,
             last_top_line: 0,
             last_answer: Status::New,
-            pending_spinoff: None,
             update_requested: false,
             pending_theme: None,
             themes,
-            run_finished: false,
             activity: Activity::Waiting,
             run_started: None,
             question: None,
@@ -644,7 +638,6 @@ impl App {
             || self.pending_copy.is_some()
             || self.mouse_toggle_requested
             || self.pending_reload.is_some()
-            || self.pending_spinoff.is_some()
             || self.update_requested
             || self.pending_theme.is_some()
             || self.pending_undo.is_some()
@@ -653,7 +646,6 @@ impl App {
             || self.pending_prompt.is_some()
     }
 
-    /// Session's state for the sidebar.
     #[must_use]
     pub fn status(&self) -> Status {
         if self.question.is_some() {
@@ -665,8 +657,6 @@ impl App {
         }
     }
 
-    /// Protocol state is independent of which session is on screen. Stable
-    /// activity labels avoid emitting a report for every token/reasoning headline.
     #[must_use]
     pub fn program_status(&self) -> (ProgramState, Option<String>) {
         if let Some(login) = &self.login {
@@ -1349,9 +1339,7 @@ impl App {
     }
 
     /// Build a session in `cwd` from freshly loaded configuration (the `.cupel`
-    /// layers, context files and tools of that directory) plus what `carry` takes
-    /// over. `/new`, hot reload with a session id and `/spinoff` all open their session
-    /// here.
+    /// layers, context files and tools of that directory) plus what `carry` takes over.
     pub async fn open(
         cwd: &std::path::Path,
         home: Option<std::path::PathBuf>,
@@ -2308,10 +2296,6 @@ impl App {
                     ),
                 }
             }
-            "spinoff" => match args.parse() {
-                Ok(command) => self.pending_spinoff = Some(command),
-                Err(error) => self.notice(format!("{error}")),
-            },
             "themes" if args.is_empty() => self.pending_theme = Some(ThemeRequest::List),
             "themes" => match crate::theme::find(&self.themes, args) {
                 Some(theme) => self.pending_theme = Some(ThemeRequest::Apply(theme)),
@@ -2780,7 +2764,6 @@ impl App {
         self.recorder.on_agent_end();
         // Joins the (already finished) run tasks so state flags settle.
         self.agent.wait_for_idle().await;
-        self.run_finished = true;
         self.start_waiting();
     }
 

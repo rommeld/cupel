@@ -186,7 +186,7 @@ fn token_after_refresh(
             Some(fresh.access)
         }
         Err(e) => {
-            // Another session (a spinoff, a second cupel) may have rotated the
+            // Another session may have rotated the
             // pair while this refresh was in flight. The server then rejects
             // the old refresh token, but the new pair is already on disk.
             if let Some(current) = credential(home, cupel_core::types::Provider::OPENAI_CODEX)

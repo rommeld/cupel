@@ -129,16 +129,6 @@ to hide a skill, move its `SKILL.md` out of the skill directories. Start a new s
 `/hot-reload` to refresh the list. Cupel caches local Markdown guides linked from instructions or
 skills when it loads the file that links to them.
 
-### Git worktree sessions
-
-Run `/spinoff <name> [preset]` from the main Git checkout to start a parallel session in a separate
-worktree. The worktree starts at the current commit. It does not include uncommitted changes from the
-main checkout. Run `/spinoff` to list worktrees. Use `Ctrl+N`, `Ctrl+P`, or the sidebar to switch
-sessions. Cupel restores these sessions when you restart it from the main checkout.
-
-Use `/spinoff merge <name> [message]` to bring the changes back into the main checkout. Use
-`/spinoff drop <name>` to remove the worktree and branch without merging.
-
 ### Providers
 
 | Provider | Authentication |

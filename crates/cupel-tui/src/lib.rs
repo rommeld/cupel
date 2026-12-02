@@ -174,13 +174,12 @@ fn drain_terminal_events(
     sessions: &mut sessions::Sessions,
     pending_event: &mut Option<Event>,
 ) {
-    let start_active = sessions.active;
-    let start_usage_open = sessions.active().usage_popup.is_some();
+    let app = sessions.active_mut();
+    let start_usage_open = app.usage_popup.is_some();
     while pending_event.is_none()
-        && sessions.active == start_active
-        && sessions.active().usage_popup.is_some() == start_usage_open
-        && sessions.active().plugin_popup().is_none()
-        && !sessions.active().has_pending_loop_action()
+        && app.usage_popup.is_some() == start_usage_open
+        && app.plugin_popup().is_none()
+        && !app.has_pending_loop_action()
     {
         match terminal_events.try_recv() {
             Ok(event) => {
@@ -191,7 +190,7 @@ fn drain_terminal_events(
                     *pending_event = Some(event);
                     break;
                 }
-                sessions.on_terminal_event(event);
+                app.on_terminal_event(event);
             }
             Err(_) => break,
         }
@@ -209,7 +208,6 @@ async fn event_loop(
     let mut app = app::App::new(agent, meta, recorder);
     app.questions = questions;
     let mut sessions = sessions::Sessions::new(app);
-    sessions.restore().await;
     let mut updates = updates::Updates::default();
     if sessions.active().meta.settings.checks_for_updates() {
         updates.check();
@@ -231,30 +229,30 @@ async fn event_loop(
             app.recorder.before_prompt(&prompt).await;
             app.start_run(&prompt);
         }
-        status.sync(terminal.backend_mut(), sessions.status_records());
+        status.sync(terminal.backend_mut(), [sessions.status_record()]);
         if let Err(error) = terminal.draw(|frame| ui::render_sessions(frame, &mut sessions)) {
             break Err(error);
         }
 
+        let running = sessions.active().is_running();
         if let Some(event) = pending_terminal_event.take() {
-            sessions.on_terminal_event(event);
+            sessions.active_mut().on_terminal_event(event);
         } else {
             // Wait for whichever source has something first. `next_agent_event`
             // parks forever while idle, so this never busy spins.
             tokio::select! {
-                // External termination must not wait for the busy spinoff quit confirmation.
                 _ = signals.recv() => break Ok(Exit::Quit),
                 event = terminal_events.recv() => {
                     match event {
-                        Some(event) => sessions.on_terminal_event(event),
+                        Some(event) => sessions.active_mut().on_terminal_event(event),
                         None => break Ok(Exit::Quit), // Input thread died, nothing left to do.
                     }
                 }
                 // Agent events and login events share one wakeup, two
                 // `&mut app` futures cannot sit in the same select!, so the
                 // App multiplexes them itself (next_event).
-                (index, event) = sessions.next_event() => {
-                    sessions.list[index].app.on_event(event).await;
+                event = sessions.active_mut().next_event() => {
+                    sessions.active_mut().on_event(event).await;
                 }
                 // The update work has its own source, because it belongs to no session.
                 event = updates.next_event() => {
@@ -262,10 +260,10 @@ async fn event_loop(
                         break Ok(Exit::Restart(restart));
                     }
                 }
-                _ = ticker.tick(), if sessions.any_running() => {
-                    sessions.tick();
+                _ = ticker.tick(), if running => {
+                    sessions.active_mut().tick();
                 }
-                _ = session_clock.tick(), if !sessions.any_running() => {}
+                _ = session_clock.tick(), if !running => {}
             }
         }
 
@@ -278,13 +276,6 @@ async fn event_loop(
         );
         sessions.drain_ready_events().await;
 
-        // A run ended somewhere. Check for conflicts between the checkouts.
-        if sessions.take_finished_runs() {
-            sessions.check_conflicts().await;
-        }
-
-        // Keys only reach the session on screen, so the requests below always come
-        // from there.
         let app = sessions.active_mut();
         app.apply_pending_plugin().await;
 
@@ -321,13 +312,8 @@ async fn event_loop(
         // layer, so this must run here in async context. The old App is consumed and
         // its replacement rebound in place.
         if let Some(target) = app.pending_reload.take() {
-            sessions.reload(target).await;
+            sessions = sessions.reload(target).await;
         }
-        if let Some(command) = sessions.active_mut().pending_spinoff.take() {
-            sessions.spinoff(command).await;
-        }
-        // `/update` is the process's business, not the session's, the update work gets
-        // every session, to see whether one of them is busy.
         if core::mem::take(&mut sessions.active_mut().update_requested)
             && let Some(restart) = updates.request(&mut sessions)
         {
@@ -352,12 +338,12 @@ async fn event_loop(
             app.start_run(&prompt);
         }
 
-        if sessions.quit_requested() {
+        if app.should_quit {
             break Ok(Exit::Quit);
         }
     };
     // Don't leave a run mid flight, even if drawing failed after a terminal hangup.
-    // Abort and let each session settle so the terminal restore doesn't race provider
+    // Abort and let the session settle so the terminal restore doesn't race provider
     // output. Then drain the hook chains and announce session end.
     sessions.shutdown().await;
     if matches!(&result, Ok(Exit::Restart(_))) {
@@ -365,7 +351,7 @@ async fn event_loop(
     } else {
         // Keep done/error across normal exit, but never leave working/auth waits
         // behind after cancellation, a signal, or a failed terminal draw.
-        status.sync(terminal.backend_mut(), sessions.status_records());
+        status.sync(terminal.backend_mut(), [sessions.status_record()]);
     }
     result
 }
