@@ -26,7 +26,7 @@ pub use artifacts::ArtifactExportError;
 pub(crate) use artifacts::ArtifactStore;
 pub use plugins::{
     AccountStatus, PluginChange, PluginEdit, PluginEditError, PluginRow, PluginView, Plugins,
-    SessionOverrides,
+    SessionOverrides, register_server,
 };
 pub use session::ServerStatus;
 pub(crate) use session::{McpSession, StartupError};
@@ -61,6 +61,7 @@ impl AuthMethod {
 pub struct Server {
     url: Url,
     auth: AuthMethod,
+    bearer_token_env_var: Option<String>,
     allow_read: BTreeSet<String>,
     binding_revision: Option<String>,
     oauth: Option<Box<OAuthSettings>>,
@@ -73,6 +74,7 @@ impl Server {
         Ok(Self {
             url,
             auth,
+            bearer_token_env_var: None,
             allow_read: BTreeSet::new(),
             binding_revision: None,
             oauth: None,
@@ -85,14 +87,50 @@ impl Server {
         &self.url
     }
 
+    /// Register a preconfigured OAuth client. The secret never goes in the browser URL.
+    pub fn oauth_registration(
+        url: &str,
+        client_id: String,
+        client_secret: Option<String>,
+    ) -> Result<Self, PluginEditError> {
+        let mut server = Self::registration(url, AuthMethod::OAuth)?;
+        let oauth = OAuthSettings {
+            client_id: Some(client_id),
+            client_secret: client_secret.map(ClientSecret),
+            ..OAuthSettings::default()
+        };
+        if !oauth.valid() {
+            return Err(PluginEditError::InvalidOAuth);
+        }
+        server.oauth = Some(Box::new(oauth));
+        Ok(server)
+    }
+
+    pub fn bearer_registration(url: &str, variable: String) -> Result<Self, PluginEditError> {
+        let mut server = Self::registration(url, AuthMethod::Bearer)?;
+        server.bearer_token_env_var = Some(variable);
+        Ok(server)
+    }
+
     #[must_use]
     pub fn auth(&self) -> AuthMethod {
         self.auth
     }
 
+    #[must_use]
+    pub fn bearer_token_env_var(&self) -> Option<&str> {
+        self.bearer_token_env_var.as_deref()
+    }
+
+    #[must_use]
+    pub fn has_managed_account(&self) -> bool {
+        self.auth != AuthMethod::None && self.bearer_token_env_var.is_none()
+    }
+
     fn same_binding(&self, other: &Self) -> bool {
         self.binding_revision == other.binding_revision
             && self.same_destination(other)
+            && self.bearer_token_env_var == other.bearer_token_env_var
             && self.oauth == other.oauth
             && self.tls_ca_pem == other.tls_ca_pem
     }
@@ -156,6 +194,14 @@ pub enum ConfigError {
         "tls_ca_pem for MCP server {id:?} requires auth = \"none\" and a nonempty PEM of at most 16 KiB"
     )]
     InvalidTlsCa { id: String },
+    #[error(
+        "bearer_token_env_var for MCP server {id:?} requires bearer auth and a valid environment variable name"
+    )]
+    InvalidBearerEnv { id: String },
+    #[error(
+        "invalid OAuth settings for MCP server {id:?}: use oauth auth, a nonempty client ID and a nonempty secret if supplied"
+    )]
+    InvalidOAuth { id: String },
     #[error("unknown MCP registration in {scope}")]
     UnknownServer { scope: &'static str },
     #[error("MCP project key {project:?} must use the exact canonical session directory")]
@@ -202,6 +248,7 @@ struct RegistryConfig {
 struct ServerConfig {
     url: String,
     auth: AuthMethod,
+    bearer_token_env_var: Option<String>,
     binding_revision: Option<String>,
     oauth: Option<Box<OAuthSettings>>,
     tls_ca_pem: Option<Box<str>>,
@@ -209,13 +256,42 @@ struct ServerConfig {
     allow_read: BTreeSet<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct OAuthSettings {
-    issuer: String,
-    client_id: String,
+    issuer: Option<String>,
+    client_id: Option<String>,
+    client_secret: Option<ClientSecret>,
     #[serde(default)]
     scopes: BTreeSet<String>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+struct ClientSecret(String);
+
+impl std::fmt::Debug for ClientSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+impl OAuthSettings {
+    fn valid(&self) -> bool {
+        self.client_id
+            .as_ref()
+            .is_none_or(|id| !id.trim().is_empty())
+            && self
+                .client_secret
+                .as_ref()
+                .is_none_or(|secret| self.client_id.is_some() && !secret.0.trim().is_empty())
+    }
+
+    fn registration(&self, id: &str) -> crate::auth::mcp::ClientRegistration {
+        crate::auth::mcp::ClientRegistration::new(
+            id.to_owned(),
+            self.client_secret.as_ref().map(|secret| secret.0.clone()),
+        )
+    }
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -338,11 +414,28 @@ impl Registry {
             }) {
                 return Err(ConfigError::InvalidTlsCa { id });
             }
+            if server.bearer_token_env_var.as_deref().is_some_and(|name| {
+                server.auth != AuthMethod::Bearer
+                    || name.is_empty()
+                    || !name.bytes().enumerate().all(|(i, b)| {
+                        b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit())
+                    })
+            }) {
+                return Err(ConfigError::InvalidBearerEnv { id });
+            }
+            if server
+                .oauth
+                .as_ref()
+                .is_some_and(|oauth| server.auth != AuthMethod::OAuth || !oauth.valid())
+            {
+                return Err(ConfigError::InvalidOAuth { id });
+            }
             registry.servers.insert(
                 id,
                 Server {
                     url,
                     auth: server.auth,
+                    bearer_token_env_var: server.bearer_token_env_var,
                     allow_read: server.allow_read,
                     binding_revision: server.binding_revision,
                     oauth: server.oauth,

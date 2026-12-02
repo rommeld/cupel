@@ -17,7 +17,7 @@ use crate::mcp::http::{self, Connection};
 use crate::mcp::outcomes::CallOutcomes;
 use crate::mcp::worker::{self, VerifiedWorker};
 use crate::mcp::{AuthMethod, McpSession, Registry, Server, ServerStatus};
-use crate::workspace_execution::{UnsupportedWorkspace, WorkspaceExecution};
+use crate::workspace_execution::WorkspaceExecution;
 
 mod skills;
 
@@ -130,6 +130,7 @@ async fn with_fixture<T>(
                         url: format!("http://{addr}/{id}").parse().unwrap(),
                         auth,
                         allow_read: BTreeSet::new(),
+                        bearer_token_env_var: None,
                         binding_revision: None,
                         oauth: None,
                         tls_ca_pem: None,
@@ -1064,17 +1065,14 @@ async fn selected_anonymous_servers_discover_a_searchable_catalog() {
     );
     assert_eq!(
         session.statuses().find(|(id, _)| *id == "login"),
-        Some((
-            "login",
-            ServerStatus::AuthenticationUnsupported(UnsupportedWorkspace)
-        ))
+        Some(("login", ServerStatus::AuthenticationRequired))
     );
     let warnings: Vec<String> = session.warnings().collect();
     assert_eq!(warnings.len(), 2);
     assert!(
         warnings
             .iter()
-            .any(|warning| warning.contains("\"login\": authenticated MCP is unsupported")),
+            .any(|warning| warning.contains("\"login\": MCP sign-in required")),
         "{warnings:?}"
     );
     assert!(
@@ -1154,7 +1152,7 @@ async fn bootstrap_retains_server_status_without_advertising_an_empty_tool() {
             assert!(ingredients.tools.iter().all(|tool| tool.name() != "mcp"));
             let statuses: Vec<_> = ingredients.plugins.statuses().collect();
             assert_eq!(statuses, [
-                ("bearer", ServerStatus::AuthenticationUnsupported(UnsupportedWorkspace)),
+                ("bearer", ServerStatus::AuthenticationRequired),
                 ("challenge", ServerStatus::AuthenticationRequired),
                 ("disabled", ServerStatus::Disabled),
                 ("empty", ServerStatus::Ready { title: "Example Docs", tool_count: 0 }),

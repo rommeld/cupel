@@ -392,12 +392,20 @@ impl Connection {
 
     async fn send(&self, request: Request) -> Result<Response, DiscoveryError> {
         if let Some(account) = &self.account {
-            return account.send(request).await.map_err(|error| match error {
-                AuthError::SignInRequired | AuthError::Changed => {
-                    DiscoveryError::AuthenticationRequired
-                }
-                other => DiscoveryError::Account(other),
-            });
+            return account
+                .send(request, async |request| {
+                    self.client
+                        .execute(request)
+                        .await
+                        .map_err(|_transport| AuthError::ResponseLost)
+                })
+                .await
+                .map_err(|error| match error {
+                    AuthError::SignInRequired | AuthError::Changed => {
+                        DiscoveryError::AuthenticationRequired
+                    }
+                    other => DiscoveryError::Account(other),
+                });
         }
         self.client.execute(request).await.map_err(transport_error)
     }

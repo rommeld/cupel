@@ -88,6 +88,9 @@ impl AccountForm {
         };
         lines.push(Line::from(format!("{action}: {}", label(&self.id))));
         lines.push(Line::from(format!("Endpoint: {}", self.endpoint)));
+        if !matches!(self.input, AccountAction::SignOut) {
+            lines.push(Line::from("Only sign in from a trusted workspace. Local commands can access saved credentials on ordinary installations."));
+        }
         if let AccountAction::SetToken(token) = &self.input {
             lines.push(Line::styled(
                 format!("Token: {}", "•".repeat(token.len().min(32))),

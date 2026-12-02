@@ -22,7 +22,6 @@ pub(super) enum Create {
 
 pub(super) enum ReadMode {
     Provider,
-    #[cfg(any(test, target_os = "linux"))]
     Mcp,
 }
 
@@ -116,7 +115,6 @@ impl<'home> Directory<'home> {
     pub(super) fn read(&self, mode: ReadMode) -> Result<Document, SaveError> {
         let strict = match mode {
             ReadMode::Provider => false,
-            #[cfg(any(test, target_os = "linux"))]
             ReadMode::Mcp => true,
         };
         if strict {

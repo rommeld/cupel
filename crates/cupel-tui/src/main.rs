@@ -25,10 +25,14 @@ use cupel_coding_agent::startup::ThinkingChoice;
 use cupel_core::types::{Model, ThinkingLevel};
 use thiserror::Error;
 
+mod mcp_command;
+
 #[derive(Debug, Error)]
 enum AppError {
     #[error("argument error: {0}")]
     Arguments(String),
+    #[error(transparent)]
+    Mcp(#[from] cupel_coding_agent::mcp::PluginEditError),
     #[error("could not determine current directory")]
     CurrentDirectory(#[source] std::io::Error),
     #[error("model selection error: {0}")]
@@ -121,7 +125,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<CliArgs, String> {
             }
             "--help" | "-h" => {
                 let mut help = String::from(
-                    "usage: cupel [--model <id>] [--thinking off|minimal|low|medium|high|xhigh|max (default: medium; high for codex/gpt-6-sol)] [--resume [\"prompt search\"]] [--plain]\n\navailable models:\n",
+                    "usage: cupel [--model <id>] [--thinking off|minimal|low|medium|high|xhigh|max (default: medium; high for codex/gpt-6-sol)] [--resume [\"prompt search\"]] [--plain]\n       cupel mcp add <name> --url <https-url> [options] (see cupel mcp add --help)\n\navailable models:\n",
                 );
                 // Built ins + models.json layers, deliberately not the
                 // ollama probe because help must be instant and never touch the
@@ -209,6 +213,11 @@ fn use_plain_mode(args: &CliArgs, stdin_is_terminal: bool, stdout_is_terminal: b
 
 /// `Some` when `/update` installed a release that cupel should restart into.
 async fn run() -> Result<Option<cupel_tui::sessions::Restart>, AppError> {
+    let mut command = std::env::args_os().skip(1).peekable();
+    if command.next_if(|arg| arg == "mcp").is_some() {
+        mcp_command::run(command)?;
+        return Ok(None);
+    }
     let args = parse_args(std::env::args().skip(1)).map_err(AppError::Arguments)?;
     let use_plain = use_plain_mode(
         &args,

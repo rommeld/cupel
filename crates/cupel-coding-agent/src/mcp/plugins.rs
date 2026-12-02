@@ -61,7 +61,7 @@ pub enum AccountStatus {
     Anonymous,
     SignedIn,
     SignInRequired,
-    Unsupported,
+    Environment,
 }
 
 pub struct PluginRow<'a> {
@@ -83,6 +83,8 @@ pub enum PluginEditError {
     DuplicateId,
     #[error("invalid MCP endpoint: {0}")]
     InvalidEndpoint(&'static str),
+    #[error("OAuth client ID and client secret must not be empty")]
+    InvalidOAuth,
     #[error("could not generate an MCP binding revision")]
     BindingRevision,
     #[error("the registration or selected default changed; reload and review it again")]
@@ -140,11 +142,6 @@ impl Plugins {
         action: AccountAction,
         open_browser: fn(&str),
     ) -> Result<&'static str, AccountError> {
-        let session = self.0.as_ref().ok_or(AccountError::Unavailable)?;
-        session
-            .workspace()
-            .credential_access()
-            .map_err(crate::auth::mcp::AuthError::from)?;
         if !self.can_manage_accounts() {
             return Err(AccountError::Unavailable);
         }
@@ -155,10 +152,13 @@ impl Plugins {
             .servers
             .get(id)
             .ok_or(AccountError::Changed)?;
+        if !server.has_managed_account() {
+            return Err(AccountError::Unavailable);
+        }
         if matches!(action, AccountAction::SignIn) {
-            account::sign_in(home, session.workspace(), id, server, open_browser).await
+            account::sign_in(home, id, server, open_browser).await
         } else {
-            account::edit(home, session.workspace(), id, server, action).await
+            account::edit(home, id, server, action).await
         }
     }
 
@@ -283,10 +283,10 @@ fn plugin_rows<'a>(
             .registry
             .selection(id, &config.project, overrides.as_ref()?);
         let account = match (server.auth(), connection) {
+            _ if server.bearer_token_env_var().is_some() => AccountStatus::Environment,
             (_, ServerStatus::AuthenticationRequired) => AccountStatus::SignInRequired,
             (AuthMethod::None, _) => AccountStatus::Anonymous,
             (_, ServerStatus::Ready { .. }) => AccountStatus::SignedIn,
-            (_, ServerStatus::AuthenticationUnsupported(_)) => AccountStatus::Unsupported,
             (_, _) => AccountStatus::SignInRequired,
         };
         Some(PluginRow {
@@ -364,38 +364,23 @@ impl PluginConfig {
     fn apply(&self, id: &str, edit: PluginEdit) -> Result<Self, PluginEditError> {
         let home = self.home.as_deref().ok_or(PluginEditError::Unavailable)?;
         let path = home.join("config.toml");
-        if matches!(edit, PluginEdit::Register(_)) {
-            validate_id(id)?;
-            let mut builder = fs::DirBuilder::new();
-            builder.recursive(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt as _;
-                builder.mode(0o700);
-            }
-            builder
-                .create(home)
-                .map_err(|source| PluginEditError::Write {
-                    path: home.to_owned(),
-                    source,
-                })?;
+        if let PluginEdit::Register(server) = edit {
+            let mut written = register_server(home, id, server)?;
+            let added = written
+                .servers
+                .remove(id)
+                .ok_or(PluginEditError::Document)?;
+            let mut preview = self.clone();
+            preview.clear_references(id);
+            preview.registry.servers.insert(id.to_owned(), added);
+            return Ok(preview.reconciled(id, &written));
         }
         let _lock = if matches!(edit, PluginEdit::Selection(PluginChange::Session(_))) {
             None
         } else {
-            let lock_path = home.join("config.lock");
-            let write_error = |source| PluginEditError::Write {
-                path: lock_path.clone(),
-                source,
-            };
-            let lock = open_lock(&lock_path).map_err(write_error)?;
-            lock.lock().map_err(write_error)?;
-            Some(lock)
+            Some(lock_config(home)?)
         };
         let (content, registry) = Registry::read(&path)?;
-        if matches!(edit, PluginEdit::Register(_)) && registry.servers.contains_key(id) {
-            return Err(PluginEditError::DuplicateId);
-        }
         let current = Self {
             registry,
             ..self.clone()
@@ -403,7 +388,7 @@ impl PluginConfig {
         if self.registry.servers.get(id) != current.registry.servers.get(id) {
             return Err(PluginEditError::Stale);
         }
-        let (mut preview, document) = if let PluginEdit::Selection(change) = edit {
+        let (preview, document) = if let PluginEdit::Selection(change) = edit {
             self.apply_selection(&current, id, change, &content)?
         } else {
             let mut preview = self.clone();
@@ -411,28 +396,21 @@ impl PluginConfig {
             (preview, document)
         };
         if let Some(document) = document {
-            let content = document.to_string();
-            let written = Registry::parse(&content).map_err(|source| LoadError::Invalid {
-                path: path.clone(),
-                source,
-            })?;
-            if written.servers.get(id) != preview.registry.servers.get(id) {
-                return Err(PluginEditError::Document);
-            }
-            replace(&path, &content).map_err(|source| PluginEditError::Write { path, source })?;
+            save_document(&path, &document, id, preview.registry.servers.get(id))?;
         }
-        preview.registry.servers.retain(|key, server| {
+        Ok(preview.reconciled(id, &current.registry))
+    }
+
+    fn reconciled(mut self, id: &str, current: &Registry) -> Self {
+        self.registry.servers.retain(|key, server| {
             key == id
                 || current
-                    .registry
                     .servers
                     .get(key)
                     .is_some_and(|current| current.same_binding(server))
         });
-        preview
-            .overrides
-            .retain_matching_bindings(&preview.registry);
-        Ok(preview)
+        self.overrides.retain_matching_bindings(&self.registry);
+        self
     }
 
     fn apply_selection(
@@ -466,31 +444,14 @@ impl PluginConfig {
         content: &str,
     ) -> Result<Option<DocumentMut>, PluginEditError> {
         let original = self.registry.servers.get(id);
-        let registering = matches!(edit, PluginEdit::Register(_));
         match edit {
-            PluginEdit::Register(mut server) | PluginEdit::Edit(mut server) => {
-                if !registering {
-                    let original = original.ok_or(PluginEditError::Stale)?;
-                    if server.same_destination(original) {
-                        return Ok(None);
-                    }
+            PluginEdit::Edit(mut server) => {
+                let original = original.ok_or(PluginEditError::Stale)?;
+                if server.same_destination(original) {
+                    return Ok(None);
                 }
-                server.allow_read.clear();
-                let nonce = getrandom::u64().map_err(|_random| PluginEditError::BindingRevision)?;
-                let revision = format!("{nonce:016x}");
                 let mut document = parse_document(content)?;
-                let mcp = table(document.as_table_mut(), "mcp")?;
-                let registration = table(table(mcp, "servers")?, id)?;
-                set_string(registration, "url", server.url().as_str());
-                set_string(registration, "auth", server.auth().as_str());
-                set_string(registration, "binding_revision", &revision);
-                registration.remove("allow_read");
-                registration.remove("oauth");
-                registration.remove("tls_ca_pem");
-                server.binding_revision = Some(revision);
-                if registering {
-                    self.clear_references(id);
-                }
+                write_registration(&mut document, id, &mut server)?;
                 self.registry.servers.insert(id.to_owned(), server);
                 Ok(Some(document))
             }
@@ -504,7 +465,7 @@ impl PluginConfig {
                 self.clear_references(id);
                 Ok(Some(document))
             }
-            PluginEdit::Selection(_) => Err(PluginEditError::Document),
+            PluginEdit::Register(_) | PluginEdit::Selection(_) => Err(PluginEditError::Document),
         }
     }
 
@@ -516,6 +477,105 @@ impl PluginConfig {
             defaults.disable.remove(id);
         }
     }
+}
+
+/// Add a disabled registration without opening a session or contacting the server.
+pub fn register_server(
+    home: &Path,
+    id: &str,
+    mut server: Server,
+) -> Result<Registry, PluginEditError> {
+    validate_id(id)?;
+    use std::os::unix::fs::DirBuilderExt as _;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(home)
+        .map_err(|source| PluginEditError::Write {
+            path: home.to_owned(),
+            source,
+        })?;
+    let _lock = lock_config(home)?;
+    let path = home.join("config.toml");
+    let (content, registry) = Registry::read(&path)?;
+    if registry.servers.contains_key(id) {
+        return Err(PluginEditError::DuplicateId);
+    }
+    let mut document = parse_document(&content)?;
+    write_registration(&mut document, id, &mut server)?;
+    save_document(&path, &document, id, Some(&server))
+}
+
+fn write_registration(
+    document: &mut DocumentMut,
+    id: &str,
+    server: &mut Server,
+) -> Result<(), PluginEditError> {
+    let mcp = table(document.as_table_mut(), "mcp")?;
+    let registration = table(table(mcp, "servers")?, id)?;
+    let nonce = getrandom::u64().map_err(|_random| PluginEditError::BindingRevision)?;
+    let revision = format!("{nonce:016x}");
+    set_string(registration, "url", server.url().as_str());
+    set_string(registration, "auth", server.auth().as_str());
+    set_string(registration, "binding_revision", &revision);
+    registration.remove("allow_read");
+    registration.remove("tls_ca_pem");
+    registration.remove("oauth");
+    registration.remove("bearer_token_env_var");
+    if let Some(name) = server.bearer_token_env_var() {
+        set_string(registration, "bearer_token_env_var", name);
+    }
+    if let Some(settings) = &server.oauth {
+        let oauth = table(registration, "oauth")?;
+        if let Some(id) = &settings.client_id {
+            set_string(oauth, "client_id", id);
+        }
+        if let Some(secret) = &settings.client_secret {
+            set_string(oauth, "client_secret", &secret.0);
+        }
+        if let Some(issuer) = &settings.issuer {
+            set_string(oauth, "issuer", issuer);
+        }
+        for scope in &settings.scopes {
+            edit_array(oauth, "scopes", scope, true)?;
+        }
+    }
+    server.binding_revision = Some(revision);
+    server.allow_read.clear();
+    server.tls_ca_pem = None;
+    Ok(())
+}
+
+fn save_document(
+    path: &Path,
+    document: &DocumentMut,
+    id: &str,
+    expected: Option<&Server>,
+) -> Result<Registry, PluginEditError> {
+    let content = document.to_string();
+    let registry = Registry::parse(&content).map_err(|source| LoadError::Invalid {
+        path: path.to_owned(),
+        source,
+    })?;
+    if registry.servers.get(id) != expected {
+        return Err(PluginEditError::Document);
+    }
+    replace(path, &content).map_err(|source| PluginEditError::Write {
+        path: path.to_owned(),
+        source,
+    })?;
+    Ok(registry)
+}
+
+fn lock_config(home: &Path) -> Result<File, PluginEditError> {
+    let path = home.join("config.lock");
+    let write_error = |source| PluginEditError::Write {
+        path: path.clone(),
+        source,
+    };
+    let lock = open_lock(&path).map_err(write_error)?;
+    lock.lock().map_err(write_error)?;
+    Ok(lock)
 }
 
 fn validate_id(id: &str) -> Result<(), PluginEditError> {

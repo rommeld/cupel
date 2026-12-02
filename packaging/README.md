@@ -224,20 +224,16 @@ MCP remains in preview.
 
 ### Persistent MCP authentication
 
-No release target supports persistent MCP authentication. TUI, plain mode, and ACP
-classify the installation as unsupported before they load the MCP selection. A
-selected server that requires authentication gets a diagnostic and no request.
-Anonymous discovery and the existing native tools, jobs, and hooks are unchanged.
-Cupel does not save MCP credentials in this mode.
+Ordinary installations use a named environment variable or an owner-only credential
+file for [MCP authentication](../docs/mcp-run.md#authenticate-to-a-server).
+These credentials are not isolated from other processes running as the same user.
+Mutation approval still requires workspace isolation. No release target verifies it.
 
 | Target | Isolation evidence |
 | --- | --- |
 | macOS arm64 | App Sandbox confined the test shell, but installed tools and an older sibling reached synthetic protected state. |
 | macOS x86_64 | No native isolation run. |
 | Linux x86_64 and aarch64 | No native isolation run or protected workspace executor. |
-
-Disposable Keychain migration passed on macOS arm64. Keychain access in the
-signed release client and credential storage on native Linux remain unverified.
 
 Run `python3 packaging/probe-macos-workspace.py` on macOS with the Xcode
 command-line tools. The probe uses synthetic files, a loopback listener, and a
@@ -248,7 +244,7 @@ On macOS 26.7.3 arm64, the ad hoc signed helper and its descendants edited and
 tested a workspace file. They could not read the synthetic credential, write
 the synthetic policy, connect to the listener, or read the test process's
 command line. The unrestricted control could do all five. This checks the
-worker, not the host identity or Keychain access across releases.
+worker, not the host identity across releases.
 
 #### Installed macOS arm64 check
 

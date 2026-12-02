@@ -35,7 +35,7 @@ use crate::mcp::worker::{self, MAX_CODE_BYTES, RunError, VerifiedWorker};
 use crate::mcp::{AuthMethod, ConfigError, LoadError, PluginConfig, Registry, Selection, Server};
 use crate::skills::Skill;
 use crate::tools::ask_user::{Answer, Choice, PendingQuestion, Question};
-use crate::workspace_execution::{UnsupportedWorkspace, WorkspaceExecution};
+use crate::workspace_execution::WorkspaceExecution;
 
 mod skill_read;
 use skill_read::SessionSkills;
@@ -59,8 +59,6 @@ pub(crate) enum StartupError {
 
 #[derive(Debug, Error)]
 enum Unavailable {
-    #[error("authenticated MCP is unsupported: {0}")]
-    AuthenticationUnsupported(UnsupportedWorkspace),
     #[error(transparent)]
     Account(#[from] AccountError),
     #[error("discovery attempt timed out")]
@@ -188,7 +186,6 @@ pub enum ServerStatus<'session> {
     Disabled,
     Unavailable,
     AuthenticationRequired,
-    AuthenticationUnsupported(UnsupportedWorkspace),
     Ready {
         title: &'session str,
         tool_count: usize,
@@ -258,12 +255,8 @@ impl McpSession {
         self.config.as_ref()
     }
 
-    pub(super) fn workspace(&self) -> WorkspaceExecution {
-        self.workspace
-    }
-
     pub(super) fn trusted_accounts(&self) -> bool {
-        self.workspace.is_protected() && self.skills.approval_channel().is_ok()
+        self.skills.approval_channel().is_ok()
     }
 
     pub(super) fn track_registry(
@@ -352,10 +345,6 @@ impl McpSession {
             }
             let state = if !selection.enabled {
                 ServerState::Disabled
-            } else if selection.server.auth() != AuthMethod::None
-                && let WorkspaceExecution::Unsupported(reason) = workspace
-            {
-                ServerState::Unavailable(Unavailable::AuthenticationUnsupported(reason))
             } else if occupied + selected.len() >= MAX_CONNECTIONS {
                 ServerState::Unavailable(Unavailable::Limit)
             } else {
@@ -395,8 +384,7 @@ impl McpSession {
                         } else {
                             Some(
                                 Account::connect(
-                                    home.ok_or(AccountError::Unavailable)?,
-                                    workspace,
+                                    home.ok_or(AccountError::Auth(AuthError::SignInRequired))?,
                                     &id,
                                     &server,
                                 )
@@ -470,14 +458,12 @@ impl McpSession {
             }
             let status = match state {
                 ServerState::Disabled => ServerStatus::Disabled,
-                ServerState::Unavailable(Unavailable::AuthenticationUnsupported(reason)) => {
-                    ServerStatus::AuthenticationUnsupported(*reason)
-                }
                 ServerState::Unavailable(
                     Unavailable::Connection(http::DiscoveryError::AuthenticationRequired)
-                    | Unavailable::Account(AccountError::Auth(
-                        AuthError::SignInRequired | AuthError::Changed,
-                    )),
+                    | Unavailable::Account(
+                        AccountError::EnvironmentToken
+                        | AccountError::Auth(AuthError::SignInRequired | AuthError::Changed),
+                    ),
                 ) => ServerStatus::AuthenticationRequired,
                 ServerState::Unavailable(_) => ServerStatus::Unavailable,
                 ServerState::Ready(server) if !server.connection.account_current() => {

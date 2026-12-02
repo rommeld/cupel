@@ -55,7 +55,6 @@ nix = { version = "0.32", features = ["process"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 cupel-macos-process = { path = "../cupel-macos-process" }
-security-framework = { version = "3.7", features = ["OSX_10_15"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

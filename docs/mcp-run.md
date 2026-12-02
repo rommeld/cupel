@@ -1,6 +1,6 @@
 # MCP code mode preview
 
-`mcp.run` executes a short Python script in a fresh Monty subprocess. Each run can call approved read tools on one selected anonymous MCP server. Cupel validates arguments and structured results against the server's schemas. It rechecks the current home configuration and tool definition before each remote call.
+`mcp.run` executes a short Python script in a fresh Monty subprocess. Each run can call approved read tools on one selected MCP server. Cupel validates arguments and structured results against the server's schemas. It rechecks the current home configuration and tool definition before each remote call.
 
 ## Authorize read tools
 
@@ -20,6 +20,27 @@ Use only operations you have verified are read-only. Cupel also requires the ser
 
 For an anonymous server with a private certificate authority, set `tls_ca_pem` in its registration to the trusted CA certificate in PEM format. Use a TOML multiline string. Cupel uses only that CA for this registration and still checks the HTTPS hostname. The setting does not affect other registrations or system trust. Editing the endpoint or authentication method in `/plugin` clears the CA.
 
+## Register a server from the command line
+
+For a preregistered public OAuth client, run:
+
+```sh
+cupel mcp add example --url https://mcp.example.com --oauth-client-id my-client
+```
+
+For a confidential client that accepts `client_secret_post`, pass the secret too:
+
+```sh
+cupel mcp add example --url https://mcp.example.com \
+  --oauth-client-id my-client --oauth-client-secret "$MCP_CLIENT_SECRET"
+```
+
+These are alternatives, not successive commands. `add` refuses to overwrite an existing registration. It writes `~/.cupel/config.toml` (or `$CUPEL_HOME/config.toml`) without connecting, signing in, or enabling the server. Open `/plugin` to sign in and enable it.
+
+The confidential-client command writes the literal `client_secret` under `[mcp.servers.example.oauth]` in the owner-only config file. The expanded argument may be visible to local processes. To avoid passing the secret on the command line, register with only `--oauth-client-id`, then edit the `client_secret` field in the file. Signing out removes the saved user grant, not the configured client secret.
+
+Omit authentication flags for an anonymous server, use `--oauth` for dynamic OAuth client registration, or use `--bearer-token-env-var NAME` to register a bearer token by environment variable name.
+
 ## Manage plugins in the TUI
 
 Open `/plugin` and press **Ctrl+R** to register an endpoint. Enter an ID and an HTTPS URL. Use **Tab** to move between fields and the arrow keys to choose an authentication method. Press **Enter** to review the registration, then **Enter** to save it. New registrations start off and Cupel does not contact them until you enable them.
@@ -34,11 +55,29 @@ Choose a scope to change selection without editing the registration. Check the e
 
 If a default edit conflicts with a change from another session, reload and review it again. Plain mode and ACP use saved defaults without opening the popup.
 
-## Protected installations
+## Authenticate to a server
 
-No installation currently verifies the workspace isolation needed for authenticated MCP and mutation approval. These actions stay unavailable on unsupported installations. A setting cannot enable them.
+Use authenticated MCP only in workspaces you trust. On ordinary installations, native tools, hooks, and other processes running as your user can access credentials. Monty does not receive tokens. Authentication does not grant permission to run a tool.
 
-On a protected installation, the registration's popup actions include **Sign in** for OAuth or **Set token** for a static header. Tokens go in a masked field, not into chat or `config.toml`. OAuth uses the registration's approved issuer, public client ID, and optional scopes under `[mcp.servers.<id>.oauth]`. The client must accept a loopback `/oauth/callback` redirect with a dynamic port. **Sign out** removes the local credential in all sessions without changing selection defaults. The TUI reports whether the provider confirmed revocation.
+For a bearer token, set the token in Cupel's launch environment. Put only the variable name in `config.toml`:
+
+```toml
+[mcp.servers.tracker]
+url = "https://tracker.example/mcp"
+auth = "bearer"
+bearer_token_env_var = "TRACKER_MCP_TOKEN"
+allow_read = ["list_issues"]
+```
+
+Cupel reads the variable when it connects. It does not save the token or fall back to a stored credential if the variable is missing. To change the token, restart Cupel with the new environment.
+
+For OAuth, use `auth = "oauth"` without `bearer_token_env_var`. Open `/plugin`, select the registration, and choose **Sign in**. Cupel discovers the issuer and registers a public client if the issuer supports dynamic registration. For a preregistered client, set `client_id` under `[mcp.servers.<id>.oauth]`. You can also pin `issuer` and request specific `scopes` in that table. The client must accept a loopback `/oauth/callback` redirect with a dynamic port. Startup never opens the browser.
+
+On ordinary macOS and Linux installations, Cupel saves OAuth credentials and tokens entered through **Set token** in `~/.cupel/auth.json`. Cupel requires mode `0700` on its home directory and `0600` on the credential file. Plain mode and ACP can reuse a saved credential. **Sign out** removes it across sessions without changing the selected servers. Environment tokens have no local sign-out action.
+
+## Mutation approval
+
+Ordinary installations cannot approve MCP mutations. This restriction is independent of authentication.
 
 The protected TUI can review a single `mcp.mutate` request outside Python. Check the registration, endpoint, tool, and complete JSON arguments before selecting **Send this operation once**. If the review does not fit, enlarge the terminal or cancel. Cancelling sends nothing. Cupel does not replay a request if its outcome is uncertain. Plain mode and ACP cannot approve a mutation.
 

@@ -127,7 +127,7 @@ impl Popup {
                     let account_choices = plugins.can_manage_accounts()
                         && plugins
                             .rows()
-                            .any(|row| row.id == id && row.server.auth() != AuthMethod::None);
+                            .any(|row| row.id == id && row.server.has_managed_account());
                     *choice =
                         (*choice + 1).min(CHOICES.len() + if account_choices { 3 } else { 1 });
                 }
@@ -148,8 +148,7 @@ impl Popup {
                                 RegistrationFlow::remove(&row)
                             });
                             return Action::KeepOpen;
-                        } else if plugins.can_manage_accounts()
-                            && row.server.auth() != AuthMethod::None
+                        } else if plugins.can_manage_accounts() && row.server.has_managed_account()
                         {
                             self.account =
                                 Some(AccountForm::new(&row, *choice == CHOICES.len() + 3));
@@ -291,7 +290,7 @@ fn render_change(
         .map(|(label, _)| *label)
         .chain(["Edit registration", "Remove registration"])
         .chain(
-            (plugins.can_manage_accounts() && row.server.auth() != AuthMethod::None)
+            (plugins.can_manage_accounts() && row.server.has_managed_account())
                 .then_some([
                     if row.server.auth() == AuthMethod::OAuth {
                         "Sign in"
@@ -317,15 +316,13 @@ fn row_label(row: &PluginRow<'_>) -> String {
         ServerStatus::Ready { .. } => "Connected",
         ServerStatus::Disabled => "Not connected",
         ServerStatus::Unavailable => "Unavailable",
-        ServerStatus::AuthenticationRequired | ServerStatus::AuthenticationUnsupported(_) => {
-            "Blocked"
-        }
+        ServerStatus::AuthenticationRequired => "Blocked",
     };
     let account = match row.account {
         AccountStatus::Anonymous => "Anonymous",
         AccountStatus::SignedIn => "Signed in",
         AccountStatus::SignInRequired => "Sign-in required",
-        AccountStatus::Unsupported => "Sign-in unsupported on this installation",
+        AccountStatus::Environment => "Environment token",
     };
     format!(
         "{} · {} · {connection} · {account}",
