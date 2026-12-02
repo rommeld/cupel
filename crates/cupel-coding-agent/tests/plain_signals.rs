@@ -1,12 +1,14 @@
 #[cfg(test)]
 #[cfg(unix)]
 mod tests {
-    use std::io::Write as _;
+    use std::fs::File;
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::Path;
     use std::process::{Command, Stdio};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+
+    use rustix::fs::{self, Mode, OFlags};
 
     use cupel_agent::{Agent, AgentMessage, AgentOptions, types::AgentTool};
     use cupel_coding_agent::modes::{SessionMeta, plain};
@@ -210,22 +212,41 @@ mod tests {
             .unwrap();
             std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        let input_path = root.join("prompt");
+        std::fs::write(&input_path, b"run\n").unwrap();
+        let (stdout, stdout_reader) = if pipe_mode.is_empty() {
+            (Stdio::from(log.try_clone().unwrap()), None)
+        } else {
+            let fifo = root.join("stdout.fifo");
+            assert!(
+                Command::new("mkfifo")
+                    .args(["-m", "600"])
+                    .arg(&fifo)
+                    .status()
+                    .unwrap()
+                    .success(),
+                "could not create stdout FIFO"
+            );
+            let reader = fs::open(
+                &fifo,
+                OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .unwrap();
+            let writer = File::options().write(true).open(&fifo).unwrap();
+            (Stdio::from(writer), Some(reader))
+        };
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", test_name, "--nocapture"])
             .env("CUPEL_SIGNAL_CHILD", "1")
             .env("CUPEL_TEST_ROOT", &root)
             .env("CUPEL_PID_FILE", &pid_file)
             .env("CUPEL_PIPE_MODE", pipe_mode)
-            .stdin(Stdio::piped())
-            .stdout(if pipe_mode.is_empty() {
-                Stdio::from(log.try_clone().unwrap())
-            } else {
-                Stdio::piped()
-            })
+            .stdin(File::open(&input_path).unwrap())
+            .stdout(stdout)
             .stderr(log)
             .spawn()
             .unwrap();
-        child.stdin.take().unwrap().write_all(b"run\n").unwrap();
 
         let has_bash = matches!(shutdown, Shutdown::Signal(..) | Shutdown::PipeTools);
         let ready = if has_bash {
@@ -254,9 +275,9 @@ mod tests {
             assert!(
                 Command::new("kill")
                     .args(["-0", pid])
-                    .output()
+                    .stderr(Stdio::null())
+                    .status()
                     .unwrap()
-                    .status
                     .success(),
                 "bash child {pid} was not running"
             );
@@ -271,7 +292,7 @@ mod tests {
                 "could not send {signal} to cupel"
             );
         } else {
-            drop(child.stdout.take());
+            drop(stdout_reader);
             std::fs::write(root.join("release"), "").unwrap();
         }
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -294,9 +315,9 @@ mod tests {
         if let Some(pid) = &pid {
             let survived = Command::new("kill")
                 .args(["-0", pid])
-                .output()
+                .stderr(Stdio::null())
+                .status()
                 .unwrap()
-                .status
                 .success();
             if survived {
                 let _ = Command::new("kill").args(["-9", pid]).status();
@@ -316,6 +337,7 @@ mod tests {
             );
         }
         if matches!(shutdown, Shutdown::PipeStartup) {
+            assert!(!pid_file.exists(), "startup ran the bash tool");
             assert!(!hook_log.exists());
             assert!(!root.join(".cupel").exists());
         } else {
