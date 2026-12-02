@@ -4,8 +4,8 @@ Description=Cupel workspace session
 [Service]
 User=cupel-workspace
 Group=cupel-workspace
-ExecStart=/opt/cupel-protected/bin/cupel workspace-worker
-WorkingDirectory=/opt/cupel-protected/project
+ExecStart=/usr/lib/cupel-protected/bin/cupel workspace-worker
+WorkingDirectory=/usr/lib/cupel-protected/project
 Environment=HOME=/var/lib/cupel-workspace PATH=/usr/bin:/bin
 StandardInput=socket
 StandardOutput=inherit
@@ -26,6 +26,6 @@ RestrictNamespaces=yes
 RestrictSUIDSGID=yes
 TemporaryFileSystem=/run:ro
 InaccessiblePaths=/var/lib/cupel-control
-BindPaths=/var/lib/cupel-workspace:/opt/cupel-protected/project
-ReadWritePaths=/var/lib/cupel-workspace /opt/cupel-protected/project
+BindPaths=/var/lib/cupel-workspace:/usr/lib/cupel-protected/project
+ReadWritePaths=/var/lib/cupel-workspace /usr/lib/cupel-protected/project
 TimeoutStopSec=5

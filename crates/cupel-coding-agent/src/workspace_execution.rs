@@ -26,7 +26,6 @@ impl Default for WorkspaceExecution {
 impl WorkspaceExecution {
     #[must_use]
     pub fn open() -> Self {
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if Self::requested() && verify_installation().is_ok() {
             return Self::Protected(ProtectedCredentials {
                 _verified_installation: (),
@@ -56,14 +55,14 @@ impl WorkspaceExecution {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn verify_installation() -> std::io::Result<()> {
+pub fn verify_installation() -> std::io::Result<()> {
     use std::fs;
     use std::io;
     use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
     use std::path::Path;
 
-    let exe = Path::new("/opt/cupel-protected/bin/cupel");
-    let cwd = Path::new("/opt/cupel-protected/project");
+    let exe = Path::new("/usr/lib/cupel-protected/bin/cupel");
+    let cwd = Path::new("/usr/lib/cupel-protected/project");
     let home = Path::new("/var/lib/cupel-control");
     let uid = rustix::process::getuid();
     let invalid = || io::Error::other("invalid protected installation");
@@ -73,7 +72,9 @@ fn verify_installation() -> std::io::Result<()> {
         || std::env::current_dir()? != cwd
         || crate::resources::config_home().as_deref() != Some(home)
     {
-        return Err(invalid());
+        return Err(io::Error::other(
+            "start the protected binary as its control account with its configured home and project",
+        ));
     }
     for path in [
         exe,
@@ -87,7 +88,10 @@ fn verify_installation() -> std::io::Result<()> {
                 || metadata.uid() != 0
                 || metadata.mode() & 0o022 != 0
             {
-                return Err(invalid());
+                return Err(io::Error::other(format!(
+                    "{} must be root-owned and not writable by other users",
+                    component.display()
+                )));
             }
         }
     }
@@ -101,8 +105,22 @@ fn verify_installation() -> std::io::Result<()> {
         || socket.gid() != rustix::process::getegid().as_raw()
         || socket.mode() & 0o777 != 0o660
     {
-        return Err(invalid());
+        return Err(io::Error::other(format!(
+            "unexpected control home or workspace socket permissions (home uid {}, mode {:o}; socket uid {}, gid {}, mode {:o})",
+            host.uid(),
+            host.mode(),
+            socket.uid(),
+            socket.gid(),
+            socket.mode()
+        )));
     }
     crate::workspace_worker::connection()?;
     Ok(())
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+pub fn verify_installation() -> std::io::Result<()> {
+    Err(std::io::Error::other(
+        "the protected installation requires Linux x86_64",
+    ))
 }

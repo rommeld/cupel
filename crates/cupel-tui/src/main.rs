@@ -222,10 +222,10 @@ async fn run() -> Result<Option<cupel_tui::sessions::Restart>, AppError> {
         return Ok(None);
     }
     let protected = WorkspaceExecution::requested();
-    if protected && !WorkspaceExecution::open().is_protected() {
-        return Err(AppError::Arguments(
-            "protected workspace installation could not be verified".into(),
-        ));
+    if protected {
+        cupel_coding_agent::workspace_execution::verify_installation().map_err(|error| {
+            AppError::Session(format!("cannot verify the protected workspace: {error}"))
+        })?;
     }
     if command.next_if(|arg| arg == "mcp").is_some() {
         mcp_command::run(command)?;

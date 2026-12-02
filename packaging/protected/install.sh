@@ -7,7 +7,7 @@ test "$(uname -sm)" = 'Linux x86_64' && test "$(id -u)" = 0 || {
 bundle=$(realpath "${1:?pass the directory containing the verified release binaries}")
 units=$(dirname "$(realpath "$0")")
 test -x "$bundle/cupel"
-prefix=/opt/cupel-protected
+prefix=/usr/lib/cupel-protected
 for account in cupel-control cupel-workspace; do
     if getent passwd "$account" || getent group "$account" || test -e "/var/lib/$account"; then
         echo "refusing to reuse $account or its home" >&2; exit 1

@@ -22,7 +22,7 @@ spec.loader.exec_module(probe)
 
 HOME = Path("/var/lib/cupel-control")
 WORK = Path("/var/lib/cupel-workspace")
-PROJECT = Path("/opt/cupel-protected/project")
+PROJECT = Path("/usr/lib/cupel-protected/project")
 LINK = "https://tracker.example/issues/123"
 ARGS = {"team": "Demo", "title": "Reviewed title", "description": "Exact  spacing"}
 
@@ -129,4 +129,8 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         root.chmod(0o755)
-        check(args.bundle.resolve(), args.previous.resolve(), root)
+        try:
+            check(args.bundle.resolve(), args.previous.resolve(), root)
+        except Exception:
+            subprocess.run(["journalctl", "-b", "--no-pager", "-n", "40", "-u", "cupel-workspace@*.service"])
+            raise

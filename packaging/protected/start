@@ -2,8 +2,8 @@
 set -eu
 test -t 0 && test -t 1 || { echo 'start requires an interactive terminal' >&2; exit 1; }
 exec /usr/bin/systemd-run --quiet --collect --wait --pty --service-type=exec \
-    --uid=cupel-control --gid=cupel-control --working-directory=/opt/cupel-protected/project \
+    --uid=cupel-control --gid=cupel-control --working-directory=/usr/lib/cupel-protected/project \
     --setenv=CUPEL_HOME=/var/lib/cupel-control --setenv=HOME=/var/lib/cupel-control \
     -p UMask=0077 -p NoNewPrivileges=yes -p CapabilityBoundingSet= -p ProtectSystem=strict \
     -p PrivateTmp=yes -p ProtectHome=yes -p InaccessiblePaths=/var/lib/cupel-workspace \
-    -p ReadWritePaths=/var/lib/cupel-control /opt/cupel-protected/bin/cupel protected "$@"
+    -p ReadWritePaths=/var/lib/cupel-control /usr/lib/cupel-protected/bin/cupel protected "$@"
