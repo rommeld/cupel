@@ -2,7 +2,7 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [main, develop]
   pull_request:
   workflow_dispatch:
 
@@ -25,19 +25,22 @@ jobs:
 
   no-new-comments:
     name: no-new-comments (advisory)
-    if: github.event_name == 'pull_request'
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/develop' &&
+       !github.event.created && !github.event.deleted)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Check new Rust comments and blanket lint suppressions
         env:
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
-        run: cargo run --locked -p no-new-comments -- --base "$PR_BASE" --head "$PR_HEAD" --github-actions
+          DIFF_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          DIFF_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: cargo run --locked -p no-new-comments -- --base "$DIFF_BASE" --head "$DIFF_HEAD" --github-actions
 
   test:
     name: test (${{ matrix.os }})
