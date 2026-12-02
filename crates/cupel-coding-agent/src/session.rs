@@ -394,8 +394,17 @@ impl SessionRecorder {
 
     /// Stop the old jobs and replace their namespace before rebinding tools.
     pub async fn reset_jobs(&mut self) {
+        if let Some(worker) = self.worker() {
+            worker
+                .notify(crate::workspace_worker::Request::ResetJobs)
+                .await;
+        }
         self.jobs.shutdown().await;
         self.jobs = std::sync::Arc::default();
+    }
+
+    pub(crate) fn worker(&self) -> Option<&std::sync::Arc<crate::workspace_worker::Client>> {
+        self.hooks.worker()
     }
 
     /// Let stop hooks finish before inspecting or restoring the workspace.

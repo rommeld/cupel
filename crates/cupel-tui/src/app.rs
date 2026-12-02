@@ -207,11 +207,14 @@ pub struct PluginAccountResult {
     result: Result<&'static str, AccountError>,
 }
 
-struct PluginAccountTask(tokio::task::JoinHandle<PluginAccountResult>);
+struct PluginAccountTask {
+    task: tokio::task::JoinHandle<PluginAccountResult>,
+    url: tokio::sync::watch::Receiver<String>,
+}
 
 impl Drop for PluginAccountTask {
     fn drop(&mut self) {
-        self.0.abort();
+        self.task.abort();
     }
 }
 
@@ -475,8 +478,14 @@ impl App {
         self.plugin_popup.as_ref()
     }
 
-    pub(crate) fn plugin_account_pending(&self) -> bool {
-        self.plugin_account.is_some()
+    pub(crate) fn plugin_account_prompt(&self) -> Option<String> {
+        let url = self.plugin_account.as_ref()?.url.borrow();
+        Some(if url.is_empty() {
+            "Waiting for MCP account action · Esc close".into()
+        } else {
+            let url = url.as_str();
+            format!("Open this URL in your browser on this machine:\n\n{url}\n\nEsc cancel")
+        })
     }
 
     fn install_plugins(&mut self, plugins: cupel_coding_agent::mcp::Plugins) {
@@ -763,12 +772,22 @@ impl App {
                     } else {
                         let plugins = self.meta.plugins.clone();
                         self.plugin_popup = None;
-                        self.plugin_account = Some(PluginAccountTask(tokio::spawn(async move {
+                        let (sender, url) = tokio::sync::watch::channel(String::new());
+                        let manual =
+                            cupel_coding_agent::workspace_execution::WorkspaceExecution::requested(
+                            );
+                        let task = tokio::spawn(async move {
                             let result = plugins
-                                .manage_account(&id, action, login::open_browser)
+                                .manage_account(&id, action, |target| {
+                                    if !manual {
+                                        login::open_browser(target);
+                                    }
+                                    sender.send_replace(target.to_owned());
+                                })
                                 .await;
                             PluginAccountResult { id, result }
-                        })));
+                        });
+                        self.plugin_account = Some(PluginAccountTask { task, url });
                     }
                 }
                 Action::Apply {
@@ -2512,7 +2531,7 @@ impl App {
             } => AppEvent::Usage(result),
             result = async {
                 match plugin_account {
-                    Some(task) => (&mut task.0).await,
+                    Some(task) => (&mut task.task).await,
                     None => std::future::pending().await,
                 }
             } => AppEvent::PluginAccount(result),

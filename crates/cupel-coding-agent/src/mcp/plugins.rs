@@ -140,7 +140,7 @@ impl Plugins {
         &self,
         id: &str,
         action: AccountAction,
-        open_browser: fn(&str),
+        open_browser: impl FnOnce(&str) + Send,
     ) -> Result<&'static str, AccountError> {
         if !self.can_manage_accounts() {
             return Err(AccountError::Unavailable);
@@ -178,6 +178,15 @@ impl Plugins {
 
     pub fn statuses(&self) -> impl Iterator<Item = (&str, ServerStatus<'_>)> + '_ {
         self.0.iter().flat_map(|session| session.statuses())
+    }
+
+    #[must_use]
+    pub fn write_status(&self, row: &PluginRow<'_>) -> &'static str {
+        self.0
+            .as_ref()
+            .map_or("Writes unavailable: no MCP session", |session| {
+                session.write_status(row.id, row.connection)
+            })
     }
 
     pub fn rows(&self) -> impl Iterator<Item = PluginRow<'_>> + '_ {

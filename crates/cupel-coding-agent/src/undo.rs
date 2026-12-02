@@ -856,9 +856,21 @@ pub async fn execute_command(
     recorder.settle_hooks().await;
     let journal = recorder.undo();
     if command == UndoCommand::Changes {
+        if let Some(worker) = recorder.worker() {
+            return worker
+                .request(crate::workspace_worker::Request::Changes)
+                .await;
+        }
         return journal.changes().await;
     }
-    let paths = journal.undo().await?;
+    let paths = match recorder.worker() {
+        Some(worker) => {
+            worker
+                .request(crate::workspace_worker::Request::Undo)
+                .await?
+        }
+        None => journal.undo().await?,
+    };
     let list = paths
         .iter()
         .map(|path| path.display().to_string())
