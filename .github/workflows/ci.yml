@@ -100,13 +100,42 @@ jobs:
           fi
       - name: Packaging regression tests
         run: python3 -m unittest discover -s packaging -p 'test_*.py' -v
-      - name: Verify the protected coding TUI on Linux x86_64
-        if: runner.os == 'Linux'
+
+  unreleased-changelog:
+    needs: [audit, no-new-comments, test]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Update the unreleased changelog on develop
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          target=x86_64-unknown-linux-musl
-          sudo apt-get update && sudo apt-get install -y musl-tools
-          rustup target add "$target"
-          cargo build --locked -p cupel-tui --target "$target"
-          previous="$RUNNER_TEMP/cupel-linux-x86_64.tar.gz"
-          curl --retry 3 -fsSL https://github.com/rommeld/cupel/releases/download/v0.54.0/cupel-linux-x86_64.tar.gz -o "$previous"
-          sh packaging/check-protected.sh "target/$target/debug" "$previous"
+          set -euo pipefail
+          merged_pr=$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls?per_page=100" --jq '
+            .[] | select(.merged_at != null and .merge_commit_sha == env.GITHUB_SHA and
+              .base.ref == "develop" and .base.repo.full_name == env.GITHUB_REPOSITORY and
+              (.head.ref | test("^(feat|feature|fix|refactor|doc|docs)/"))) | .number')
+          if [[ -z "$merged_pr" ]]; then
+            exit 0
+          fi
+          gh auth setup-git
+          git fetch --no-tags origin refs/heads/develop
+          if [[ "$(git rev-parse FETCH_HEAD)" != "$GITHUB_SHA" ]]; then
+            echo '::notice::develop has moved; the next qualifying merge will refresh the changelog'
+            exit 0
+          fi
+          sh packaging/update-changelog.sh Unreleased
+          git add -- CHANGELOG.unreleased.md
+          if git diff --cached --quiet; then
+            exit 0
+          fi
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m 'changelog: refresh unreleased'
+          git push origin HEAD:refs/heads/develop

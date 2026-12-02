@@ -13,13 +13,12 @@ def git(*args):
     return subprocess.check_output(["git", *args], text=True)
 
 
-def release_bump(pages, merged_at):
+def release_bump(pr):
+    if pr["author_association"] not in {"OWNER", "MEMBER", "COLLABORATOR"}:
+        return None
     directives = {
-        comment["body"].strip()
-        for page in pages
-        for comment in page
-        if comment["author_association"] in {"OWNER", "MEMBER", "COLLABORATOR"}
-        and comment["updated_at"] <= merged_at
+        line.strip().replace("Changlog:", "Changelog:", 1)
+        for line in (pr["body"] or "").splitlines()
     }
     if "Changelog: added" in directives:
         return "minor"
@@ -45,20 +44,16 @@ def is_ancestor(ancestor, descendant):
     return True
 
 
-def prepare(pr, repo):
+def prepare(pr):
     marker = f"Release PR #{pr['number']}"
     tags = list(stable_tags())
     for _, tag, subject in tags:
         if subject == marker:
             return tag
 
-    response = subprocess.check_output([
-        "gh", "api", "--paginate", "--slurp",
-        f"repos/{repo}/issues/{pr['number']}/comments?per_page=100",
-    ])
-    bump = release_bump(json.loads(response), pr["merged_at"])
+    bump = release_bump(pr)
     if bump is None:
-        print("No eligible changelog comment; skipping release", file=sys.stderr)
+        print("No eligible changelog directive in the PR description; skipping release", file=sys.stderr)
         return ""
 
     if tags:
@@ -87,4 +82,4 @@ def prepare(pr, repo):
 
 if __name__ == "__main__":
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
-    print(prepare(event["pull_request"], os.environ["GITHUB_REPOSITORY"]))
+    print(prepare(event["pull_request"]))

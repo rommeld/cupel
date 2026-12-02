@@ -5,26 +5,38 @@ versioned Monty worker, a `cupel-bundle` declaration, both licenses, `README.md`
 and the ACP client examples under `examples/`. Archive names and `sha256sums.txt`
 stay unchanged.
 
+## Track unreleased changes
+
+Open a PR into `develop` from a branch named `feat/*`, `feature/*`, `fix/*`,
+`refactor/*`, `doc/*`, or `docs/*`. On merge, CI runs the Linux and macOS tests,
+the security audit, and the `no-new-comments` advisory. After the checks pass,
+CI updates `CHANGELOG.unreleased.md` on `develop`. The file lists commits since
+the highest stable tag. CI skips the update if a newer push has moved `develop`.
+
 ## Automatic releases
 
-Before merging a PR from this repository's `develop` branch into `main`, post
-one of these as a standalone comment in the PR conversation:
+Open a PR from this repository's `develop` branch into `main`. In **Add a
+description**, put one of these directives on its own line:
 
-| PR comment | Version bump |
+| PR description line | Version bump |
 | --- | --- |
 | `Changelog: added` | Minor (`0.53.0` → `0.54.0`) |
 | `Changelog: fixed` | Patch (`0.53.0` → `0.53.1`) |
 | `Changelog: refact` | Patch (`0.53.0` → `0.53.1`) |
 
-The workflow reads comments from repository owners, members, and collaborators
-that were last updated before or at merge time. `added` takes precedence if
-both bump types are present. Without a matching comment, no release is created.
-If a newer release already includes the merge, the workflow skips it.
+Use a merge commit to promote `develop`, so the next release can distinguish
+already released commits. CI reads the description at merge time. The PR author
+must be a repository owner, member, or collaborator. `added` wins if both bump
+types appear. CI also accepts `Changlog:`. It skips the release if the description
+has no matching line or if a newer release already includes the merge.
 
 The workflow bumps from the highest stable version tag (or the workspace
 version if none exists). It commits `Cargo.toml`, `Cargo.lock`, and `CHANGELOG.md`
-on top of the merge commit and pushes only the tag. Neither branch is changed.
-If the run fails after pushing the tag, rerun it to reuse the same version.
+on top of the merge commit and pushes the tag. It opens a bookkeeping PR with
+that commit and dispatches CI for the required checks. If auto-merge is disabled,
+merge the bookkeeping PR with a merge commit after the checks pass. The release
+build uses the tag and does not wait for the bookkeeping PR. If a release run
+fails after pushing the tag, rerun it to reuse the same version.
 
 The workflow builds both executables as macOS universal binaries and Linux musl
 binaries. It publishes the archives and `sha256sums.txt` as a full GitHub

@@ -17,14 +17,20 @@
 set -eu
 
 if [ $# -lt 1 ]; then
-    echo "usage: $0 <tag> [changelog.md] [previous-tag]" >&2
+    echo "usage: $0 <tag|Unreleased> [changelog.md] [previous-tag]" >&2
     exit 1
 fi
 
 TAG="$1"
-CHANGELOG="${2:-CHANGELOG.md}"
+if [ "$TAG" = Unreleased ]; then
+    CHANGELOG="${2:-CHANGELOG.unreleased.md}"
+    tags=$(git tag --list 'v*' --sort=-version:refname)
+    PREV="${3:-$(printf '%s\n' "$tags" | awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/ && !found { print; found = 1 }')}"
+else
+    CHANGELOG="${2:-CHANGELOG.md}"
+fi
 
-if grep -Fq "## [$TAG]" "$CHANGELOG"; then
+if [ "$TAG" != Unreleased ] && grep -Fq "## [$TAG]" "$CHANGELOG"; then
     echo "$CHANGELOG already has a $TAG section - nothing to do"
     exit 0
 fi
@@ -33,23 +39,27 @@ fi
 # finding its predecessor. A first release logs the whole history.
 REF=HEAD
 PREVIOUS_REF=HEAD
-if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
-    REF=$TAG
-    PREVIOUS_REF="$TAG^"
+if [ "$TAG" != Unreleased ]; then
+    if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+        REF=$TAG
+        PREVIOUS_REF="$TAG^"
+    fi
+    PREV="${3:-$(git describe --tags --abbrev=0 "$PREVIOUS_REF" 2>/dev/null || true)}"
 fi
-PREV="${3:-$(git describe --tags --abbrev=0 "$PREVIOUS_REF" 2>/dev/null || true)}"
 RANGE="${PREV:+$PREV..}$REF"
 
-DATE="$(git log -1 --format=%cd --date=short "$REF")"
-
-# The commit list goes through a temp file, not awk variable assignment, whose values get
-# backslash escape processing, which would mangle commit subjects that
-# happen to contain backslashes. Metadata only changelog version commits
-# are filtered out, `|| true` keeps the shell's exit on error mode happy when grep filters everything.
 SECTION="$(mktemp)"
 trap 'rm -f "$SECTION"' EXIT
-git log --format='- %s' --no-merges "$RANGE" | grep -v '^- changelog: v' > "$SECTION" || true
+git log --format='- %s' --no-merges --extended-regexp --invert-grep \
+    --grep='^changelog: (v|refresh unreleased$)' "$RANGE" > "$SECTION"
 [ -s "$SECTION" ] || echo "- no changes recorded" > "$SECTION"
+
+if [ "$TAG" = Unreleased ]; then
+    { printf '## [Unreleased]\n\n'; cat "$SECTION"; } > "$CHANGELOG"
+    exit 0
+fi
+
+DATE="$(git log -1 --format=%cd --date=short "$REF")"
 
 # Insert the new section right before the first existing "## [" heading so
 # the file stays newest first. The Unreleased rule comes first and `next`s,
