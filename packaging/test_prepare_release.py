@@ -134,6 +134,7 @@ awk -F '"' '/^version = / { print $2; exit }' Cargo.toml > Cargo.lock
         cases = [
             (None, "OWNER"),
             ("Use `Changelog: fixed` to release", "OWNER"),
+            ("Changlog: refact", "OWNER"),
             ("Changelog: added", "NONE"),
         ]
         for body, author in cases:
@@ -152,18 +153,35 @@ awk -F '"' '/^version = / { print $2; exit }' Cargo.toml > Cargo.lock
         self.assertEqual(self.git("rev-parse", "v0.33.11"), tagged)
         self.assertEqual(self.git("tag", "--list"), "v0.33.10\nv0.33.11")
 
+    def test_patch_directives_are_independent(self):
+        for directive in ("changed", "fixed", "patched"):
+            with self.subTest(directive=directive):
+                self.assertEqual(self.prepare_merge(1, f"Changlog: {directive}"), "v0.33.11")
+                self.git("switch", "main")
+                self.git("tag", "-d", "v0.33.11")
+
     def test_successive_merges_use_previous_tag_only_release(self):
         body = "## Summary\r\nRelease the feature.\r\n\r\nChangelog: fixed\r\nChanglog: added"
         self.git("tag", "v9.0.0-rc.1")
+        notes = self.work / "CHANGELOG.md"
+        with notes.open("a") as changelog:
+            changelog.write("\n## [Unreleased]\n\n- A hand-written entry\n  with a continuation.\n")
+        self.git("commit", "-am", "document the feature")
         self.assertEqual(self.prepare_merge(1, body, "MEMBER"), "v0.34.0")
         self.git("switch", "main")
+        with notes.open("a") as changelog:
+            changelog.write("- Another hand-written entry\n")
         (self.work / "README.md").write_text("Another change\n")
         self.git("commit", "-am", "second change")
-        self.assertEqual(self.prepare_merge(2, "Changelog: refact"), "v0.34.1")
+        self.assertEqual(self.prepare_merge(2, "Changlog: patched"), "v0.34.1")
 
         changelog = self.git("show", "v0.34.1:CHANGELOG.md")
         new_section, prior_section = changelog.split("## [v0.34.0]", 1)
         self.assertIn("## [v0.34.1]", new_section)
+        self.assertNotIn("## [Unreleased]", changelog)
+        self.assertIn("- Another hand-written entry", new_section)
+        self.assertNotIn("- A hand-written entry", new_section)
+        self.assertIn("- A hand-written entry\n  with a continuation.", prior_section)
         self.assertIn("- second change", new_section)
         self.assertNotIn("- example change", new_section)
         self.assertIn("- example change", prior_section)

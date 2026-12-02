@@ -35,7 +35,7 @@ def owned(path, account):
 
 
 def check(bundle, previous, root):
-    subprocess.run(["sh", HERE / "protected/install.sh", bundle], check=True)
+    subprocess.run(["sh", bundle / "packaging/protected/install.sh", bundle], check=True)
     state = HOME / "synthetic"
     probe.create_state(state)
     for path in [state, *state.iterdir()]:
