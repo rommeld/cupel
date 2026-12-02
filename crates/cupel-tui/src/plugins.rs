@@ -1,0 +1,355 @@
+use cupel_coding_agent::mcp::{
+    AccountAction, AccountStatus, AuthMethod, PluginChange, PluginEdit, PluginRow, PluginView,
+    Plugins, SelectionSource,
+};
+use cupel_coding_agent::mcp::{ServerStatus, SessionOverride};
+use ratatui::Frame;
+use ratatui::crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+use ratatui::layout::Rect;
+use ratatui::text::Line;
+use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
+
+use crate::theme::Theme;
+
+mod registration;
+use registration::RegistrationFlow;
+mod account;
+use account::AccountForm;
+
+const CHOICES: [(&str, PluginChange); 8] = [
+    ("Session → Inherit", PluginChange::Session(None)),
+    (
+        "Session → On",
+        PluginChange::Session(Some(SessionOverride::On)),
+    ),
+    (
+        "Session → Off",
+        PluginChange::Session(Some(SessionOverride::Off)),
+    ),
+    (
+        "Default → This project → Inherit",
+        PluginChange::Project(None),
+    ),
+    (
+        "Default → This project → On",
+        PluginChange::Project(Some(SessionOverride::On)),
+    ),
+    (
+        "Default → This project → Off",
+        PluginChange::Project(Some(SessionOverride::Off)),
+    ),
+    ("Default → All projects → On", PluginChange::Global(true)),
+    ("Default → All projects → Off", PluginChange::Global(false)),
+];
+
+#[derive(Default)]
+pub(crate) struct Popup {
+    query: String,
+    selected: usize,
+    choice: Option<(String, usize)>,
+    registration: Option<RegistrationFlow>,
+    account: Option<AccountForm>,
+    error: Option<String>,
+}
+
+pub(crate) enum Action {
+    KeepOpen,
+    Close,
+    Apply {
+        id: String,
+        change: PluginEdit,
+        disables: bool,
+    },
+    Account {
+        id: String,
+        action: AccountAction,
+    },
+}
+
+impl Popup {
+    pub(crate) fn error(&mut self, error: String) {
+        self.error = Some(error);
+    }
+
+    fn matching<'a>(&self, rows: impl Iterator<Item = PluginRow<'a>>) -> Vec<PluginRow<'a>> {
+        let query = self.query.to_lowercase();
+        rows.filter(|row| {
+            row.id.to_lowercase().contains(&query)
+                || row.server.url().as_str().to_lowercase().contains(&query)
+        })
+        .collect()
+    }
+
+    pub(crate) fn on_event(&mut self, event: &Event, plugins: &Plugins) -> Action {
+        if let Some(account) = &mut self.account {
+            if matches!(event, Event::Key(key) if key.kind == KeyEventKind::Press && key.code == KeyCode::Esc)
+            {
+                self.account = None;
+                return Action::KeepOpen;
+            }
+            return account.on_event(event);
+        }
+        if let Some(registration) = &mut self.registration {
+            self.error = None;
+            if matches!(event, Event::Key(key) if key.kind == KeyEventKind::Press && key.code == KeyCode::Esc)
+            {
+                self.registration = None;
+                return Action::KeepOpen;
+            }
+            return match registration.on_event(event) {
+                Ok(action) => action,
+                Err(error) => {
+                    self.error(error.to_string());
+                    Action::KeepOpen
+                }
+            };
+        }
+        if let Event::Paste(text) = event {
+            if self.choice.is_none() {
+                self.query
+                    .extend(text.chars().filter(|ch| !ch.is_control()).take(256));
+                self.selected = 0;
+            }
+            return Action::KeepOpen;
+        }
+        let Event::Key(key) = event else {
+            return Action::KeepOpen;
+        };
+        if key.kind != KeyEventKind::Press {
+            return Action::KeepOpen;
+        }
+        self.error = None;
+        if let Some((id, choice)) = &mut self.choice {
+            match key.code {
+                KeyCode::Esc => self.choice = None,
+                KeyCode::Up => *choice = choice.saturating_sub(1),
+                KeyCode::Down => {
+                    let account_choices = plugins.can_manage_accounts()
+                        && plugins
+                            .rows()
+                            .any(|row| row.id == id && row.server.has_managed_account());
+                    *choice =
+                        (*choice + 1).min(CHOICES.len() + if account_choices { 3 } else { 1 });
+                }
+                KeyCode::Enter => {
+                    if let Some(row) = plugins.rows().find(|row| row.id == id) {
+                        if let Some((_, change)) = CHOICES.get(*choice) {
+                            if let Some((enabled, _)) = plugins.preview(id, *change) {
+                                return Action::Apply {
+                                    id: row.id.to_owned(),
+                                    change: PluginEdit::Selection(*change),
+                                    disables: row.enabled && !enabled,
+                                };
+                            }
+                        } else if *choice <= CHOICES.len() + 1 {
+                            self.registration = Some(if *choice == CHOICES.len() {
+                                RegistrationFlow::edit(&row)
+                            } else {
+                                RegistrationFlow::remove(&row)
+                            });
+                            return Action::KeepOpen;
+                        } else if plugins.can_manage_accounts() && row.server.has_managed_account()
+                        {
+                            self.account =
+                                Some(AccountForm::new(&row, *choice == CHOICES.len() + 3));
+                            return Action::KeepOpen;
+                        }
+                    }
+                    self.choice = None;
+                }
+                _ => {}
+            }
+        } else {
+            match key.code {
+                KeyCode::Esc => return Action::Close,
+                KeyCode::Char('r') if key.modifiers == KeyModifiers::CONTROL => {
+                    self.registration = Some(RegistrationFlow::register());
+                }
+                KeyCode::Up => self.selected = self.selected.saturating_sub(1),
+                KeyCode::Down => {
+                    let count = self.matching(plugins.rows()).len();
+                    self.selected = (self.selected + 1).min(count.saturating_sub(1));
+                }
+                KeyCode::Backspace => {
+                    self.query.pop();
+                    self.selected = 0;
+                }
+                KeyCode::Char(ch)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    self.query.push(ch);
+                    self.selected = 0;
+                }
+                KeyCode::Enter => {
+                    let rows = self.matching(plugins.rows());
+                    self.selected = self.selected.min(rows.len().saturating_sub(1));
+                    if let Some(row) = rows.get(self.selected) {
+                        self.choice = Some((row.id.to_owned(), 0));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Action::KeepOpen
+    }
+
+    pub(crate) fn render(
+        &self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        theme: &Theme,
+        plugins: &Plugins,
+        view: &PluginView<'_>,
+    ) {
+        let area = area.inner(ratatui::layout::Margin::new(2, 1));
+        let block = Block::bordered().title(" MCP plugins ").style(theme.popup);
+        let inner = block.inner(area);
+        frame.render_widget(Clear, area);
+        frame.render_widget(block, area);
+        let project = plugins.project().map_or_else(
+            || "(unavailable)".into(),
+            |path| label(&path.to_string_lossy()),
+        );
+        let rows = self.matching(view.rows());
+        let mut lines = vec![Line::from(format!("Project: {project}"))];
+        if let Some(account) = &self.account {
+            account.render(&mut lines, theme);
+        } else if let Some(registration) = &self.registration {
+            registration.render(&mut lines, theme);
+        } else if let Some((id, choice)) = &self.choice {
+            if let Some(row) = rows.iter().find(|row| row.id == id) {
+                render_change(&mut lines, row, *choice, plugins, inner, theme);
+            } else {
+                lines.push(Line::from(
+                    "Registration changed. Press Esc to return to the list.",
+                ));
+            }
+        } else {
+            lines.push(Line::from(format!("Search: {}", self.query)));
+            lines.push(Line::from(
+                "↑/↓ select · Enter actions · Ctrl+R register · Esc close",
+            ));
+            if !rows.is_empty() {
+                let selected = self.selected.min(rows.len() - 1);
+                let window = usize::from(inner.height.saturating_sub(4) / 2).max(1);
+                let start = selected.saturating_sub(window - 1);
+                for (index, item) in rows.iter().enumerate().skip(start).take(window) {
+                    let style = if index == selected {
+                        theme.popup_selected
+                    } else {
+                        theme.popup_row
+                    };
+                    lines.push(Line::styled(row_label(item), style));
+                    lines.push(Line::styled(format!("  {}", item.server.url()), style));
+                }
+            } else {
+                lines.push(Line::from(if self.query.is_empty() {
+                    "No plugins available."
+                } else {
+                    "No matching plugins."
+                }));
+            }
+        }
+        if let Some(error) = &self.error {
+            lines.insert(1, Line::from(error.as_str()).style(theme.error));
+        }
+        frame.render_widget(
+            Paragraph::new(lines)
+                .style(theme.popup)
+                .wrap(Wrap { trim: false }),
+            inner,
+        );
+    }
+}
+
+fn render_change(
+    lines: &mut Vec<Line<'_>>,
+    row: &PluginRow<'_>,
+    choice: usize,
+    plugins: &Plugins,
+    inner: Rect,
+    theme: &Theme,
+) {
+    lines.push(Line::from(row_label(row)));
+    lines.push(Line::from(format!("Endpoint: {}", row.server.url())));
+    if let Some((_, change)) = CHOICES.get(choice)
+        && let Some((enabled, source)) = plugins.preview(row.id, *change)
+    {
+        lines.push(Line::from(format!(
+            "After applying: {}",
+            selection_label(enabled, source)
+        )));
+    }
+    lines.push(Line::from("↑/↓ choose · Enter select · Esc back"));
+    let window = usize::from(inner.height.saturating_sub(7)).max(1);
+    let start = choice.saturating_sub(window - 1);
+    let actions = CHOICES
+        .iter()
+        .map(|(label, _)| *label)
+        .chain(["Edit registration", "Remove registration"])
+        .chain(
+            (plugins.can_manage_accounts() && row.server.has_managed_account())
+                .then_some([
+                    if row.server.auth() == AuthMethod::OAuth {
+                        "Sign in"
+                    } else {
+                        "Set token"
+                    },
+                    "Sign out",
+                ])
+                .into_iter()
+                .flatten(),
+        );
+    for (index, label) in actions.enumerate().skip(start).take(window) {
+        lines.push(Line::from(label).style(if index == choice {
+            theme.popup_selected
+        } else {
+            theme.popup_row
+        }));
+    }
+}
+
+fn row_label(row: &PluginRow<'_>) -> String {
+    let connection = match row.connection {
+        ServerStatus::Ready { .. } => "Connected",
+        ServerStatus::Disabled => "Not connected",
+        ServerStatus::Unavailable => "Unavailable",
+        ServerStatus::AuthenticationRequired => "Blocked",
+    };
+    let account = match row.account {
+        AccountStatus::Anonymous => "Anonymous",
+        AccountStatus::SignedIn => "Signed in",
+        AccountStatus::SignInRequired => "Sign-in required",
+        AccountStatus::Environment => "Environment token",
+    };
+    format!(
+        "{} · {} · {connection} · {account}",
+        label(row.id),
+        selection_label(row.enabled, row.source)
+    )
+}
+
+pub(crate) fn label(id: &str) -> String {
+    crate::terminal_text::sanitize(id)
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
+fn selection_label(enabled: bool, source: SelectionSource) -> String {
+    let source = match source {
+        SelectionSource::Session => "Session",
+        SelectionSource::Project => "Project default",
+        SelectionSource::Global => "Global default",
+        SelectionSource::DefaultOff => "No default",
+    };
+    format!("{} ({source})", if enabled { "On" } else { "Off" })
+}

@@ -8,7 +8,6 @@ use ratatui::crossterm::event::{
 };
 
 use crate::app::App;
-use crate::sessions::{Session, Sessions};
 use crate::theme::CUPEL;
 use crate::ui::tests::test_app;
 use crate::usage::HistoryState;
@@ -229,43 +228,17 @@ async fn usage_is_modal_and_escape_does_not_abort_the_running_agent() {
 }
 
 #[tokio::test]
-async fn usage_x_hit_testing_and_sidebar_routing_use_the_rendered_coordinates() {
-    let mut sessions = Sessions::new(test_app());
-    sessions.list.push(Session {
-        label: "other".into(),
-        app: test_app(),
-    });
-    open(sessions.active_mut());
-    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
-    terminal
-        .draw(|frame| crate::ui::render_sessions(frame, &mut sessions))
-        .unwrap();
-    let row = sessions
-        .rows
-        .iter()
-        .find(|(_, index)| *index == 1)
-        .unwrap()
-        .0;
-    sessions.on_terminal_event(mouse(MouseEventKind::Down(MouseButton::Left), row.x, row.y));
-    assert_eq!(sessions.active, 0, "the sidebar is blocked by the modal");
-    sessions.on_terminal_event(Event::Key(KeyEvent::new(
-        KeyCode::Char('n'),
-        KeyModifiers::CONTROL,
-    )));
-    assert_eq!(sessions.active, 0);
-    let close = sessions.active().usage_popup.as_ref().unwrap().close_button;
-    assert!(
-        close.x > 24,
-        "popup lives inside the main pane, after the sidebar"
-    );
-    sessions.on_terminal_event(mouse(
+async fn usage_close_button_uses_the_rendered_coordinates() {
+    let mut app = test_app();
+    open(&mut app);
+    let _ = draw(&mut app, 120, 30);
+    let close = app.usage_popup.as_ref().unwrap().close_button;
+    app.on_terminal_event(mouse(
         MouseEventKind::Down(MouseButton::Left),
         close.x + 1,
         close.y,
     ));
-    assert!(sessions.active().usage_popup.is_none());
-    sessions.on_terminal_event(mouse(MouseEventKind::Down(MouseButton::Left), row.x, row.y));
-    assert_eq!(sessions.active, 1, "normal routing returns after closing");
+    assert!(app.usage_popup.is_none());
 }
 
 #[tokio::test]
@@ -297,56 +270,41 @@ async fn usage_scrolls_long_tables_and_survives_tiny_terminals_and_resize() {
 
 #[tokio::test]
 async fn usage_scrollbar_clicks_and_drags_reach_both_ends_without_affecting_chat() {
-    let mut sessions = Sessions::new(test_app());
-    sessions.list.push(Session {
-        label: "other".into(),
-        app: test_app(),
-    });
-    let app = sessions.active_mut();
+    let mut app = test_app();
     for index in 0..40 {
-        record(app, &format!("model-{index:02}"), 10, StopReason::Stop).await;
+        record(&mut app, &format!("model-{index:02}"), 10, StopReason::Stop).await;
     }
-    open(app);
-    finish_loading(app).await;
-    let mut terminal = Terminal::new(TestBackend::new(120, 18)).unwrap();
-    terminal
-        .draw(|frame| crate::ui::render_sessions(frame, &mut sessions))
-        .unwrap();
-    let popup = sessions.active().usage_popup.as_ref().unwrap();
+    open(&mut app);
+    finish_loading(&mut app).await;
+    let buffer = draw_buffer(&mut app, 120, 18, &CUPEL);
+    let popup = app.usage_popup.as_ref().unwrap();
     let area = popup.scrollbar_area;
     let max = popup.content_rows - popup.viewport_rows;
     assert!(!area.is_empty());
-    assert!(area.x > 24, "hit testing includes the sidebar offset");
-    assert_eq!(terminal.backend().buffer()[(area.x, area.y)].symbol(), "█");
-    let cursor = sessions.active().input.cursor();
-    sessions.on_terminal_event(mouse(
+    assert_eq!(buffer[(area.x, area.y)].symbol(), "█");
+    let cursor = app.input.cursor();
+    app.on_terminal_event(mouse(
         MouseEventKind::Down(MouseButton::Left),
         area.x,
         area.y + area.height / 2,
     ));
     assert_eq!(
-        sessions.active().usage_popup.as_ref().unwrap().scroll,
+        app.usage_popup.as_ref().unwrap().scroll,
         max * usize::from(area.height / 2) / usize::from(area.height - 1)
     );
-    sessions.on_terminal_event(mouse(MouseEventKind::Drag(MouseButton::Left), 0, u16::MAX));
-    assert_eq!(sessions.active().usage_popup.as_ref().unwrap().scroll, max);
-    terminal
-        .draw(|frame| crate::ui::render_sessions(frame, &mut sessions))
-        .unwrap();
-    assert_eq!(
-        terminal.backend().buffer()[(area.x, area.bottom() - 1)].symbol(),
-        "█"
-    );
-    assert!(buffer_text(terminal.backend().buffer()).contains("model-39"));
-    sessions.on_terminal_event(mouse(MouseEventKind::Drag(MouseButton::Left), 0, 0));
-    assert_eq!(sessions.active().usage_popup.as_ref().unwrap().scroll, 0);
-    sessions.on_terminal_event(mouse(MouseEventKind::Up(MouseButton::Left), 0, 0));
-    sessions.on_terminal_event(mouse(MouseEventKind::Drag(MouseButton::Left), 0, u16::MAX));
-    assert_eq!(sessions.active().usage_popup.as_ref().unwrap().scroll, 0);
-    assert_eq!(sessions.active, 0);
-    assert_eq!(sessions.active().scroll_from_bottom, 0);
-    assert_eq!(sessions.active().input.cursor(), cursor);
-    assert!(sessions.active().text_selection.is_none());
+    app.on_terminal_event(mouse(MouseEventKind::Drag(MouseButton::Left), 0, u16::MAX));
+    assert_eq!(app.usage_popup.as_ref().unwrap().scroll, max);
+    let buffer = draw_buffer(&mut app, 120, 18, &CUPEL);
+    assert_eq!(buffer[(area.x, area.bottom() - 1)].symbol(), "█");
+    assert!(buffer_text(&buffer).contains("model-39"));
+    app.on_terminal_event(mouse(MouseEventKind::Drag(MouseButton::Left), 0, 0));
+    assert_eq!(app.usage_popup.as_ref().unwrap().scroll, 0);
+    app.on_terminal_event(mouse(MouseEventKind::Up(MouseButton::Left), 0, 0));
+    app.on_terminal_event(mouse(MouseEventKind::Drag(MouseButton::Left), 0, u16::MAX));
+    assert_eq!(app.usage_popup.as_ref().unwrap().scroll, 0);
+    assert_eq!(app.scroll_from_bottom, 0);
+    assert_eq!(app.input.cursor(), cursor);
+    assert!(app.text_selection.is_none());
 }
 
 #[tokio::test]

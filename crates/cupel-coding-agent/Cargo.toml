@@ -22,6 +22,9 @@ grep-matcher.workspace = true
 grep-regex.workspace = true
 grep-searcher.workspace = true
 ignore.workspace = true
+jsonschema.workspace = true
+monty-pool.workspace = true
+monty-types.workspace = true
 percent-encoding.workspace = true
 pulldown-cmark.workspace = true
 # For the bounded ollama /api/tags discovery probe at startup, the
@@ -36,14 +39,16 @@ sha2.workspace = true
 similar.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-tracing.workspace = true
 tokio-util.workspace = true
+toml.workspace = true
+toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
+tracing.workspace = true
 unicode-normalization.workspace = true
 yaml_serde.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 process-wrap = { version = "11", default-features = false, features = ["tokio1", "process-session"] }
-rustix = { version = "1.1", features = ["process"] }
+rustix = { version = "1.1", features = ["fs", "process"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 nix = { version = "0.32", features = ["process"] }

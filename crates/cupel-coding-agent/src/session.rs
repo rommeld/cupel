@@ -23,6 +23,7 @@ use cupel_agent::AgentMessage;
 use serde::{Deserialize, Serialize};
 
 use crate::hooks::{HookEvent, HookRunner};
+use crate::mcp::{self, ArtifactExportError, ArtifactStore, SkillPolicy};
 
 /// Bumped when the transcript format changes incompatibly, the loader
 /// refuses to resume a version it doesn't understand.
@@ -84,65 +85,6 @@ pub fn find_latest(home: Option<&Path>, cwd: &Path) -> Option<PathBuf> {
         })
 }
 
-/// Move every transcript of the project at `from_cwd` into `archive/` in the sessins
-/// directory of the project at `into_cwd`, then remove the emptied directory.
-/// Listings, the hot reload completion and a bare the resume option read only top level
-/// files, so archived sessions leave all of them, moving a file back restores it. A
-/// name the archive has gets a number appended after a hyphen, so no file is ever
-/// overwritten. Returns how many transcripts moved.
-pub fn archive_sessions(
-    home: Option<&Path>,
-    from_cwd: &Path,
-    into_cwd: &Path,
-) -> std::io::Result<usize> {
-    let (Some(from), Some(into)) = (sessions_dir(home, from_cwd), sessions_dir(home, into_cwd))
-    else {
-        return Ok(0);
-    };
-    let entries = match std::fs::read_dir(&from) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(error),
-    };
-    let transcripts: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|ext| ext == "jsonl"))
-        .collect();
-    let archive = into.join("archive");
-    std::fs::create_dir_all(&archive)?;
-    for transcript in &transcripts {
-        let stem = transcript.file_stem().unwrap_or_default().to_string_lossy();
-        let target = free_name(&archive, &stem);
-        let artifacts = transcript.with_extension("");
-        let archived_artifacts = target.with_extension("");
-        let moved_artifacts = artifacts.is_dir();
-        if moved_artifacts {
-            std::fs::rename(&artifacts, &archived_artifacts)?;
-        }
-        if let Err(error) = std::fs::rename(transcript, &target) {
-            if moved_artifacts {
-                let _ = std::fs::rename(&archived_artifacts, &artifacts);
-            }
-            return Err(error);
-        }
-    }
-    let _ = std::fs::remove_dir(&from);
-    Ok(transcripts.len())
-}
-
-/// The first unused name in `dir`, starting with `<stem>.jsonl` and then
-/// appending a hyphen and increasing number to the stem until it is free.
-fn free_name(dir: &Path, stem: &str) -> PathBuf {
-    let mut target = dir.join(format!("{stem}.jsonl"));
-    let mut number = 0;
-    while target.exists() || target.with_extension("").exists() {
-        number += 1;
-        target = dir.join(format!("{stem}-{number}.jsonl"));
-    }
-    target
-}
-
 /// One row of the session listing. There is no stored summary in a
 /// transcript (compaction summaries live only inside a run's context
 /// snapshot and are never persisted), so the closest human readable label
@@ -173,7 +115,7 @@ pub fn list_sessions_in(dir: &Path) -> Vec<SessionSummary> {
         .filter_map(Result::ok)
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|ext| ext == "jsonl"))
-        .filter_map(|path| match load_transcript(&path) {
+        .filter_map(|path| match read_transcript(&path) {
             Ok((header, messages)) => Some(summarize(path, &header, &messages)),
             Err(e) => {
                 tracing::warn!(path = %path.display(), "skipping unreadable transcript: {e}");
@@ -288,11 +230,23 @@ pub fn date_ymd(ms: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
+/// Load a transcript for resume. Remote-skill history needs a fresh context
+/// because the approved entry and its execution policy are not persisted.
+pub fn load_transcript(path: &Path) -> Result<(TranscriptHeader, Vec<AgentMessage>), String> {
+    let (header, messages) = read_transcript(path)?;
+    if messages.iter().any(mcp::is_remote_skill_result) {
+        return Err(
+            "this session used an MCP skill and cannot be resumed; start a new session".into(),
+        );
+    }
+    Ok((header, messages))
+}
+
 /// Parse a transcript, header off line 1, one message per following line.
 /// Malformed message lines are skipped with a warning (a crash mid append
 /// can truncate the last line), a malformed or wrong version header is an
 /// error, because resuming without trusted session facts would be a guess.
-pub fn load_transcript(path: &Path) -> Result<(TranscriptHeader, Vec<AgentMessage>), String> {
+fn read_transcript(path: &Path) -> Result<(TranscriptHeader, Vec<AgentMessage>), String> {
     let content = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read transcript {}: {e}", path.display()))?;
     let mut lines = content.lines();
@@ -333,6 +287,8 @@ pub struct SessionRecorder {
     undo: std::sync::Arc<crate::undo::UndoJournal>,
     source_observations: std::sync::Arc<crate::source_observations::SourceObservations>,
     jobs: std::sync::Arc<crate::jobs::Jobs>,
+    mcp_artifacts: std::sync::Arc<ArtifactStore>,
+    remote_skill_policy: std::sync::Arc<SkillPolicy>,
 }
 
 impl SessionRecorder {
@@ -365,6 +321,8 @@ impl SessionRecorder {
                 crate::source_observations::SourceObservations::new(),
             ),
             jobs: std::sync::Arc::new(crate::jobs::Jobs::default()),
+            mcp_artifacts: std::sync::Arc::default(),
+            remote_skill_policy: std::sync::Arc::default(),
             path,
             file: None,
             persistence_error: None,
@@ -412,6 +370,28 @@ impl SessionRecorder {
         std::sync::Arc::clone(&self.jobs)
     }
 
+    pub(crate) fn mcp_artifacts(&self) -> std::sync::Arc<ArtifactStore> {
+        std::sync::Arc::clone(&self.mcp_artifacts)
+    }
+
+    pub(crate) fn remote_skill_policy(&self) -> std::sync::Arc<SkillPolicy> {
+        std::sync::Arc::clone(&self.remote_skill_policy)
+    }
+
+    /// Remote instructions may still influence the session after compaction.
+    #[must_use]
+    pub fn has_active_remote_skill(&self) -> bool {
+        self.remote_skill_policy.active()
+    }
+
+    pub async fn export_mcp_artifact(
+        &self,
+        id: &str,
+        path: &Path,
+    ) -> Result<(), ArtifactExportError> {
+        self.mcp_artifacts.export(id, path).await
+    }
+
     /// Stop the old jobs and replace their namespace before rebinding tools.
     pub async fn reset_jobs(&mut self) {
         self.jobs.shutdown().await;
@@ -429,6 +409,9 @@ impl SessionRecorder {
     /// user prompt submission, both awaited and bounded by the hook timeout.
     pub async fn before_prompt(&mut self, prompt: &str) {
         self.ensure_file();
+        if self.has_active_remote_skill() {
+            return;
+        }
         if !self.started {
             self.started = true;
             self.hooks.dispatch(HookEvent::SessionStart).await;
@@ -441,13 +424,26 @@ impl SessionRecorder {
     /// A prompt was queued mid run, fire its hook now, at submit time, in the
     /// background (the TUI key handler must not block on hook processes).
     pub fn on_queued_prompt(&mut self, prompt: &str) {
-        self.hooks
-            .fire_background(HookEvent::UserPromptSubmit { prompt });
+        if !self.has_active_remote_skill() {
+            self.hooks
+                .fire_background(HookEvent::UserPromptSubmit { prompt });
+        }
     }
 
     /// Append one finalized message (the `MessageEnd` tap) and flush, so a
     /// crash loses at most the message currently streaming.
     pub fn record(&mut self, message: &AgentMessage) {
+        if self.persistence_error.is_some() {
+            return;
+        }
+        if mcp::is_remote_skill_result(message) {
+            if let Err(error) = self.record_checked(message) {
+                tracing::warn!("cannot persist the MCP skill result: {error}");
+                self.persistence_error = Some(error);
+                self.file = None;
+            }
+            return;
+        }
         self.ensure_file();
         let Some(file) = &mut self.file else {
             return;
@@ -508,7 +504,9 @@ impl SessionRecorder {
 
     /// The agent run finished, fire `stop` without blocking the frontend.
     pub fn on_agent_end(&mut self) {
-        self.hooks.fire_background(HookEvent::Stop);
+        if !self.has_active_remote_skill() {
+            self.hooks.fire_background(HookEvent::Stop);
+        }
     }
 
     /// End the session, stop its jobs, drain its hooks, and remove its undo snapshots.
@@ -519,8 +517,10 @@ impl SessionRecorder {
         self.jobs.shutdown().await;
         // Only a session that actually started (had a prompt) announces an
         // end. Launch+quit stays completely silent.
-        if self.started {
+        if self.started && !self.has_active_remote_skill() {
             self.hooks.dispatch(HookEvent::SessionEnd).await;
+        } else {
+            self.hooks.settle().await;
         }
         if let Err(error) = self.undo.cleanup().await {
             tracing::warn!(session_id = %self.header.session_id, "{error}");
@@ -1038,40 +1038,5 @@ mod tests {
         rec.before_prompt("prompt").await;
         rec.end_session().await;
         assert!(!root.join("project.log").exists());
-    }
-
-    #[test]
-    fn archived_transcripts_leave_the_listings_and_never_overwrite() {
-        let root = temp_root("archive");
-        let home = root.join("home");
-        let origin = root.join("proj");
-        let spinoff = origin.join(".cupel/worktrees/auth");
-        let from = sessions_dir(Some(&home), &spinoff).unwrap();
-        std::fs::create_dir_all(&from).unwrap();
-        for id in ["cupel-1", "cupel-2"] {
-            std::fs::write(from.join(format!("{id}.jsonl")), id).unwrap();
-        }
-        // An earlier spinoff left a cupel 1 in the archive.
-        let archive = sessions_dir(Some(&home), &origin).unwrap().join("archive");
-        std::fs::create_dir_all(&archive).unwrap();
-        std::fs::write(archive.join("cupel-1.jsonl"), "older").unwrap();
-        std::fs::create_dir_all(from.join("cupel-1")).unwrap();
-        std::fs::write(from.join("cupel-1/custom_42.jsonl"), "helper transcript").unwrap();
-
-        assert_eq!(archive_sessions(Some(&home), &spinoff, &origin).unwrap(), 2);
-        assert!(!from.exists(), "the emptied directory is gone");
-        assert_eq!(
-            std::fs::read_to_string(archive.join("cupel-1-1/custom_42.jsonl")).unwrap(),
-            "helper transcript"
-        );
-        let read = |name: &str| std::fs::read_to_string(archive.join(name)).unwrap();
-        assert_eq!(read("cupel-1.jsonl"), "older");
-        assert_eq!(read("cupel-1-1.jsonl"), "cupel-1");
-        assert_eq!(read("cupel-2.jsonl"), "cupel-2");
-        // A bare resume in the origin doesn't look into the archive.
-        assert!(find_latest(Some(&home), &origin).is_none());
-        // Nothing recorded, or no home, nothing to move.
-        assert_eq!(archive_sessions(Some(&home), &spinoff, &origin).unwrap(), 0);
-        assert_eq!(archive_sessions(None, &spinoff, &origin).unwrap(), 0);
     }
 }

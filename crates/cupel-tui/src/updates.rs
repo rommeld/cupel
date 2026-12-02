@@ -2,8 +2,8 @@
 //!
 //! The work runs in a spawned task that reports over a channel, the way a login does
 //! (login.rs). Unlike a login it belongs to the whole process, not to one session,
-//! the event loop owns the one [`Updates`], so `/new`, hot reload and switching
-//! sessions never start a second check, its notice comes once, and two `/update`s
+//! the event loop owns the one [`Updates`], so `/new` and hot reload
+//! never start a second check, its notice comes once, and two `/update`s
 //! can't run side by side.
 
 use std::path::PathBuf;
@@ -84,18 +84,10 @@ impl Updates {
             State::Installed { .. } => return self.restart(sessions),
             State::Idle | State::Checking(_) => {}
         }
-        let busy: Vec<&str> = sessions
-            .list
-            .iter()
-            .filter(|session| session.app.is_running())
-            .map(|session| session.label.as_str())
-            .collect();
-        if !busy.is_empty() {
-            let text = format!(
-                "{} still working - run /update when every session is idle",
-                busy.join(", ")
-            );
-            sessions.active_mut().notice(text);
+        if sessions.active().is_running() {
+            sessions
+                .active_mut()
+                .notice("a turn is still running. Try /update when it finishes");
             return None;
         }
         // `/update` asks GitHub itself, so a check that still runs has nothing to add.
@@ -183,8 +175,7 @@ impl Updates {
         match sessions.restart(binary, version) {
             Ok(restart) => Some(restart),
             Err(reason) => {
-                let origin = &sessions.list[0].app;
-                let resume = if origin.agent.state().messages.is_empty() {
+                let resume = if sessions.active().agent.state().messages.is_empty() {
                     String::new()
                 } else {
                     " --resume \"prompt search\"".to_string()
@@ -289,13 +280,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn update_waits_until_every_session_is_idle() {
+    async fn update_waits_until_the_session_is_idle() {
         let mut sessions = Sessions::new(test_app());
         let (events, _sink) = cupel_agent::agent_loop::agent_event_channel();
         sessions.active_mut().run_events = Some(events);
         let mut updates = Updates::default();
         assert!(updates.request(&mut sessions).is_none());
-        let text = "origin still working - run /update when every session is idle";
+        let text = "a turn is still running. Try /update when it finishes";
         assert!(has_notice(sessions.active(), text));
         assert!(matches!(updates.state, State::Idle));
     }
@@ -323,7 +314,7 @@ mod tests {
         });
         let restart = updates.on_event(UpdateEvent::Done(installed), &mut sessions);
         assert!(restart.is_none());
-        let text = "installed cupel 99.0.0, but origin has unsent text in its input box - \
+        let text = "installed cupel 99.0.0, but the session has unsent text in its input box - \
             run /update again when that is done, or quit and start cupel";
         assert!(has_notice(sessions.active(), text));
 
@@ -409,13 +400,15 @@ mod tests {
         );
         assert!(has_notice(sessions.active(), &text));
 
-        let failed = Err(UpdateError::Network("offline".to_string()));
+        let failed = Err(UpdateError::Install(
+            "bundle replacement stopped".to_string(),
+        ));
         assert!(
             updates
                 .on_event(UpdateEvent::Done(failed), &mut sessions)
                 .is_none()
         );
-        let text = "update failed: cannot reach GitHub: offline";
+        let text = "update failed: cannot install: bundle replacement stopped";
         assert!(has_notice(sessions.active(), text));
         assert!(matches!(updates.state, State::Idle));
     }

@@ -133,6 +133,7 @@ mod tests {
             warnings: Vec::new(),
             context_files: Vec::new(),
             skills: Vec::new(),
+            plugins: cupel_coding_agent::mcp::Plugins::default(),
             base_system_prompt: String::new(),
         };
         if std::env::var("CUPEL_STATUS_FRONTEND").as_deref() == Ok("plain") {

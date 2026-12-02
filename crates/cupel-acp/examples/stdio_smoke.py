@@ -1,6 +1,8 @@
 """Smoke-test an installed cupel-acp with stdlib-only, local fake inference."""
 
 import asyncio
+from contextlib import asynccontextmanager
+from itertools import count
 import json
 import os
 import sys
@@ -29,19 +31,23 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(payload.encode())
 
 
-async def exchange(binary, home, project):
+@asynccontextmanager
+async def connect(binary, home, project, *, path=os.defpath):
     # Do not inherit real credentials, project configuration, or proxy settings.
     process = await asyncio.create_subprocess_exec(
         str(binary), "--model", "fixture",
         cwd=project,
-        env={"PATH": os.defpath, "HOME": str(home), "CUPEL_HOME": str(home),
+        env={"PATH": path, "HOME": str(home), "CUPEL_HOME": str(home),
              "OLLAMA_HOST": "http://127.0.0.1:9"},
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
 
-    async def request(identifier, method, params):
+    ids = count(1)
+
+    async def request(method, params):
+        identifier = next(ids)
         message = {"jsonrpc": "2.0", "id": identifier, "method": method, "params": params}
         process.stdin.write((json.dumps(message) + "\n").encode())
         await process.stdin.drain()
@@ -58,21 +64,9 @@ async def exchange(binary, home, project):
             notifications.append(message)
 
     try:
-        initialized, _ = await request(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        initialized, _ = await request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
         assert initialized["protocolVersion"] == 1, initialized
-        session, _ = await request(2, "session/new", {"cwd": str(project), "mcpServers": []})
-        assert session["sessionId"], session
-        result, notifications = await request(3, "session/prompt", {
-            "sessionId": session["sessionId"], "prompt": [{"type": "text", "text": "Release smoke"}],
-        })
-        assert result["stopReason"] == "end_turn", result
-        text = "".join(
-            update.get("content", {}).get("text", "")
-            for message in notifications
-            if message.get("method") == "session/update"
-            and (update := message["params"]["update"]).get("sessionUpdate") == "agent_message_chunk"
-        )
-        assert text == "ACP release smoke", notifications
+        yield request
         process.stdin.close()
         status = await asyncio.wait_for(process.wait(), timeout=10)
         assert status == 0, (await process.stderr.read()).decode()
@@ -80,6 +74,38 @@ async def exchange(binary, home, project):
         if process.returncode is None:
             process.kill()
             await process.wait()
+
+
+async def prompt(request, project, text):
+    session, _ = await request("session/new", {"cwd": str(project), "mcpServers": []})
+    assert session["sessionId"], session
+    result, notifications = await request("session/prompt", {
+        "sessionId": session["sessionId"], "prompt": [{"type": "text", "text": text}],
+    })
+    answer = "".join(
+        update.get("content", {}).get("text", "")
+        for message in notifications
+        if message.get("method") == "session/update"
+        and (update := message["params"]["update"]).get("sessionUpdate") == "agent_message_chunk"
+    )
+    return result["stopReason"], answer, notifications
+
+
+async def exchange(binary, home, project, *, expected="ACP release smoke", path=os.defpath):
+    async with connect(binary, home, project, path=path) as request:
+        reason, answer, notifications = await prompt(request, project, "Release smoke")
+        assert reason == "end_turn", reason
+        assert answer == expected, notifications
+        return notifications
+
+
+def write_model(home, port):
+    (home / "models.json").write_text(json.dumps([{
+        "id": "fixture", "name": "Fixture", "api": "openai-completions", "provider": "fixture",
+        "baseUrl": f"http://127.0.0.1:{port}/v1", "reasoning": False, "input": ["text"],
+        "cost": {"input": 0, "output": 0, "cachedRead": 0, "cachedWrite": 0},
+        "contextWindow": 32768, "maxTokens": 1024, "compat": {"requiresApiKey": False},
+    }]))
 
 
 def main():
@@ -93,18 +119,15 @@ def main():
         server.requests = []
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
-        (home / "models.json").write_text(json.dumps([{
-            "id": "fixture", "name": "Fixture", "api": "openai-completions", "provider": "fixture",
-            "baseUrl": f"http://127.0.0.1:{server.server_port}/v1", "reasoning": False, "input": ["text"],
-            "cost": {"input": 0, "output": 0, "cachedRead": 0, "cachedWrite": 0},
-            "contextWindow": 32768, "maxTokens": 1024, "compat": {"requiresApiKey": False},
-        }]))
+        write_model(home, server.server_port)
         try:
             async def run():
                 await asyncio.wait_for(exchange(binary, home, project), timeout=30)
 
             asyncio.run(run())
             assert len(server.requests) == 1, server.requests
+            names = [tool["function"]["name"] for tool in server.requests[0]["tools"]]
+            assert "mcp" not in names, "an install with no registry advertised MCP"
             print("PASS: packaged cupel-acp initialized, created a session, and completed local inference")
         finally:
             server.shutdown()

@@ -2239,6 +2239,40 @@
         ],
         "temperature": true
       },
+      "amazon/ergo-1.0": {
+        "cost": {
+          "cache_read": 0.03,
+          "cache_write": 0.0,
+          "input": 1.0,
+          "output": 3.0,
+          "tiers": []
+        },
+        "limit": {
+          "context": 1048576,
+          "input": null,
+          "output": 131072
+        },
+        "modalities": {
+          "input": [
+            "text"
+          ]
+        },
+        "name": "Ergo 1.0",
+        "reasoning": true,
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ]
+          }
+        ],
+        "temperature": true
+      },
       "anthropic/claude-fable-5": {
         "cost": {
           "cache_read": 1.0,
@@ -2852,16 +2886,16 @@
       },
       "deepseek/deepseek-v4.1-flash-1017": {
         "cost": {
-          "cache_read": 0.003,
+          "cache_read": 0.001,
           "cache_write": 0.0,
-          "input": 0.15,
-          "output": 0.6,
+          "input": 0.02,
+          "output": 0.2,
           "tiers": []
         },
         "limit": {
           "context": 1048576,
           "input": null,
-          "output": 393216
+          "output": 384000
         },
         "modalities": {
           "input": [
@@ -3058,10 +3092,10 @@
       },
       "google/gemini-4-argon": {
         "cost": {
-          "cache_read": 0.1,
-          "cache_write": 0.1875,
-          "input": 2.0,
-          "output": 10.0,
+          "cache_read": 0.2,
+          "cache_write": 0.375,
+          "input": 4.0,
+          "output": 20.0,
           "tiers": []
         },
         "limit": {
@@ -3094,10 +3128,10 @@
       },
       "google/gemini-4-carbon": {
         "cost": {
-          "cache_read": 0.1,
-          "cache_write": 0.1875,
-          "input": 2.0,
-          "output": 10.0,
+          "cache_read": 0.2,
+          "cache_write": 0.375,
+          "input": 4.0,
+          "output": 20.0,
           "tiers": []
         },
         "limit": {
@@ -3406,18 +3440,18 @@
         ],
         "temperature": true
       },
-      "inclusionai/ling-3.2-flash:free": {
+      "inclusionai/ling-3.2-air": {
         "cost": {
-          "cache_read": 0.0,
+          "cache_read": 0.05,
           "cache_write": 0.0,
-          "input": 0.0,
-          "output": 0.0,
+          "input": 0.5,
+          "output": 1.0,
           "tiers": []
         },
         "limit": {
-          "context": 1048576,
+          "context": 262144,
           "input": null,
-          "output": 262144
+          "output": 32768
         },
         "modalities": {
           "input": [
@@ -3425,7 +3459,7 @@
             "image"
           ]
         },
-        "name": "Ling 3.2 Flash (free)",
+        "name": "Ling 3.2 Air",
         "reasoning": true,
         "reasoning_options": [
           {
@@ -4063,71 +4097,6 @@
         "reasoning_options": [
           {
             "type": "toggle"
-          }
-        ],
-        "temperature": true
-      },
-      "nex-agi/nex-n2.5-pro": {
-        "cost": {
-          "cache_read": 0.015,
-          "cache_write": 0.0,
-          "input": 0.075,
-          "output": 0.25,
-          "tiers": []
-        },
-        "limit": {
-          "context": 262144,
-          "input": null,
-          "output": 235929
-        },
-        "modalities": {
-          "input": [
-            "text",
-            "image"
-          ]
-        },
-        "name": "Nex-N2.5-Pro",
-        "reasoning": true,
-        "reasoning_options": [
-          {
-            "type": "effort",
-            "values": [
-              "none",
-              "medium",
-              "high"
-            ]
-          }
-        ],
-        "temperature": true
-      },
-      "nex-agi/nex-n2.6": {
-        "cost": {
-          "cache_read": 0.024,
-          "cache_write": 0.0,
-          "input": 0.12,
-          "output": 0.4,
-          "tiers": []
-        },
-        "limit": {
-          "context": 262144,
-          "input": null,
-          "output": 235929
-        },
-        "modalities": {
-          "input": [
-            "text",
-            "image"
-          ]
-        },
-        "name": "Nex-N2.6",
-        "reasoning": true,
-        "reasoning_options": [
-          {
-            "type": "effort",
-            "values": [
-              "medium",
-              "high"
-            ]
           }
         ],
         "temperature": true
@@ -5033,43 +5002,6 @@
         ],
         "temperature": true
       },
-      "particle-ai/particle-1:free": {
-        "cost": {
-          "cache_read": 0.0,
-          "cache_write": 0.0,
-          "input": 0.0,
-          "output": 0.0,
-          "tiers": []
-        },
-        "limit": {
-          "context": 1048576,
-          "input": null,
-          "output": 943718
-        },
-        "modalities": {
-          "input": [
-            "text",
-            "image"
-          ]
-        },
-        "name": "Particle-1 (free)",
-        "reasoning": true,
-        "reasoning_options": [
-          {
-            "type": "effort",
-            "values": [
-              "none",
-              "minimal",
-              "low",
-              "medium",
-              "high",
-              "xhigh",
-              "max"
-            ]
-          }
-        ],
-        "temperature": true
-      },
       "perceptron/perceptron-mk1.5": {
         "cost": {
           "cache_read": 0.0,
@@ -5731,7 +5663,7 @@
         ],
         "temperature": true
       },
-      "stepfun/step-5-preview": {
+      "stepfun/step-5": {
         "cost": {
           "cache_read": 0.1,
           "cache_write": 0.0,
@@ -5743,6 +5675,42 @@
           "context": 1000000,
           "input": 1000000,
           "output": 64000
+        },
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "video"
+          ]
+        },
+        "name": "Step 5",
+        "reasoning": true,
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ]
+          }
+        ],
+        "temperature": true
+      },
+      "stepfun/step-5-preview": {
+        "cost": {
+          "cache_read": 0.1,
+          "cache_write": 0.0,
+          "input": 1.0,
+          "output": 2.7,
+          "tiers": []
+        },
+        "limit": {
+          "context": 262144,
+          "input": null,
+          "output": 32768
         },
         "modalities": {
           "input": [
@@ -6444,6 +6412,40 @@
           ]
         },
         "name": "GLM 5.3 Prime",
+        "reasoning": true,
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "low",
+              "high",
+              "max"
+            ]
+          }
+        ],
+        "temperature": true
+      },
+      "z-ai/glm-5.4": {
+        "cost": {
+          "cache_read": 0.26,
+          "cache_write": 0.0,
+          "input": 1.4,
+          "output": 4.4,
+          "tiers": []
+        },
+        "limit": {
+          "context": 1048576,
+          "input": null,
+          "output": 131072
+        },
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "video"
+          ]
+        },
+        "name": "GLM-5.4",
         "reasoning": true,
         "reasoning_options": [
           {

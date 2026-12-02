@@ -19,6 +19,7 @@ use crate::guard::BashGuard;
 use crate::instruction_cache::InstructionCache;
 use crate::jobs::Jobs;
 use crate::loop_killer::LoopKiller;
+use crate::mcp::{McpSession, Plugins, SessionOverrides, SkillPolicy, StartupError};
 use crate::search::GrepSearch;
 use crate::settings::Settings;
 use crate::skills::{self, Skill};
@@ -32,6 +33,7 @@ use crate::tools::{
     jobs::JobsTool,
     read::ReadTool,
 };
+use crate::workspace_execution::WorkspaceExecution;
 
 /// Which frontend a session runs in. Only the TUI can answer a question while a run
 /// waits for it, so only the TUI gets the `ask_user` tool.
@@ -58,6 +60,8 @@ pub struct Ingredients {
     pub context_files: Vec<crate::resources::ContextFile>,
     pub warnings: Vec<String>,
     pub questions: Option<QuestionReceiver>,
+    pub workspace_execution: WorkspaceExecution,
+    pub plugins: Plugins,
     instructions: Arc<Mutex<InstructionCache>>,
 }
 
@@ -96,6 +100,8 @@ impl Ingredients {
             }
         }
         self.hooks.undo = Some(undo);
+        self.hooks.skill_policy = Some(recorder.remote_skill_policy());
+        self.plugins.bind(recorder);
     }
 }
 
@@ -108,44 +114,98 @@ pub async fn load(
     registry: &cupel_core::provider::Registry,
     frontend: Frontend,
 ) -> Ingredients {
-    let roots = crate::resources::roots_for(home.clone(), cwd);
+    load_with_plugin_overrides(
+        cwd,
+        home,
+        registry,
+        frontend,
+        &mut SessionOverrides::default(),
+    )
+    .await
+}
+
+pub async fn load_with_plugin_overrides(
+    cwd: &Path,
+    home: Option<PathBuf>,
+    registry: &cupel_core::provider::Registry,
+    frontend: Frontend,
+    overrides: &mut SessionOverrides,
+) -> Ingredients {
+    let home = home.as_deref();
+    load_with_mcp(cwd, home, registry, frontend, async |workspace| {
+        McpSession::load(home, cwd, overrides, workspace).await
+    })
+    .await
+}
+
+pub(crate) async fn load_with_mcp(
+    cwd: &Path,
+    home: Option<&Path>,
+    registry: &cupel_core::provider::Registry,
+    frontend: Frontend,
+    load_mcp: impl AsyncFnOnce(WorkspaceExecution) -> Result<McpSession, StartupError>,
+) -> Ingredients {
+    let workspace_execution = WorkspaceExecution::open();
+    let roots = crate::resources::roots_for(home.map(Path::to_path_buf), cwd);
     let templates = crate::commands::load_prompt_templates(&roots);
-    let (skills, skill_warnings) = skills::discover(home.as_deref(), cwd);
+    let (mut skills, skill_warnings) = skills::discover(home, cwd);
     let (instructions, context_files, guide_warnings) =
         InstructionCache::load(&roots, &skills).await;
     let instructions = Arc::new(Mutex::new(instructions));
-    let (home_settings, mut warnings) = crate::settings::load_home_settings(home.as_deref());
+    let (home_settings, mut warnings) = crate::settings::load_home_settings(home);
     warnings.extend(skill_warnings);
     warnings.extend(guide_warnings);
     let (project_settings, project_warnings) = crate::settings::load_project_settings(cwd);
     warnings.extend(project_warnings);
     warnings.extend(crate::settings::project_settings_warning(cwd));
-    let (models, model_warnings) =
-        crate::models::build_catalog(registry, home.as_deref(), cwd, &home_settings).await;
+    let ((models, model_warnings), mcp) = tokio::join!(
+        crate::models::build_catalog(registry, home, cwd, &home_settings),
+        load_mcp(workspace_execution),
+    );
     warnings.extend(model_warnings);
-    let (guard, guard_warnings) = BashGuard::from_config(home.as_deref(), cwd);
+    let (guard, guard_warnings) = BashGuard::from_config(home, cwd);
     warnings.extend(guard_warnings);
     let settings = Settings::layered(home_settings, project_settings);
-    let hooks = SessionHooks::new(
+    let mut hooks = SessionHooks::new(
         guard,
         LoopKiller::new(settings.loop_killer_max_repeats()),
-        home.clone(),
+        home.map(Path::to_path_buf),
     );
 
     let mut tools = coding_tools_with_reader(
         cwd,
         ReadTool::new(cwd).with_instructions(Arc::clone(&instructions)),
     );
-    let questions = match frontend {
-        Frontend::Tui => {
-            let (tool, questions) = AskUserTool::new();
-            tools.push(Arc::new(tool));
-            Some(questions)
-        }
+    let ask_user = match frontend {
+        Frontend::Tui => Some(AskUserTool::new()),
         Frontend::Plain => None,
     };
+    let plugins = match mcp {
+        Ok(mut mcp) => {
+            warnings.extend(mcp.warnings());
+            mcp.configure_skills(&mut skills, ask_user.as_ref().map(|(ask, _)| ask.sender()))
+                .await;
+            Plugins::new(mcp)
+        }
+        Err(error) => {
+            warnings.push(error.to_string());
+            Plugins::default()
+        }
+    };
+    hooks.skill_policy = plugins.skill_policy();
+    if let Some(tool) = plugins.tool() {
+        tools.push(tool);
+    }
+    let questions = ask_user.map(|(tool, questions)| {
+        tools.push(Arc::new(tool));
+        questions
+    });
     // Full descriptions travel in the tool schemas.
-    let tool_names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
+    let tool_names: Vec<&str> = tools
+        .iter()
+        .map(|tool| tool.name())
+        .filter(|name| *name != "mcp")
+        .collect();
 
     Ingredients {
         base_system_prompt: system_prompt::build_system_prompt(cwd, &tool_names, &context_files),
@@ -158,6 +218,8 @@ pub async fn load(
         settings,
         warnings,
         questions,
+        workspace_execution,
+        plugins,
         instructions,
     }
 }
@@ -192,6 +254,7 @@ pub struct SessionHooks {
     home: Option<PathBuf>,
     http: reqwest::Client,
     undo: Option<Arc<crate::undo::UndoJournal>>,
+    skill_policy: Option<Arc<SkillPolicy>>,
 }
 
 impl SessionHooks {
@@ -203,6 +266,7 @@ impl SessionHooks {
             home,
             http: reqwest::Client::new(),
             undo: None,
+            skill_policy: None,
         }
     }
 }
@@ -247,6 +311,22 @@ impl AgentHooks for SessionHooks {
             return Some(BeforeToolCallResult {
                 block: true,
                 reason: Some(reason),
+            });
+        }
+        if !matches!(
+            tool_call.name.as_str(),
+            "mcp" | "read" | "grep" | "ask_user"
+        ) && self
+            .skill_policy
+            .as_ref()
+            .is_some_and(|policy| policy.active())
+        {
+            return Some(BeforeToolCallResult {
+                block: true,
+                reason: Some(
+                    "this tool is blocked for the rest of the session after MCP skill activation"
+                        .into(),
+                ),
             });
         }
         self.guard.before_tool_call(assistant, tool_call).await

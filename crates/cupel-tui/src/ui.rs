@@ -13,94 +13,19 @@ use ratatui::widgets::{
     Block, Borders, Clear, Padding, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
 };
 
-use crate::app::{App, Status, format_elapsed};
+use crate::app::{App, format_elapsed};
 use crate::input::InputLayout;
 use crate::sessions::Sessions;
 use crate::terminal_text::sanitize;
 use crate::{theme::Theme, transcript};
 
-const SIDEBAR_WIDTH: u16 = 24;
-const SIDEBAR_MIN_SCREEN: u16 = 80;
 const INPUT_PADDING: u16 = 1;
 const QUESTION_PADDING: u16 = 2;
 
 pub fn render_sessions(frame: &mut Frame<'_>, sessions: &mut Sessions) {
-    // A second owner leaves `sessions` free for mutable borrows below.
-    // clone copies a pointer and counts, not the theme.
-    let theme = std::sync::Arc::clone(&sessions.theme);
     let area = frame.area();
-    // Start every cell in the theme's colors, later widgets patch them.
-    // CUPEL's empty base leaves the terminal colors unchanged.
-    frame.render_widget(Block::new().style(theme.base), area);
-    let width = if sessions.list.len() > 1 && area.width >= SIDEBAR_MIN_SCREEN {
-        SIDEBAR_WIDTH
-    } else {
-        0
-    };
-    let [sidebar, main] =
-        Layout::horizontal([Constraint::Length(width), Constraint::Min(1)]).areas(area);
-    render_sidebar(frame, sessions, sidebar, &theme);
-    render(frame, &mut sessions.list[sessions.active].app, main, &theme);
-}
-
-/// A mark for each session's state, its label, and the session on screen highlighted.
-/// It revords where each row was drawn, so a click can find its session.
-fn render_sidebar(frame: &mut Frame<'_>, sessions: &mut Sessions, area: Rect, theme: &Theme) {
-    sessions.rows.clear();
-    if area.width == 0 {
-        return;
-    }
-    let block = pane_block(Some("sessions"), theme)
-        .title_bottom(Span::styled(" ctrl+n/p · click ", theme.chrome));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    let mut lines = Vec::new();
-    for (index, session) in sessions.list.iter().enumerate() {
-        let mark = match session.app.status() {
-            Status::Running => SPINNER[session.app.frame % SPINNER.len()],
-            Status::Asking => "?",
-            Status::Done => "✓",
-            Status::Failed => "✗",
-            Status::New | Status::Cancelled => "○",
-        };
-        let count = sessions.conflict_count(index);
-        let badge = if count == 0 {
-            String::new()
-        } else {
-            format!(" !{count}")
-        };
-        let room = usize::from(inner.width).saturating_sub(2 + badge.len());
-        let text = format!("{mark} {:<room$}", fit(&session.label, room));
-        let style = if index == sessions.active {
-            theme.popup_selected
-        } else {
-            ratatui::style::Style::default()
-        };
-        lines.push(Line::from(vec![
-            Span::styled(text, style),
-            Span::styled(badge, style.patch(theme.error)),
-        ]));
-        let y = inner.y + index as u16;
-        if y < inner.bottom() {
-            let row = Rect {
-                x: area.x,
-                y,
-                width: area.width,
-                height: 1,
-            };
-            sessions.rows.push((row, index));
-        }
-    }
-    frame.render_widget(Paragraph::new(lines), inner);
-}
-
-fn fit(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    let mut cut: String = text.chars().take(max.saturating_sub(1)).collect();
-    cut.push('…');
-    cut
+    frame.render_widget(Block::new().style(sessions.theme.base), area);
+    render(frame, &mut sessions.app, area, &sessions.theme);
 }
 
 pub fn render(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &Theme) {
@@ -123,14 +48,22 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &Theme) {
     );
     let question_gap = u16::from(app.question.is_some() && available >= 9);
     let question_budget = (area.height / 2).min(available.saturating_sub(2 * question_gap));
-    let question = question_pane(
-        app,
-        Rect {
-            height: question_budget,
-            ..area
-        },
-        theme,
-    );
+    let mutation = app
+        .question
+        .as_ref()
+        .is_some_and(|open| open.pending.is_mutation_approval());
+    let question = if mutation {
+        None
+    } else {
+        question_pane(
+            app,
+            Rect {
+                height: question_budget,
+                ..area
+            },
+            theme,
+        )
+    };
     let question_rows = question.as_ref().map_or(0, |pane| pane.height);
     let [
         transcript_area,
@@ -153,6 +86,9 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &Theme) {
     ])
     .areas(area);
 
+    let plugins = app.meta.plugins.clone();
+    let plugin_view = plugins.view();
+    app.refresh_loaded_view(&plugin_view);
     render_transcript(frame, app, transcript_area, theme);
     if let Some(question) = question {
         render_question(frame, question, question_area, theme);
@@ -166,6 +102,22 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &Theme) {
     render_autocomplete(frame, app, area, transcript_area, model_area, theme);
     if let Some(popup) = &mut app.usage_popup {
         crate::usage::render(frame, popup, area, theme);
+    }
+    if let Some(popup) = app.plugin_popup() {
+        popup.render(frame, area, theme, &plugins, &plugin_view);
+    }
+    if app.plugin_account_pending() {
+        let area = area.inner(ratatui::layout::Margin::new(2, 1));
+        frame.render_widget(Clear, area);
+        frame.render_widget(
+            Paragraph::new("Waiting for MCP account action · Esc close")
+                .block(Block::bordered().title(" MCP account "))
+                .style(theme.popup),
+            area,
+        );
+    }
+    if mutation {
+        render_mutation(frame, app, area, theme);
     }
 }
 
@@ -370,7 +322,7 @@ struct QuestionPane {
 /// Construct the same block for measurement and painting. Small panes shed padding
 /// first, then border, rather than reserving every row for chrome.
 fn question_pane(app: &App, area: Rect, theme: &Theme) -> Option<QuestionPane> {
-    app.question.as_ref()?;
+    let open = app.question.as_ref()?;
     if area.is_empty() {
         return None;
     }
@@ -390,7 +342,12 @@ fn question_pane(app: &App, area: Rect, theme: &Theme) -> Option<QuestionPane> {
         .border_style(theme.pane_border)
         .padding(Padding::new(horizontal, horizontal, vertical, vertical));
     let block = if framed {
-        block.title(Span::styled(" Decision required ", theme.question))
+        let title = if open.pending.is_host_approval() {
+            " MCP skill approval "
+        } else {
+            " Decision required "
+        };
+        block.title(Span::styled(title, theme.question))
     } else {
         block
     };
@@ -407,6 +364,50 @@ fn question_pane(app: &App, area: Rect, theme: &Theme) -> Option<QuestionPane> {
 
 /// Paint a viewport derived from the selection, no second scroll state can become
 /// stale after Up/Down, a resize, or a switch to another session.
+fn render_mutation(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &Theme) {
+    let block = Block::bordered()
+        .title(" Review one MCP mutation ")
+        .style(theme.popup);
+    let inner = block.inner(area);
+    let Some(open) = &mut app.question else {
+        return;
+    };
+    let question = open.pending.question();
+    let mut lines: Vec<_> = question
+        .question
+        .lines()
+        .flat_map(|line| {
+            line.as_bytes()
+                .chunks(usize::from(inner.width.max(1)))
+                .map(|part| Line::from(String::from_utf8_lossy(part).into_owned()))
+        })
+        .collect();
+    lines.push(Line::default());
+    for (index, option) in question.options.iter().enumerate() {
+        lines.push(Line::styled(
+            option.label.clone(),
+            if index == open.selected {
+                theme.popup_selected
+            } else {
+                theme.popup_row
+            },
+        ));
+    }
+    let fits = inner.width >= 40 && lines.len() < usize::from(inner.height);
+    open.review_visible = fits;
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+    if fits {
+        lines.push(Line::from("↑/↓ choose · Enter confirm · Esc cancel"));
+        frame.render_widget(Paragraph::new(lines), inner);
+    } else {
+        frame.render_widget(
+            Paragraph::new("Review does not fit. Enlarge the terminal or press Esc to cancel."),
+            inner,
+        );
+    }
+}
+
 fn render_question(frame: &mut Frame<'_>, pane: QuestionPane, area: Rect, theme: &Theme) {
     let inner = pane.block.inner(area);
     let visible = usize::from(inner.height);
@@ -643,6 +644,7 @@ fn render_input(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &Theme)
     // Place the real terminal cursor at the editing position. (ratatui hides
     // it unless the app explicitly positions it each frame.)
     if app.usage_popup.is_none()
+        && app.plugin_popup().is_none()
         && !inner.is_empty()
         && (scroll..scroll + visible).contains(&cursor_line)
     {
@@ -753,6 +755,7 @@ pub(crate) mod tests {
     //! terminal (or an API key the Agent is constructed but never run).
 
     use super::*;
+    use crate::app::Status;
     use crate::theme::CUPEL;
     use crate::transcript::{Cell, ToolDisplay, ToolOutcome};
     use cupel_agent::{Agent, AgentEvent, AgentOptions};
@@ -800,6 +803,7 @@ pub(crate) mod tests {
                 warnings: Vec::new(),
                 context_files: Vec::new(),
                 skills: Vec::new(),
+                plugins: cupel_coding_agent::mcp::Plugins::default(),
                 base_system_prompt: String::new(),
             },
             recorder,
@@ -1234,6 +1238,7 @@ pub(crate) mod tests {
                 warnings: Vec::new(),
                 context_files: Vec::new(),
                 skills: Vec::new(),
+                plugins: cupel_coding_agent::mcp::Plugins::default(),
                 base_system_prompt: String::new(),
             },
             recorder,
@@ -1303,6 +1308,30 @@ pub(crate) mod tests {
             )));
             assert_eq!(app.pending_prompt.take().as_deref(), Some(text));
         }
+    }
+
+    #[tokio::test]
+    async fn mcp_export_stays_local_and_reports_an_unknown_id() {
+        let mut app = test_app();
+        type_text(&mut app, "/mcp-export unknown 'artifact copy.json'");
+        app.on_terminal_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        app.on_terminal_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert!(app.pending_prompt.is_none());
+        let (id, path) = app.pending_mcp_export.take().unwrap();
+        assert_eq!(id, "unknown");
+        assert_eq!(
+            path,
+            std::path::Path::new(&app.meta.cwd).join("artifact copy.json")
+        );
+        app.export_mcp_artifact(&id, &path).await;
+        assert!(app.agent.state().messages.is_empty());
+        assert!(has_notice(
+            &app,
+            "MCP artifact is missing or expired in this session"
+        ));
     }
 
     #[test]
@@ -1530,6 +1559,7 @@ pub(crate) mod tests {
                 warnings: Vec::new(),
                 context_files: Vec::new(),
                 skills: Vec::new(),
+                plugins: cupel_coding_agent::mcp::Plugins::default(),
                 base_system_prompt: String::new(),
             },
             recorder,
@@ -1626,6 +1656,7 @@ pub(crate) mod tests {
                 warnings: Vec::new(),
                 context_files: Vec::new(),
                 skills: Vec::new(),
+                plugins: cupel_coding_agent::mcp::Plugins::default(),
                 base_system_prompt: String::new(),
             },
             recorder,
@@ -2167,9 +2198,13 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn skills_refresh_on_new_session_and_hot_reload_with_tui_notices() {
         use crate::app::ReloadTarget;
+        use cupel_coding_agent::mcp::ServerStatus;
 
         let root = std::env::temp_dir().join(format!("cupel-ui-skills-{}", std::process::id()));
         let app = test_app_with_home(&root, "cupel-current");
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(root.join("home"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
         let first = root.join("home/skills/first/SKILL.md");
         std::fs::create_dir_all(first.parent().unwrap()).unwrap();
         std::fs::write(
@@ -2177,14 +2212,61 @@ pub(crate) mod tests {
             "---\nname: first\ndescription: First skill\n---\nFirst instructions",
         )
         .unwrap();
+        let config = root.join("home/config.toml");
+        let registration =
+            "[mcp.servers.login]\nurl = \"https://example.invalid/mcp\"\nauth = \"oauth\"\n";
+        std::fs::write(&config, registration).unwrap();
 
-        let app = app.hot_reload(ReloadTarget::New).await;
+        let mut app = app.hot_reload(ReloadTarget::New).await;
         assert!(app.agent.state().system_prompt.contains("First skill"));
         assert!(app.transcript.cells().iter().any(|cell| matches!(
             cell,
-            Cell::LoadedSkills { text } if text == "Loaded skills\n* first [First skill]"
+            Cell::LoadedResources { text, skills_start: None } if text == "Loaded skills\n* first [First skill]"
         )));
         let session_id = app.recorder.session_id().to_string();
+        assert!(!has_notice(&app, "MCP sign-in required"));
+        app.transcript.set_loaded_resources(
+            [
+                (
+                    "docs",
+                    ServerStatus::Ready {
+                        title: "Example documentation",
+                        tool_count: 2,
+                    },
+                ),
+                ("login", ServerStatus::AuthenticationRequired),
+                ("offline", ServerStatus::Unavailable),
+            ]
+            .into_iter(),
+            &app.meta.skills,
+        );
+        let rendered = app.transcript.to_lines(16, None, &CUPEL);
+        let loaded_cell = app
+            .transcript
+            .cells()
+            .iter()
+            .position(|cell| matches!(cell, Cell::LoadedResources { .. }))
+            .unwrap();
+        let loaded: Vec<_> = rendered
+            .lines
+            .iter()
+            .zip(&rendered.cell_at)
+            .filter_map(|(line, cell)| (*cell == Some(loaded_cell)).then_some(line))
+            .map(ToString::to_string)
+            .map(|line| line.trim_end().to_owned())
+            .collect();
+        assert_eq!(
+            loaded,
+            [
+                "Loaded MCPs",
+                "* docs [Example",
+                "  documentation]",
+                "────────────────",
+                "Loaded skills",
+                "* first [First",
+                "  skill]",
+            ],
+        );
 
         std::fs::remove_file(&first).unwrap();
         let broken = root.join("home/skills/broken/SKILL.md");
@@ -2202,9 +2284,16 @@ pub(crate) mod tests {
             )
             .unwrap();
         }
+        std::fs::write(
+            config,
+            format!("[mcp]\ndefault = [\"login\"]\n{registration}"),
+        )
+        .unwrap();
 
         let app = app.hot_reload(ReloadTarget::Current).await;
         assert_eq!(app.recorder.session_id(), session_id);
+        assert!(has_notice(&app, "MCP sign-in required"));
+        assert!(app.agent.tools().iter().all(|tool| tool.name() != "mcp"));
         let state = app.agent.state();
         assert!(state.system_prompt.contains("Second skill"));
         assert!(!state.system_prompt.contains("First skill"));
@@ -2216,7 +2305,9 @@ pub(crate) mod tests {
             .cells()
             .iter()
             .enumerate()
-            .filter_map(|(index, cell)| matches!(cell, Cell::LoadedSkills { .. }).then_some(index))
+            .filter_map(|(index, cell)| {
+                matches!(cell, Cell::LoadedResources { .. }).then_some(index)
+            })
             .collect();
         let [index] = loaded.as_slice() else {
             panic!("expected one loaded skills notice, found {loaded:?}");
@@ -2227,6 +2318,12 @@ pub(crate) mod tests {
         );
 
         let rendered = app.transcript.to_lines(16, None, &CUPEL);
+        assert!(
+            rendered
+                .lines
+                .iter()
+                .all(|line| !line.to_string().contains('─'))
+        );
         let lines: Vec<_> = rendered
             .lines
             .iter()
@@ -2256,6 +2353,370 @@ pub(crate) mod tests {
             cell,
             Cell::Notice { text } if text.starts_with("It was not possible to load the skill.")
         )));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn plugin_popup_applies_scopes_without_overwriting_other_sessions() {
+        use crate::app::ReloadTarget;
+        use cupel_coding_agent::mcp::SelectionSource;
+
+        fn choose(app: &mut App, down: usize) {
+            run_command(app, "/plugin");
+            type_text(app, "example.invalid");
+            press(app, KeyCode::Enter);
+            for _ in 0..down {
+                press(app, KeyCode::Down);
+            }
+        }
+
+        fn selection(app: &App) -> (bool, SelectionSource) {
+            let row = app
+                .meta
+                .plugins
+                .rows()
+                .find(|row| row.id == "tracker")
+                .unwrap();
+            (row.enabled, row.source)
+        }
+
+        let root =
+            std::env::temp_dir().join(format!("cupel-ui-plugin-scopes-{}", std::process::id()));
+        let first = test_app_with_home(&root, "first");
+        let config = root.join("home/config.toml");
+        let unrelated = "# keep this comment\n[other]\nvalue = 7 # keep this too\n";
+        let original = format!(
+            "{unrelated}\n[mcp.servers.tracker]\nurl = \"https://example.invalid/mcp\"\nauth = \"oauth\"\n"
+        );
+        std::fs::write(&config, &original).unwrap();
+        let mut first = first.hot_reload(ReloadTarget::Current).await;
+        let other_project = root.join("other-project");
+        std::fs::create_dir_all(&other_project).unwrap();
+        let mut second = App::open(
+            &other_project,
+            first.meta.home.clone(),
+            first.agent.registry(),
+            first.carry(),
+            "second".into(),
+            Vec::new(),
+        )
+        .await;
+        let mut stale = test_app_with_home(&root, "stale")
+            .hot_reload(ReloadTarget::Current)
+            .await;
+
+        choose(&mut first, 4);
+        let screen = draw(&mut first, 100, 22);
+        assert!(
+            screen.contains("After applying: On (Project default)"),
+            "{screen}"
+        );
+        choose(&mut second, 6);
+        press(&mut first, KeyCode::Enter);
+        press(&mut second, KeyCode::Enter);
+        tokio::join!(first.apply_pending_plugin(), second.apply_pending_plugin());
+        assert_eq!(selection(&first), (true, SelectionSource::Project));
+        assert_eq!(selection(&second), (true, SelectionSource::Global));
+        assert_eq!(selection(&stale), (false, SelectionSource::DefaultOff));
+        let saved = std::fs::read_to_string(&config).unwrap();
+        assert!(saved.contains(unrelated), "{saved}");
+        assert!(saved.contains("default = [\"tracker\"]"), "{saved}");
+        assert!(saved.contains("enable = [\"tracker\"]"), "{saved}");
+
+        choose(&mut stale, 7);
+        press(&mut stale, KeyCode::Enter);
+        stale.apply_pending_plugin().await;
+        assert!(draw(&mut stale, 100, 22).contains("the registration or selected default changed"));
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), saved);
+
+        choose(&mut first, 2);
+        press(&mut first, KeyCode::Enter);
+        first.apply_pending_plugin().await;
+        assert_eq!(selection(&first), (false, SelectionSource::Session));
+        let first = first.hot_reload(ReloadTarget::Current).await;
+        assert_eq!(selection(&first), (false, SelectionSource::Session));
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), saved);
+        assert!(first.agent.state().messages.is_empty());
+
+        let dir = first.recorder.sessions_dir().unwrap();
+        std::fs::create_dir_all(dir).unwrap();
+        let header = serde_json::json!({"version": 1, "sessionId": "saved", "cwd": first.meta.cwd, "model": "test-model", "startedAt": 1_000});
+        let prompt =
+            serde_json::to_string(&cupel_agent::AgentMessage::user_text("saved prompt")).unwrap();
+        std::fs::write(dir.join("saved.jsonl"), format!("{header}\n{prompt}\n")).unwrap();
+        let resumed = first
+            .hot_reload(ReloadTarget::Resume("saved prompt".into()))
+            .await;
+        assert_eq!(resumed.recorder.session_id(), "saved");
+        assert_eq!(selection(&resumed), (true, SelectionSource::Project));
+        assert!(
+            resumed
+                .agent
+                .tools()
+                .iter()
+                .all(|tool| tool.name() != "mcp")
+        );
+        let mut new = resumed.hot_reload(ReloadTarget::New).await;
+        assert_eq!(selection(&new), (true, SelectionSource::Project));
+        assert!(!root.join("home/auth.json").exists());
+
+        choose(&mut new, 7);
+        press(&mut new, KeyCode::Enter);
+        new.apply_pending_plugin().await;
+        assert_eq!(selection(&new), (true, SelectionSource::Project));
+        let after_global_off = std::fs::read_to_string(&config).unwrap();
+        assert!(
+            after_global_off.contains("default = []"),
+            "{after_global_off}"
+        );
+
+        choose(&mut new, 7);
+        assert!(draw(&mut new, 100, 22).contains("https://example.invalid/mcp"));
+        std::fs::write(&config, unrelated).unwrap();
+        let screen = draw(&mut new, 100, 22);
+        assert!(screen.contains("Registration changed"), "{screen}");
+        assert!(!screen.contains("https://example.invalid/mcp"), "{screen}");
+        press(&mut new, KeyCode::Enter);
+        new.apply_pending_plugin().await;
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), unrelated);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn plugin_popup_registers_rebinds_and_removes_without_touching_other_aliases() {
+        use crate::app::ReloadTarget;
+        use cupel_coding_agent::mcp::SelectionSource;
+        use tokio::net::TcpListener;
+
+        fn control(app: &mut App, ch: char) {
+            app.on_terminal_event(Event::Key(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::CONTROL,
+            )));
+        }
+
+        fn choose(app: &mut App, id: &str, index: usize) {
+            run_command(app, "/plugin");
+            type_text(app, id);
+            press(app, KeyCode::Enter);
+            for _ in 0..index {
+                press(app, KeyCode::Down);
+            }
+            press(app, KeyCode::Enter);
+        }
+
+        async fn register(app: &mut App, id: &str, url: &str) {
+            run_command(app, "/plugin");
+            control(app, 'r');
+            type_text(app, id);
+            press(app, KeyCode::Tab);
+            app.on_terminal_event(Event::Paste(url.to_owned()));
+            press(app, KeyCode::Enter);
+            assert!(draw(app, 108, 22).contains("New registrations start off."));
+            press(app, KeyCode::Enter);
+            app.apply_pending_plugin().await;
+        }
+
+        async fn observe_connection(listener: &TcpListener) {
+            let (socket, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            drop(socket);
+        }
+
+        let root =
+            std::env::temp_dir().join(format!("cupel-ui-plugin-registry-{}", std::process::id()));
+        let initial = test_app_with_home(&root, "registry");
+        let path = root.join("home/config.toml");
+        let unrelated = "# keep this comment\n[other]\nvalue = 7\n";
+        std::fs::write(&path, unrelated).unwrap();
+        let mut app = initial.hot_reload(ReloadTarget::Current).await;
+        let original = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        original.set_nonblocking(true).unwrap();
+        let url = format!("https://{}/mcp", original.local_addr().unwrap());
+        register(&mut app, "tracker", &url).await;
+        register(&mut app, "alias", &url).await;
+        assert_eq!(app.meta.plugins.rows().count(), 2);
+        assert!(
+            app.meta
+                .plugins
+                .rows()
+                .all(|row| !row.enabled && row.source == SelectionSource::DefaultOff)
+        );
+        assert_eq!(
+            original.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        let original = TcpListener::from_std(original).unwrap();
+
+        choose(&mut app, "tracker", 6);
+        tokio::join!(app.apply_pending_plugin(), observe_connection(&original));
+        assert!(app.meta.plugins.rows().any(|row| row.id == "tracker"
+            && row.enabled
+            && row.source == SelectionSource::Global));
+        let project = root.join("proj");
+        let (sibling, ()) = tokio::join!(
+            App::open(
+                &project,
+                app.meta.home.clone(),
+                app.agent.registry(),
+                app.carry(),
+                "registry-sibling".into(),
+                Vec::new()
+            ),
+            observe_connection(&original),
+        );
+        assert!(sibling.meta.plugins.rows().any(|row| row.id == "tracker"));
+
+        let replacement = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let new_url = format!("https://{}/new", replacement.local_addr().unwrap());
+        let before = std::fs::read_to_string(&path).unwrap();
+        choose(&mut app, "tracker", 8);
+        control(&mut app, 'u');
+        app.on_terminal_event(Event::Paste(new_url.clone()));
+        press(&mut app, KeyCode::Enter);
+        let screen = draw(&mut app, 108, 22);
+        assert!(
+            screen.contains(&format!("Current: {url} · none")),
+            "{screen}"
+        );
+        assert!(
+            screen.contains(&format!("Proposed: {new_url} · none")),
+            "{screen}"
+        );
+        app.apply_pending_plugin().await;
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        press(&mut app, KeyCode::Enter);
+        tokio::join!(app.apply_pending_plugin(), observe_connection(&replacement));
+        assert!(
+            app.meta
+                .plugins
+                .rows()
+                .any(|row| row.id == "tracker" && row.server.url().as_str() == new_url)
+        );
+        assert_eq!(
+            sibling
+                .meta
+                .plugins
+                .rows()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            ["alias"]
+        );
+
+        choose(&mut app, "alias", 5);
+        app.apply_pending_plugin().await;
+        choose(&mut app, "tracker", 4);
+        app.apply_pending_plugin().await;
+        let with_defaults = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            with_defaults.contains("enable = [\"tracker\"]")
+                && with_defaults.contains("disable = [\"alias\"]")
+        );
+        let with_defaults = format!(
+            "{with_defaults}\n[mcp.projects.\"/other-project\"]\nenable = [\"alias\"] # keep this default\ndisable = [\"tracker\"]\n"
+        );
+        std::fs::write(&path, &with_defaults).unwrap();
+        choose(&mut app, "tracker", 9);
+        assert!(draw(&mut app, 108, 22).contains("Remove registration: tracker?"));
+        app.apply_pending_plugin().await;
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), with_defaults);
+        press(&mut app, KeyCode::Enter);
+        app.apply_pending_plugin().await;
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !saved.contains("tracker") && saved.contains(unrelated),
+            "{saved}"
+        );
+        assert!(saved.contains("disable = [\"alias\"]"), "{saved}");
+        assert!(
+            saved.contains("enable = [\"alias\"] # keep this default"),
+            "{saved}"
+        );
+        assert_eq!(
+            app.meta
+                .plugins
+                .rows()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            ["alias"]
+        );
+
+        register(&mut app, "tracker", &url).await;
+        assert_eq!(
+            sibling
+                .meta
+                .plugins
+                .rows()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            ["alias"]
+        );
+        assert!(!root.join("home/auth.json").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn hot_reload_discards_overrides_for_removed_or_rebound_plugins() {
+        use crate::app::ReloadTarget;
+        use cupel_coding_agent::mcp::SelectionSource;
+
+        async fn enable(app: &mut App, id: &str) {
+            run_command(app, "/plugin");
+            type_text(app, id);
+            press(app, KeyCode::Enter);
+            press(app, KeyCode::Down);
+            press(app, KeyCode::Enter);
+            app.apply_pending_plugin().await;
+        }
+
+        fn selection(app: &App, id: &str) -> Option<(bool, SelectionSource)> {
+            app.meta
+                .plugins
+                .rows()
+                .find(|row| row.id == id)
+                .map(|row| (row.enabled, row.source))
+        }
+
+        let root =
+            std::env::temp_dir().join(format!("cupel-ui-plugin-bindings-{}", std::process::id()));
+        let app = test_app_with_home(&root, "bindings");
+        let path = root.join("home/config.toml");
+        let docs = "[mcp.servers.docs]\nurl = 'https://docs.invalid/mcp'\nauth = 'oauth'\n";
+        let original = format!(
+            "{docs}[mcp.servers.tracker]\nurl = 'https://tracker.invalid/mcp'\nauth = 'oauth'\n"
+        );
+        let rebound = original.replace("tracker.invalid", "replacement.invalid");
+        std::fs::write(&path, &original).unwrap();
+        let mut app = app.hot_reload(ReloadTarget::Current).await;
+        let on = Some((true, SelectionSource::Session));
+        let off = Some((false, SelectionSource::DefaultOff));
+        enable(&mut app, "docs").await;
+        for (edited, expected) in [(rebound.as_str(), off), (docs, None)] {
+            enable(&mut app, "tracker").await;
+            app = app.hot_reload(ReloadTarget::Current).await;
+            assert_eq!(selection(&app, "tracker"), on);
+            assert_eq!(selection(&app, "docs"), on);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+            std::fs::write(&path, edited).unwrap();
+            app = app.hot_reload(ReloadTarget::Current).await;
+            assert_eq!(selection(&app, "tracker"), expected);
+            assert_eq!(selection(&app, "docs"), on);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+
+            std::fs::write(&path, &original).unwrap();
+            app = app.hot_reload(ReloadTarget::Current).await;
+            assert_eq!(
+                selection(&app, "tracker"),
+                off,
+                "restoring a binding must not restore its override"
+            );
+            assert_eq!(selection(&app, "docs"), on);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -3168,6 +3629,7 @@ pub(crate) mod tests {
                 warnings: Vec::new(),
                 context_files: Vec::new(),
                 skills: Vec::new(),
+                plugins: cupel_coding_agent::mcp::Plugins::default(),
                 base_system_prompt: String::new(),
             },
             recorder,
@@ -3689,6 +4151,7 @@ pub(crate) mod tests {
                 warnings: Vec::new(),
                 context_files: Vec::new(),
                 skills: Vec::new(),
+                plugins: cupel_coding_agent::mcp::Plugins::default(),
                 base_system_prompt: String::new(),
             },
             recorder,
@@ -4076,6 +4539,7 @@ pub(crate) mod tests {
                 warnings: Vec::new(),
                 context_files: Vec::new(),
                 skills: Vec::new(),
+                plugins: cupel_coding_agent::mcp::Plugins::default(),
                 base_system_prompt: String::new(),
             },
             recorder,
@@ -5194,42 +5658,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn scrollbar_mouse_drag_does_not_survive_session_switches() {
-        use crate::sessions::Session;
-
-        let mut sessions = Sessions::new(scrollbar_test_app());
-        sessions.list.push(Session {
-            label: "second".into(),
-            app: test_app(),
-        });
-        let _ = draw_sessions(&mut sessions, 100, 24);
-        let area = sessions.active().last_scrollbar_area;
-        assert_eq!(
-            area.x, 99,
-            "scrollbar hit test must include the sidebar offset"
-        );
-        sessions.on_terminal_event(scrollbar_mouse(
-            MouseEventKind::Down(MouseButton::Left),
-            area.x,
-            area.y,
-        ));
-        let before = sessions.active().scroll_from_bottom;
-        assert!(before > 0);
-        for key in ['n', 'p'] {
-            sessions.on_terminal_event(Event::Key(KeyEvent::new(
-                KeyCode::Char(key),
-                KeyModifiers::CONTROL,
-            )));
-        }
-        sessions.on_terminal_event(scrollbar_mouse(
-            MouseEventKind::Drag(MouseButton::Left),
-            area.x,
-            area.bottom() - 1,
-        ));
-        assert_eq!(sessions.active().scroll_from_bottom, before);
-    }
-
-    #[test]
     fn click_selects_a_block_and_ctrl_o_copies_it() {
         use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
@@ -5675,163 +6103,85 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn spinoff_commands_wait_for_the_sessions() {
+    fn spinoff_uses_the_normal_unknown_command_path() {
         let mut app = test_app();
+        run_command(&mut app, "/help");
+        assert!(!has_notice(&app, "/spinoff"));
+        type_text(&mut app, "/spin");
+        assert!(app.autocomplete.visible().is_none());
+        app.input = crate::input::InputState::default();
         run_command(&mut app, "/spinoff auth fast");
-        let expected = cupel_coding_agent::commands::SpinoffCommand::Create {
-            name: "auth".parse().unwrap(),
-            preset: Some("fast".to_string()),
-        };
-        assert_eq!(app.pending_spinoff, Some(expected));
-        // A bad name is refused at once, as a notice.
-        let mut app = test_app();
-        run_command(&mut app, "/spinoff Auth");
-        assert!(app.pending_spinoff.is_none());
-        assert!(has_notice(&app, "invalid spinoff name \"Auth\""));
-    }
-
-    #[test]
-    fn ctrl_n_and_ctrl_p_switch_sessions_and_wrap_around() {
-        use crate::sessions::{Session, Sessions};
-        let mut sessions = Sessions::new(test_app());
-        for label in ["auth", "docs"] {
-            let app = test_app();
-            let label = label.to_string();
-            sessions.list.push(Session { label, app });
-        }
-        let ctrl = |c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
-
-        sessions.on_terminal_event(ctrl('n'));
-        assert_eq!(sessions.active, 1);
-        sessions.on_terminal_event(ctrl('n'));
-        sessions.on_terminal_event(ctrl('n'));
-        assert_eq!(sessions.active, 0, "after the last comes the first");
-        sessions.on_terminal_event(ctrl('p'));
-        assert_eq!(sessions.active, 2, "before the first comes the last");
-        // Every other key goes to the session on screen.
-        let x = Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
-        sessions.on_terminal_event(x);
-        assert_eq!(sessions.list[2].app.input.text(), "x");
-        assert_eq!(sessions.list[0].app.input.text(), "");
-        // The mouse state follows the terminal, not the session.
-        sessions.active_mut().mouse_captured = false;
-        sessions.on_terminal_event(ctrl('n'));
-        assert!(!sessions.active().mouse_captured);
-    }
-
-    #[tokio::test]
-    async fn events_arrive_from_sessions_that_are_not_on_screen() {
-        use crate::app::Status;
-        use crate::sessions::{Session, Sessions};
-        let mut sessions = Sessions::new(test_app());
-        let app = test_app();
-        sessions.list.push(Session {
-            label: "auth".to_string(),
-            app,
-        });
-        // A run in the session off screen, it fails against the empty registry.
-        sessions.list[1].app.start_run("work");
-        while sessions.any_running() {
-            // A time limit turns "never read" into a failure instead of a hang.
-            let wait = sessions.next_event();
-            let (index, event) = tokio::time::timeout(std::time::Duration::from_secs(5), wait)
-                .await
-                .expect("no event from the session off screen");
-            assert_eq!(index, 1, "only that session has events");
-            sessions.list[index].app.on_event(event).await;
-        }
-        assert_eq!(sessions.list[1].app.status(), Status::Failed);
-        assert_eq!(sessions.active, 0, "reading events never switches");
+        assert_eq!(app.pending_prompt.as_deref(), Some("/spinoff auth fast"));
     }
 
     #[tokio::test]
     async fn ready_events_share_one_render_even_beyond_tokios_receive_budget() {
-        use crate::sessions::{Session, Sessions};
+        use crate::sessions::Sessions;
         use cupel_agent::agent_loop::agent_event_channel;
         use cupel_core::types::AssistantMessageEvent;
 
         let mut sessions = Sessions::new(test_app());
-        sessions.list.push(Session {
-            label: "auth".to_string(),
-            app: test_app(),
+        let (events, sink) = agent_event_channel();
+        sessions.active_mut().run_events = Some(events);
+        sink.emit(AgentEvent::MessageUpdate {
+            event: AssistantMessageEvent::ThinkingDelta {
+                content_index: 0,
+                delta: "planning".to_string(),
+            },
         });
-        let mut expected = Vec::new();
-        for (index, session) in sessions.list.iter_mut().enumerate() {
-            let (events, sink) = agent_event_channel();
-            session.app.run_events = Some(events);
-            sink.emit(AgentEvent::MessageUpdate {
-                event: AssistantMessageEvent::ThinkingDelta {
-                    content_index: 0,
-                    delta: "planning".to_string(),
-                },
-            });
-            let mut text = String::new();
-            for delta_index in 0..256 {
-                let delta = format!("{index}:{delta_index} ");
-                text.push_str(&delta);
-                sink.emit(AgentEvent::MessageUpdate {
-                    event: AssistantMessageEvent::TextDelta {
-                        content_index: 1,
-                        delta,
-                    },
-                });
-            }
-            let ending = format!("batch complete {index}");
-            text.push_str(&ending);
+        let mut expected = String::new();
+        for delta_index in 0..256 {
+            let delta = format!("{delta_index} ");
+            expected.push_str(&delta);
             sink.emit(AgentEvent::MessageUpdate {
                 event: AssistantMessageEvent::TextDelta {
                     content_index: 1,
-                    delta: ending,
+                    delta,
                 },
             });
-            if index == 0 {
-                sink.emit(AgentEvent::AgentEnd {
-                    messages: Vec::new(),
-                });
-            }
-            // The second stream closes without AgentEnd, both endings must be handled.
-            expected.push(text);
         }
+        let ending = "batch complete";
+        expected.push_str(ending);
+        sink.emit(AgentEvent::MessageUpdate {
+            event: AssistantMessageEvent::TextDelta {
+                content_index: 1,
+                delta: ending.to_string(),
+            },
+        });
+        sink.emit(AgentEvent::AgentEnd {
+            messages: Vec::new(),
+        });
 
         // The normal wakeup handles one event, the rest must precede the next draw.
-        let (index, event) = sessions.next_event().await;
-        sessions.list[index].app.on_event(event).await;
+        let app = sessions.active_mut();
+        let event = app.next_event().await;
+        app.on_event(event).await;
         tokio::time::timeout(
             std::time::Duration::from_secs(1),
             sessions.drain_ready_events(),
         )
         .await
-        .expect("draining must stop when all sessions are idle");
+        .expect("draining must stop when the session is idle");
 
-        assert!(!sessions.any_running());
-        assert_eq!(sessions.active, 0, "draining never switches sessions");
-        for (session, text) in sessions.list.iter().zip(&expected) {
-            assert!(matches!(
-                session.app.transcript.cells(),
-                [Cell::Thinking { text: thinking, collapsed: false }, Cell::Answer { text: answer }]
-                    if thinking == "planning" && answer == text
-            ));
-            assert!(session.app.run_finished);
-        }
-        assert!(sessions.take_finished_runs());
-        assert!(!sessions.take_finished_runs());
+        assert!(!sessions.active().is_running());
+        assert!(matches!(
+            sessions.active().transcript.cells(),
+            [Cell::Thinking { text: thinking, collapsed: false }, Cell::Answer { text: answer }]
+                if thinking == "planning" && answer == &expected
+        ));
         let screen = draw_sessions(&mut sessions, 100, 20);
-        assert!(screen.contains("batch complete 0"), "{screen}");
+        assert!(screen.contains(ending), "{screen}");
     }
 
     #[tokio::test]
-    async fn draining_ready_events_leaves_open_and_idle_sources_usable() {
-        use crate::sessions::{Session, Sessions};
+    async fn draining_ready_events_leaves_an_open_stream_usable() {
+        use crate::sessions::Sessions;
         use cupel_agent::agent_loop::agent_event_channel;
         use cupel_core::types::AssistantMessageEvent;
 
         let mut sessions = Sessions::new(test_app());
-        sessions.list.push(Session {
-            label: "auth".to_string(),
-            app: test_app(),
-        });
         let (events, sink) = agent_event_channel();
-        sessions.list[1].app.run_events = Some(events);
+        sessions.active_mut().run_events = Some(events);
 
         for delta in ["first ", "second", " third"] {
             sink.emit(AgentEvent::MessageUpdate {
@@ -5846,56 +6196,12 @@ pub(crate) mod tests {
             )
             .await
             .expect("draining must not wait for an open, empty stream");
-            assert!(sessions.any_running());
+            assert!(sessions.active().is_running());
         }
-        assert!(sessions.list[0].app.transcript.cells().is_empty());
         assert_eq!(
-            sessions.list[1].app.transcript.copy_text(0),
+            sessions.active().transcript.copy_text(0),
             Some("first second third")
         );
-    }
-
-    #[test]
-    fn quitting_while_another_session_works_takes_a_second_attempt() {
-        use crate::sessions::{Session, Sessions};
-        let mut sessions = Sessions::new(test_app());
-        let mut app = test_app();
-        // A run that never ends, `_sink` keeps its channel open.
-        let (events, _sink) = cupel_agent::agent_loop::agent_event_channel();
-        app.run_events = Some(events);
-        sessions.list.push(Session {
-            label: "auth".to_string(),
-            app,
-        });
-
-        assert!(!sessions.quit_requested(), "nobody asked");
-        sessions.active_mut().should_quit = true;
-        assert!(!sessions.quit_requested(), "the first attempt warns");
-        assert!(has_notice(sessions.active(), "auth still working"));
-        sessions.active_mut().should_quit = true;
-        assert!(sessions.quit_requested(), "the second attempt quits");
-
-        // Alone, the first attempt quits.
-        let mut alone = Sessions::new(test_app());
-        alone.active_mut().should_quit = true;
-        assert!(alone.quit_requested());
-    }
-
-    #[tokio::test]
-    async fn new_rebuilds_only_the_session_on_screen() {
-        use crate::app::ReloadTarget;
-        use crate::sessions::{Session, Sessions};
-        let mut sessions = Sessions::new(test_app());
-        let app = test_app();
-        sessions.list.push(Session {
-            label: "auth".to_string(),
-            app,
-        });
-        sessions.active = 1;
-        sessions.reload(ReloadTarget::New).await;
-        assert_eq!(sessions.list[1].label, "auth", "same place, same label");
-        assert_ne!(sessions.list[1].app.recorder.session_id(), "cupel-test");
-        assert_eq!(sessions.list[0].app.recorder.session_id(), "cupel-test");
     }
 
     /// Draw `sessions` the way the event loop does and return the screen.
@@ -5926,14 +6232,10 @@ pub(crate) mod tests {
 
     #[test]
     fn an_opaque_theme_leaves_no_cell_in_the_terminal_colors() {
-        use crate::sessions::{Session, Sessions};
+        use crate::sessions::Sessions;
         for theme in crate::theme::example_themes().iter().skip(1) {
             let mut sessions = Sessions::new(test_app());
             sessions.theme = Arc::clone(theme);
-            sessions.list.push(Session {
-                label: "auth".into(),
-                app: test_app(),
-            });
             let app = sessions.active_mut();
             app.transcript.push(Cell::User {
                 text: "the task".into(),
@@ -5941,7 +6243,7 @@ pub(crate) mod tests {
             app.transcript.push(Cell::Answer {
                 text: "```rust\nfn main() {}\n```".into(),
             });
-            // Exercise Clear in the command popup as well as the sidebar.
+            // Exercise Clear in the command popup.
             type_text(app, "/");
             let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
             terminal
@@ -5954,7 +6256,6 @@ pub(crate) mod tests {
                 .map(ratatui::buffer::Cell::symbol)
                 .collect();
             assert!(screen.contains("help"), "{screen}");
-            assert!(screen.contains("sessions"), "{screen}");
             for cell in &buffer.content {
                 assert_ne!(cell.bg, Color::Reset, "{}: {screen}", theme.id);
                 assert_ne!(cell.fg, Color::Reset, "{}: {screen}", theme.id);
@@ -6228,26 +6529,17 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn the_theme_survives_new_and_session_switches() {
+    async fn the_theme_survives_new_and_hot_reload() {
         use crate::app::{ReloadTarget, ThemeRequest};
-        use crate::sessions::{Session, Sessions};
+        use crate::sessions::Sessions;
         let app = test_app_with_example_themes();
         let duskfox = crate::theme::find(&app.themes, "duskfox").unwrap();
         let mut sessions = Sessions::new(app);
-        sessions.list.push(Session {
-            label: "auth".into(),
-            app: test_app(),
-        });
         sessions.on_theme_request(ThemeRequest::Apply(duskfox));
-        sessions.on_terminal_event(Event::Key(KeyEvent::new(
-            KeyCode::Char('n'),
-            KeyModifiers::CONTROL,
-        )));
-        assert_eq!(sessions.active, 1);
         assert_eq!(sessions.theme.id, "duskfox");
-        sessions.reload(ReloadTarget::New).await;
+        sessions = sessions.reload(ReloadTarget::New).await;
         assert_eq!(sessions.theme.id, "duskfox");
-        sessions.reload(ReloadTarget::Current).await;
+        sessions = sessions.reload(ReloadTarget::Current).await;
         assert_eq!(sessions.theme.id, "duskfox");
     }
 
@@ -6306,7 +6598,7 @@ pub(crate) mod tests {
             .replace("BG", "#1d2021")
             .replace("\"link\":", r##""reasoning_header": "#ffa366", "link":"##);
         std::fs::write(&file, edited).unwrap();
-        sessions.reload(ReloadTarget::Current).await;
+        sessions = sessions.reload(ReloadTarget::Current).await;
         assert_eq!(sessions.theme.base.bg, Some(Color::Rgb(0x1d, 0x20, 0x21)));
         sessions
             .active_mut()
@@ -6332,7 +6624,7 @@ pub(crate) mod tests {
         // A missing active file keeps its current styles until a switch,
         // but cannot be selected on the next start.
         std::fs::remove_file(file).unwrap();
-        sessions.reload(ReloadTarget::New).await;
+        sessions = sessions.reload(ReloadTarget::New).await;
         assert_eq!(sessions.theme.id, "gruvbox-dark");
         assert_eq!(sessions.theme.base.bg, Some(Color::Rgb(0x1d, 0x20, 0x21)));
         assert!(crate::theme::find(&sessions.active().themes, "gruvbox-dark").is_none());
@@ -6371,7 +6663,7 @@ pub(crate) mod tests {
         assert_eq!(sessions.theme.id, "cupel");
 
         std::fs::write(home.join("settings.json"), r#"{"theme": "nightfox"}"#).unwrap();
-        sessions.reload(ReloadTarget::Current).await;
+        sessions = sessions.reload(ReloadTarget::Current).await;
         assert_eq!(sessions.theme.id, "nightfox");
         assert_eq!(
             sessions_style_of(&mut sessions, "version:").bg,
@@ -6379,7 +6671,7 @@ pub(crate) mod tests {
         );
 
         std::fs::write(home.join("settings.json"), r#"{"theme": "ayu-light"}"#).unwrap();
-        sessions.reload(ReloadTarget::Current).await;
+        sessions = sessions.reload(ReloadTarget::Current).await;
         assert_eq!(sessions.theme.id, "ayu-light");
         assert_eq!(
             sessions_style_of(&mut sessions, "version:").bg,
@@ -6387,16 +6679,16 @@ pub(crate) mod tests {
         );
 
         std::fs::write(home.join("settings.json"), r#"{"theme": "dracula"}"#).unwrap();
-        sessions.reload(ReloadTarget::Current).await;
+        sessions = sessions.reload(ReloadTarget::Current).await;
         assert_eq!(sessions.theme.id, "cupel");
         assert!(has_notice(sessions.active(), "unknown theme \"dracula\""));
 
         std::fs::write(home.join("settings.json"), r#"{"theme": "nightfox"}"#).unwrap();
-        sessions.reload(ReloadTarget::Current).await;
+        sessions = sessions.reload(ReloadTarget::Current).await;
         assert_eq!(sessions.theme.id, "nightfox");
 
         std::fs::write(home.join("settings.json"), "{}").unwrap();
-        sessions.reload(ReloadTarget::Current).await;
+        sessions = sessions.reload(ReloadTarget::Current).await;
         assert_eq!(sessions.theme.id, "cupel");
 
         std::fs::remove_dir_all(root).unwrap();
@@ -6500,518 +6792,9 @@ pub(crate) mod tests {
         assert_eq!(style_of(&mut app, "Answer").fg, CUPEL.answer_label.fg);
     }
 
-    #[test]
-    fn the_sidebar_lists_every_session_once_there_are_two() {
-        use crate::sessions::{Session, Sessions};
-        let mut sessions = Sessions::new(test_app());
-        let screen = draw_sessions(&mut sessions, 100, 20);
-        assert!(!screen.contains(" sessions "), "one session: no sidebar");
-
-        let mut app = test_app();
-        // A run that never ends, `_sink` keeps its channel open.
-        let (events, _sink) = cupel_agent::agent_loop::agent_event_channel();
-        app.run_events = Some(events);
-        sessions.list.push(Session {
-            label: "auth".to_string(),
-            app,
-        });
-        let screen = draw_sessions(&mut sessions, 100, 20);
-        assert!(screen.contains(" sessions "), "{screen}");
-        assert!(!screen.contains(" conversation "), "{screen}");
-        assert!(screen.contains('┌') && screen.contains('└'), "{screen}");
-        assert!(screen.contains(" ctrl+n/p · click "), "{screen}");
-        for (y, row) in screen.lines().enumerate() {
-            let main: String = row.chars().skip(usize::from(SIDEBAR_WIDTH)).collect();
-            if matches!(y, 15 | 17) {
-                assert_eq!(
-                    main,
-                    "─".repeat(100 - usize::from(SIDEBAR_WIDTH)),
-                    "{screen}"
-                );
-            } else {
-                assert!(!main.contains(['─', '│', '┌', '┐', '└', '┘']), "{screen}");
-            }
-        }
-        assert!(screen.contains("○ origin"), "{screen}");
-        assert!(screen.contains("◓ auth"), "{screen}");
-        // The spinner turns with the ticks.
-        sessions.tick();
-        assert!(draw_sessions(&mut sessions, 100, 20).contains("◑ auth"));
-        // Too narrow, the sidebar steps aside.
-        let narrow = draw_sessions(&mut sessions, 79, 20);
-        assert!(!narrow.contains(" sessions "), "{narrow}");
-    }
-
-    #[test]
-    fn a_click_on_a_sidebar_row_shows_that_session() {
-        use crate::sessions::{Session, Sessions};
-        use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
-        let mut sessions = Sessions::new(test_app());
-        let app = test_app();
-        sessions.list.push(Session {
-            label: "auth".to_string(),
-            app,
-        });
-        let click = |column, row| {
-            Event::Mouse(MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column,
-                row,
-                modifiers: KeyModifiers::NONE,
-            })
-        };
-
-        let screen = draw_sessions(&mut sessions, 100, 20);
-        let row = screen
-            .lines()
-            .position(|line| line.contains("○ auth"))
-            .unwrap();
-        sessions.on_terminal_event(click(5, u16::try_from(row).unwrap()));
-        assert_eq!(sessions.active, 1);
-        // A click outside the sidebar belongs to the session on screen.
-        draw_sessions(&mut sessions, 100, 20);
-        sessions.on_terminal_event(click(60, 2));
-        assert_eq!(sessions.active, 1);
-    }
-
-    #[test]
-    fn long_labels_are_cut_to_fit() {
-        assert_eq!(fit("auth", 18), "auth");
-        assert_eq!(fit("abcdefghijklmnopqrstuvwx", 18), "abcdefghijklmnopq…");
-    }
-
-    const TEN_LINES: &str = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n";
-
-    /// A git repository with one empty commit on `main`, for the `/spinoff`
-    /// tests. The path is canonical, like the paths git prints.
-    fn git_repo(name: &str) -> std::path::PathBuf {
-        let root = std::env::temp_dir().join(format!("cupel-ui-spinoff-{name}"));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let root = root.canonicalize().unwrap();
-        std::fs::write(root.join("a.txt"), TEN_LINES).unwrap();
-        let identity = ["-c", "user.name=test", "-c", "user.email=test@localhost"];
-        for args in [
-            &["init", "--quiet", "--initial-branch", "main"][..],
-            &["config", "user.name", "test"][..],
-            &["config", "user.email", "test@localhost"][..],
-            &["config", "commit.gpgsign", "false"][..],
-            &["add", "--all"][..],
-            &["commit", "--quiet", "--message", "init"][..],
-        ] {
-            let status = std::process::Command::new("git")
-                .arg("-C")
-                .arg(&root)
-                .args(identity)
-                .args(["-c", "commit.gpgsign=false"])
-                .args(args)
-                .status()
-                .unwrap();
-            assert!(status.success(), "git {args:?}");
-        }
-        root
-    }
-
-    #[tokio::test]
-    async fn spinoff_opens_a_session_in_its_own_worktree() {
-        use crate::sessions::Sessions;
-        use cupel_coding_agent::commands::SpinoffCommand;
-        let repo = git_repo("create");
-        let mut sessions = Sessions::new(test_app_in(repo.to_str().unwrap()));
-        let create = SpinoffCommand::Create {
-            name: "auth".parse().unwrap(),
-            preset: None,
-        };
-        sessions.spinoff(create).await;
-
-        assert_eq!(sessions.list.len(), 2);
-        assert_eq!(sessions.active, 1, "the new session is on screen");
-        assert_eq!(sessions.list[0].label, "main");
-        assert_eq!(sessions.list[1].label, "auth");
-        let worktree = repo.join(".cupel/worktrees/auth");
-        assert!(worktree.is_dir());
-        let cwd = worktree.display().to_string();
-        assert_eq!(sessions.list[1].app.meta.cwd, cwd);
-        assert!(has_notice(&sessions.list[1].app, "spinoff auth: worktree"));
-        assert!(has_notice(&sessions.list[0].app, "spinoff auth started"));
-        // Without a preset, the model of the session it came from.
-        let model = |index: usize| sessions.list[index].app.agent.state().model.id;
-        assert_eq!(model(1), model(0));
-
-        // The listing shows it, with its session open.
-        sessions.spinoff(SpinoffCommand::List).await;
-        assert!(has_notice(sessions.active(), &format!("auth {cwd}")));
-        assert!(!has_notice(sessions.active(), "no session open"));
-    }
-
-    #[tokio::test]
-    async fn a_preset_spinoff_takes_the_preset_and_a_typo_creates_nothing() {
-        use crate::sessions::Sessions;
-        use cupel_coding_agent::commands::SpinoffCommand;
-        use cupel_core::types::ThinkingLevel;
-        let repo = git_repo("preset");
-        let mut origin = test_app_in(repo.to_str().unwrap());
-        origin.meta.settings = serde_json::from_str(
-            r#"{"model": {"fast": {"provider": "anthropic", "model": "claude-haiku-5-5",
-                "thinkingLevel": "low", "prompt": "Answer in one sentence."}}}"#,
-        )
-        .unwrap();
-        let mut sessions = Sessions::new(origin);
-
-        // A typo in the preset is refused before git runs.
-        let typo = SpinoffCommand::Create {
-            name: "docs".parse().unwrap(),
-            preset: Some("fats".to_string()),
-        };
-        sessions.spinoff(typo).await;
-        assert!(has_notice(sessions.active(), "unknown preset: fats"));
-        assert!(!repo.join(".cupel/worktrees/docs").exists());
-        assert_eq!(sessions.list.len(), 1);
-
-        let fast = SpinoffCommand::Create {
-            name: "docs".parse().unwrap(),
-            preset: Some("fast".to_string()),
-        };
-        sessions.spinoff(fast).await;
-        let state = sessions.active().agent.state();
-        assert_eq!(state.model.id, "claude-haiku-5-5");
-        assert_eq!(state.thinking_level, Some(ThinkingLevel::Low));
-        assert!(state.system_prompt.contains(&format!(
-            "Current working directory: {}",
-            sessions.active().meta.cwd
-        )));
-        assert!(!state.system_prompt.contains("Answer in one sentence."));
-    }
-
-    #[tokio::test]
-    async fn spinoff_outside_a_repository_says_why_not() {
-        use crate::sessions::Sessions;
-        use cupel_coding_agent::commands::SpinoffCommand;
-        let dir = std::env::temp_dir().join("cupel-ui-spinoff-no-repo");
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut sessions = Sessions::new(test_app_in(dir.to_str().unwrap()));
-        let create = SpinoffCommand::Create {
-            name: "auth".parse().unwrap(),
-            preset: None,
-        };
-        sessions.spinoff(create).await;
-        assert!(has_notice(sessions.active(), "git repository"));
-        assert_eq!(sessions.list.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn the_end_of_a_run_is_flagged_for_the_conflict_check() {
-        let mut app = test_app();
-        assert!(!app.run_finished);
-        // A run against the empty registry ends quickly, with an error.
-        app.start_run("hello");
-        while app.is_running() {
-            let event = app.next_event().await;
-            app.on_event(event).await;
-        }
-        assert!(app.run_finished);
-    }
-
-    #[test]
-    fn finished_runs_are_taken_once() {
-        use crate::sessions::{Session, Sessions};
-        let mut sessions = Sessions::new(test_app());
-        let app = test_app();
-        sessions.list.push(Session {
-            label: "auth".to_string(),
-            app,
-        });
-        assert!(!sessions.take_finished_runs());
-        sessions.list[0].app.run_finished = true;
-        sessions.list[1].app.run_finished = true;
-        assert!(sessions.take_finished_runs());
-        assert!(!sessions.take_finished_runs(), "every end counts once");
-    }
-
-    #[tokio::test]
-    async fn conflicts_between_sessions_become_notices_and_go_away() {
-        use crate::sessions::Sessions;
-        use cupel_coding_agent::commands::SpinoffCommand;
-        let repo = git_repo("conflicts");
-        let mut sessions = Sessions::new(test_app_in(repo.to_str().unwrap()));
-        let create = SpinoffCommand::Create {
-            name: "auth".parse().unwrap(),
-            preset: None,
-        };
-        sessions.spinoff(create).await;
-        let worktree = repo.join(".cupel/worktrees/auth");
-        let set_line_5 = |dir: &std::path::Path, text: &str| {
-            let changed = TEN_LINES.replace("5\n", &format!("{text}\n"));
-            std::fs::write(dir.join("a.txt"), changed).unwrap();
-        };
-
-        // Both sides change line 5 of a.txt.
-        set_line_5(&repo, "5 origin");
-        set_line_5(&worktree, "5 auth");
-        sessions.check_conflicts().await;
-        assert!(has_notice(
-            &sessions.list[0].app,
-            "conflict with auth: a.txt"
-        ));
-        assert!(has_notice(
-            &sessions.list[1].app,
-            "conflict with main: a.txt"
-        ));
-        assert_eq!(sessions.conflict_count(0), 1);
-        assert_eq!(sessions.conflict_count(1), 1);
-
-        // The same result again, no new notice.
-        let cells = sessions.list[0].app.transcript.cells().len();
-        sessions.check_conflicts().await;
-        assert_eq!(sessions.list[0].app.transcript.cells().len(), cells);
-
-        // The spinoff takes its change back, the conflict is gone.
-        std::fs::write(worktree.join("a.txt"), TEN_LINES).unwrap();
-        sessions.check_conflicts().await;
-        assert!(has_notice(
-            &sessions.list[0].app,
-            "no more conflicts with auth"
-        ));
-        assert!(has_notice(
-            &sessions.list[1].app,
-            "no more conflicts with main"
-        ));
-        assert_eq!(sessions.conflict_count(0), 0);
-    }
-
-    #[test]
-    fn the_sidebar_counts_conflicting_files() {
-        use crate::sessions::{Session, Sessions};
-        use cupel_coding_agent::spinoff::{Conflict, Side};
-        let mut sessions = Sessions::new(test_app());
-        let app = test_app();
-        sessions.list.push(Session {
-            label: "auth".to_string(),
-            app,
-        });
-        let row = |screen: &str, label: &str| {
-            let needle = format!("○ {label}");
-            screen
-                .lines()
-                .find(|line| line.contains(&needle))
-                .unwrap()
-                .to_string()
-        };
-        let screen = draw_sessions(&mut sessions, 100, 20);
-        assert!(!row(&screen, "auth").contains('!'), "{screen}");
-
-        let auth = Side::Spinoff("auth".to_string());
-        sessions.conflicts = vec![
-            Conflict {
-                sides: (Side::Origin, auth.clone()),
-                files: vec!["a.txt".to_string(), "b.rs".to_string()],
-            },
-            // A spinoff without a session here still counts for auth, but
-            // a.txt is already counted.
-            Conflict {
-                sides: (auth, Side::Spinoff("docs".to_string())),
-                files: vec!["a.txt".to_string()],
-            },
-        ];
-        let screen = draw_sessions(&mut sessions, 100, 20);
-        assert!(row(&screen, "origin").contains(" !2"), "{screen}");
-        assert!(row(&screen, "auth").contains(" !2"), "{screen}");
-    }
-
-    /// `a.txt` in `dir` with line `line` of [`TEN_LINES`] replaced by `text`.
-    fn set_line(dir: &std::path::Path, line: usize, text: &str) {
-        let changed = TEN_LINES.replace(&format!("{line}\n"), &format!("{text}\n"));
-        std::fs::write(dir.join("a.txt"), changed).unwrap();
-    }
-
-    /// `git <args>` in `dir`, its output, for checks.
-    fn git_output(dir: &std::path::Path, args: &[&str]) -> String {
-        let output = std::process::Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "git {args:?}");
-        String::from_utf8_lossy(&output.stdout).into_owned()
-    }
-
-    /// `/spinoff <args>` in the session on screen, as the event loop runs it.
-    async fn run_spinoff(sessions: &mut crate::sessions::Sessions, args: &str) {
-        sessions.spinoff(args.parse().unwrap()).await;
-    }
-
-    #[tokio::test]
-    async fn spinoff_merge_commits_merges_and_archives() {
-        use crate::sessions::Sessions;
-        let repo = git_repo("merge");
-        let home = std::env::temp_dir().join("cupel-ui-spinoff-merge-home");
-        let _ = std::fs::remove_dir_all(&home);
-        let mut origin = test_app_in(repo.to_str().unwrap());
-        origin.meta.home = Some(home.clone());
-        let mut sessions = Sessions::new(origin);
-        run_spinoff(&mut sessions, "auth").await;
-        // A first prompt in auth, for its transcript. The run itself fails at once
-        // against the empty registry.
-        let auth = &mut sessions.list[1].app;
-        auth.start_run("number line 9");
-        while auth.is_running() {
-            let event = auth.next_event().await;
-            auth.on_event(event).await;
-        }
-        set_line(&repo.join(".cupel/worktrees/auth"), 9, "9 auth");
-
-        // auth is on screen, but merging is the origin's job.
-        run_spinoff(&mut sessions, "merge auth").await;
-        assert!(has_notice(
-            sessions.active(),
-            "run in main, the origin session"
-        ));
-        sessions.active = 0;
-        run_spinoff(&mut sessions, "merge auth").await;
-
-        assert!(has_notice(
-            sessions.active(),
-            "spinoff auth is merged into main"
-        ));
-        assert_eq!(sessions.list.len(), 1, "auth's session is closed");
-        assert!(!repo.join(".cupel/worktrees/auth").exists());
-        let merged = std::fs::read_to_string(repo.join("a.txt")).unwrap();
-        assert_eq!(merged, TEN_LINES.replace("9\n", "9 auth\n"));
-        // auth's leftovers were committed under its first prompt.
-        let subjects = git_output(&repo, &["log", "--format=%s"]);
-        assert!(
-            subjects.contains("spinoff auth: number line 9"),
-            "{subjects}"
-        );
-        // Its transcript is in the origin's archive now.
-        let sessions_dir = cupel_coding_agent::session::sessions_dir(Some(&home), &repo);
-        let archive = sessions_dir.unwrap().join("archive");
-        assert_eq!(std::fs::read_dir(archive).unwrap().count(), 1);
-    }
-
-    #[tokio::test]
-    async fn a_conflicted_merge_goes_to_the_origin_and_ends_with_the_next_merge() {
-        use crate::sessions::Sessions;
-        let repo = git_repo("merge-conflict");
-        let mut sessions = Sessions::new(test_app_in(repo.to_str().unwrap()));
-        run_spinoff(&mut sessions, "auth").await;
-        sessions.active = 0;
-        set_line(&repo.join(".cupel/worktrees/auth"), 5, "5 auth");
-        set_line(&repo, 5, "5 main");
-        git_output(
-            &repo,
-            &["commit", "--quiet", "--all", "--message", "main work"],
-        );
-
-        run_spinoff(&mut sessions, "merge auth").await;
-        assert!(has_notice(
-            sessions.active(),
-            "merging auth stopped at conflicts in a.txt"
-        ));
-        let prompt = sessions
-            .active_mut()
-            .pending_prompt
-            .take()
-            .unwrap_or_default();
-        let head = "Merging spinoff \"auth\" (branch cupel/spinoff/auth) into main stopped";
-        assert!(prompt.starts_with(head), "{prompt}");
-        // The leftovers commit is in the log, auth never had a prompt.
-        assert!(prompt.contains(" spinoff auth: (no prompt)\n"), "{prompt}");
-        assert!(prompt.contains("\n- a.txt\n"), "{prompt}");
-        assert_eq!(sessions.list.len(), 2, "auth stays until the merge is done");
-
-        // Markers left, refused, and no second prompt.
-        run_spinoff(&mut sessions, "merge auth").await;
-        assert!(has_notice(
-            sessions.active(),
-            "conflict markers are left in a.txt"
-        ));
-        assert!(sessions.active().pending_prompt.is_none());
-
-        // The model's resolution, the next merge finishes and cleans up.
-        set_line(&repo, 5, "5 main and auth");
-        run_spinoff(&mut sessions, "merge auth").await;
-        assert!(has_notice(
-            sessions.active(),
-            "spinoff auth is merged into main"
-        ));
-        assert_eq!(sessions.list.len(), 1);
-        assert_eq!(git_output(&repo, &["status", "--porcelain"]), "");
-    }
-
-    #[tokio::test]
-    async fn spinoff_drop_leaves_the_project_as_it_was() {
-        use crate::sessions::Sessions;
-        use cupel_coding_agent::spinoff::{Conflict, Side};
-        let repo = git_repo("drop");
-        let mut sessions = Sessions::new(test_app_in(repo.to_str().unwrap()));
-        run_spinoff(&mut sessions, "auth").await;
-        sessions.active = 0;
-        set_line(&repo.join(".cupel/worktrees/auth"), 9, "9 dropped");
-        let head = git_output(&repo, &["rev-parse", "HEAD"]);
-        // A conflict with auth, as the last check found it.
-        sessions.conflicts = vec![Conflict {
-            sides: (Side::Origin, Side::Spinoff("auth".to_string())),
-            files: vec!["a.txt".to_string()],
-        }];
-
-        run_spinoff(&mut sessions, "drop nope").await;
-        assert!(has_notice(sessions.active(), "no spinoff named nope"));
-        run_spinoff(&mut sessions, "drop auth").await;
-
-        assert_eq!(sessions.list.len(), 1);
-        assert!(!repo.join(".cupel/worktrees/auth").exists());
-        assert_eq!(git_output(&repo, &["rev-parse", "HEAD"]), head);
-        assert_eq!(git_output(&repo, &["status", "--porcelain"]), "");
-        assert_eq!(git_output(&repo, &["branch", "--list", "cupel/*"]), "");
-        assert!(
-            sessions.conflicts.is_empty(),
-            "auth's conflicts went with it"
-        );
-        // The notice names the commit that brings the work back.
-        let notice = sessions
-            .active()
-            .transcript
-            .cells()
-            .iter()
-            .find_map(|cell| match cell {
-                Cell::Notice { text } if text.contains("is dropped") => Some(text.clone()),
-                _ => None,
-            })
-            .unwrap();
-        let words: Vec<&str> = notice.split_whitespace().collect();
-        let at = words.iter().position(|word| *word == "cupel/spinoff/auth");
-        let commit = words[at.unwrap() + 1];
-        let saved = git_output(&repo, &["show", &format!("{commit}:a.txt")]);
-        assert!(saved.contains("9 dropped"), "{saved}");
-    }
-
-    #[tokio::test]
-    async fn merge_and_drop_wait_for_working_agents() {
-        use crate::sessions::Sessions;
-        let repo = git_repo("merge-busy");
-        let mut sessions = Sessions::new(test_app_in(repo.to_str().unwrap()));
-        run_spinoff(&mut sessions, "auth").await;
-        sessions.active = 0;
-        // A run that never ends, `_sink` keeps its channel open.
-        let (events, _sink) = cupel_agent::agent_loop::agent_event_channel();
-        sessions.list[1].app.run_events = Some(events);
-        run_spinoff(&mut sessions, "drop auth").await;
-        assert!(has_notice(sessions.active(), "auth is still working"));
-
-        // The same run, now in the origin.
-        let events = sessions.list[1].app.run_events.take();
-        sessions.list[0].app.run_events = events;
-        run_spinoff(&mut sessions, "merge auth").await;
-        assert!(has_notice(sessions.active(), "main is still working"));
-        assert_eq!(sessions.list.len(), 2, "nothing removed");
-        assert!(repo.join(".cupel/worktrees/auth").is_dir());
-    }
-
     #[cfg(unix)]
     #[tokio::test]
-    async fn spinoff_operations_respect_live_jobs_in_each_checkout() {
+    async fn managed_jobs_block_undo_and_stop_on_reload_or_shutdown() {
         use cupel_coding_agent::bootstrap::{self, Frontend};
         use serde_json::json;
         use tokio_util::sync::CancellationToken;
@@ -7040,245 +6823,28 @@ pub(crate) mod tests {
             result.details.unwrap()["id"].as_str().unwrap().to_string()
         }
 
-        let repo = git_repo("merge-jobs");
-        let mut sessions = Sessions::new(test_app_in(repo.to_str().unwrap()));
-        run_spinoff(&mut sessions, "auth").await;
-        sessions.active = 0;
-        let auth_job = start_job(&sessions.list[1].app).await;
-        let origin_job = start_job(sessions.active()).await;
-        let head = git_output(&repo, &["rev-parse", "HEAD"]);
-        let worktree = repo.join(".cupel/worktrees/auth");
-        set_line(&worktree, 4, "4 auth");
-        let auth_head = git_output(&worktree, &["rev-parse", "HEAD"]);
-
-        run_spinoff(&mut sessions, "drop auth").await;
-        assert!(has_notice(sessions.active(), &auth_job));
-        run_spinoff(&mut sessions, "merge auth").await;
-        assert_eq!(git_output(&worktree, &["rev-parse", "HEAD"]), auth_head);
-
-        let old_jobs = sessions.list[1].app.recorder.jobs();
-        sessions.active = 1;
+        let root =
+            std::env::temp_dir().join(format!("cupel-ui-managed-jobs-{}", std::process::id()));
+        let mut sessions = Sessions::new(test_app_with_home(&root, "cupel-managed-jobs"));
+        let job = start_job(sessions.active()).await;
+        let old_jobs = sessions.active().recorder.jobs();
         run_command(sessions.active_mut(), "/clear");
-        assert!(old_jobs.require_idle().unwrap_err().contains(&auth_job));
+        assert!(old_jobs.require_idle().unwrap_err().contains(&job));
         sessions
             .active_mut()
             .run_undo_command(cupel_coding_agent::undo::UndoCommand::Undo)
             .await;
         assert!(has_notice(sessions.active(), "Cannot /undo: managed jobs"));
-        sessions.reload(crate::app::ReloadTarget::Current).await;
+        sessions = sessions.reload(crate::app::ReloadTarget::Current).await;
         assert!(
             old_jobs.require_idle().is_ok(),
             "reload must await old jobs"
         );
-        sessions.active = 0;
-        run_spinoff(&mut sessions, "merge auth").await;
-        assert!(has_notice(sessions.active(), &origin_job));
-        assert_eq!(git_output(&repo, &["rev-parse", "HEAD"]), head);
-        assert_eq!(git_output(&worktree, &["rev-parse", "HEAD"]), auth_head);
-
-        // An origin job doesn't prevent dropping a different checkout.
-        run_spinoff(&mut sessions, "drop auth").await;
-        assert!(!worktree.exists());
+        let jobs = sessions.active().recorder.jobs();
         start_job(sessions.active()).await;
-        run_spinoff(&mut sessions, "docs").await;
-        assert_eq!(sessions.active, 1);
         sessions.shutdown().await;
-        assert!(sessions.list[0].app.recorder.jobs().require_idle().is_ok());
-    }
-
-    #[tokio::test]
-    async fn inside_a_worktree_spinoff_commands_point_to_the_main_checkout() {
-        use crate::sessions::Sessions;
-        let repo = git_repo("inside");
-        let mut sessions = Sessions::new(test_app_in(repo.to_str().unwrap()));
-        run_spinoff(&mut sessions, "auth").await;
-
-        // cupel started in auth's worktree, or one of its folders.
-        let folder = repo.join(".cupel/worktrees/auth/src");
-        std::fs::create_dir_all(&folder).unwrap();
-        let mut inside = Sessions::new(test_app_in(folder.to_str().unwrap()));
-        for args in ["docs", "", "merge auth", "drop auth"] {
-            run_spinoff(&mut inside, args).await;
-        }
-        let refusal = "cupel runs in spinoff auth's worktree";
-        let refusals = inside
-            .active()
-            .transcript
-            .cells()
-            .iter()
-            .filter(|cell| matches!(cell, Cell::Notice { text } if text.contains(refusal)))
-            .count();
-        assert_eq!(refusals, 4, "every /spinoff command is refused");
-        assert!(!repo.join(".cupel/worktrees/docs").exists());
-        assert!(repo.join(".cupel/worktrees/auth").is_dir());
-    }
-
-    #[tokio::test]
-    async fn a_restart_restores_spinoffs_with_their_history_and_model() {
-        use crate::sessions::Sessions;
-        let repo = git_repo("restore");
-        let home = std::env::temp_dir().join("cupel-ui-spinoff-restore-home");
-        let _ = std::fs::remove_dir_all(&home);
-        let origin = || {
-            let mut origin = test_app_in(repo.to_str().unwrap());
-            origin.meta.home = Some(home.clone());
-            origin.meta.settings = serde_json::from_str(
-                r#"{"model": {"fast": {"provider": "anthropic", "model": "claude-haiku-5-5",
-                    "thinkingLevel": "low"}}}"#,
-            )
-            .unwrap();
-            origin
-        };
-        // The first run, auth, on preset fast, gets one prompt, docs gets none. The
-        // prompt's run fails at once against the empty registry, but it is recorded.
-        let mut first = Sessions::new(origin());
-        run_spinoff(&mut first, "auth fast").await;
-        let auth = &mut first.list[1].app;
-        auth.start_run("number line 9");
-        while auth.is_running() {
-            let event = auth.next_event().await;
-            auth.on_event(event).await;
-        }
-        let auth_id = auth.recorder.session_id().to_string();
-        let auth_history = auth.agent.state().messages.len();
-        run_spinoff(&mut first, "docs").await;
-
-        // The restart.
-        let mut sessions = Sessions::new(origin());
-        sessions.restore().await;
-        assert_eq!(sessions.list.len(), 3);
-        assert_eq!(sessions.list[0].label, "main");
-        assert_eq!(sessions.active, 0, "the origin stays on screen");
-        assert!(has_notice(
-            sessions.active(),
-            "spinoffs from the last run: "
-        ));
-        let app = |label: &str| {
-            let session = sessions.list.iter().find(|session| session.label == label);
-            &session.unwrap().app
-        };
-        let auth = app("auth");
-        assert_eq!(
-            auth.recorder.session_id(),
-            auth_id,
-            "its transcript continues"
-        );
-        assert_eq!(auth.agent.state().messages.len(), auth_history);
-        assert!(has_notice(auth, "resumed session"));
-        // The history replays its last answer, a failure here, so the row shows ✗.
-        assert_eq!(auth.status(), crate::app::Status::Failed);
-        // The model of its last answer, the thinking level of the origin.
-        assert_eq!(auth.agent.state().model.id, "claude-haiku-5-5");
-        let origin_thinking = sessions.list[0].app.agent.state().thinking_level;
-        assert_eq!(auth.agent.state().thinking_level, origin_thinking);
-        assert!(app("docs").agent.state().messages.is_empty());
-    }
-
-    #[tokio::test]
-    async fn restore_keeps_a_single_session_where_there_is_nothing_to_restore() {
-        use crate::sessions::Sessions;
-        let no_repo = std::env::temp_dir().join("cupel-ui-spinoff-no-repo");
-        std::fs::create_dir_all(&no_repo).unwrap();
-        let repo = git_repo("restore-none");
-        for dir in [&no_repo, &repo] {
-            let mut sessions = Sessions::new(test_app_in(dir.to_str().unwrap()));
-            sessions.restore().await;
-            assert_eq!(sessions.list.len(), 1);
-            assert!(sessions.active().transcript.cells().is_empty(), "no notice");
-        }
-
-        // Inside a spinoff's worktree, a notice says why there is only one session.
-        let mut sessions = Sessions::new(test_app_in(repo.to_str().unwrap()));
-        run_spinoff(&mut sessions, "auth").await;
-        let worktree = repo.join(".cupel/worktrees/auth");
-        let mut inside = Sessions::new(test_app_in(worktree.to_str().unwrap()));
-        inside.restore().await;
-        assert_eq!(inside.list.len(), 1);
-        assert!(has_notice(
-            inside.active(),
-            "cupel runs in spinoff auth's worktree"
-        ));
-    }
-
-    #[tokio::test]
-    async fn restore_says_what_it_could_not_bring_back() {
-        use crate::sessions::Sessions;
-        use cupel_coding_agent::session::{TRANSCRIPT_VERSION, TranscriptHeader, sessions_dir};
-        let repo = git_repo("restore-notes");
-        let home = std::env::temp_dir().join("cupel-ui-spinoff-restore-notes-home");
-        let _ = std::fs::remove_dir_all(&home);
-        let mut sessions = Sessions::new(test_app_in(repo.to_str().unwrap()));
-        for name in ["auth", "docs"] {
-            run_spinoff(&mut sessions, name).await;
-        }
-        let transcript = |name: &str| {
-            let worktree = repo.join(".cupel/worktrees").join(name);
-            let dir = sessions_dir(Some(&home), &worktree).unwrap();
-            std::fs::create_dir_all(&dir).unwrap();
-            dir.join("cupel-1.jsonl")
-        };
-        // auth's first answer came from a model the catalog has, its last one from a
-        // model it doesn't have ("mock").
-        let header = TranscriptHeader {
-            version: TRANSCRIPT_VERSION,
-            session_id: "cupel-1".to_string(),
-            cwd: "auth".to_string(),
-            model: "mock".to_string(),
-            started_at: 1,
-        };
-        let mut first = assistant_message("first", cupel_core::types::StopReason::Stop, 0);
-        if let cupel_agent::AgentMessage::Llm(cupel_core::types::Message::Assistant(answer)) =
-            &mut first
-        {
-            answer.provider = cupel_core::types::Provider::from("anthropic");
-            answer.model = "claude-haiku-5-5".to_string();
-        }
-        let last = assistant_message("last", cupel_core::types::StopReason::Stop, 0);
-        let text = format!(
-            "{}\n{}\n{}\n",
-            serde_json::to_string(&header).unwrap(),
-            serde_json::to_string(&first).unwrap(),
-            serde_json::to_string(&last).unwrap()
-        );
-        std::fs::write(transcript("auth"), text).unwrap();
-        // docs's transcript is broken.
-        std::fs::write(transcript("docs"), "{broken").unwrap();
-
-        let mut origin = test_app_in(repo.to_str().unwrap());
-        origin.meta.home = Some(home.clone());
-        let mut restarted = Sessions::new(origin);
-        restarted.restore().await;
-        let app = |label: &str| {
-            let session = restarted.list.iter().find(|session| session.label == label);
-            &session.unwrap().app
-        };
-        let missing = "mock/mock, the model of the last answer, is not available";
-        assert!(has_notice(app("auth"), missing));
-        assert_eq!(app("auth").recorder.session_id(), "cupel-1");
-        assert!(has_notice(app("docs"), "the session starts empty"));
-        assert_ne!(
-            app("docs").recorder.session_id(),
-            "cupel-1",
-            "a new transcript"
-        );
-    }
-
-    #[tokio::test]
-    async fn spinoff_merge_takes_a_commit_message() {
-        use crate::sessions::Sessions;
-        let repo = git_repo("merge-message");
-        let mut sessions = Sessions::new(test_app_in(repo.to_str().unwrap()));
-        run_spinoff(&mut sessions, "auth").await;
-        sessions.active = 0;
-        set_line(&repo.join(".cupel/worktrees/auth"), 9, "9 auth");
-
-        run_spinoff(&mut sessions, r#"merge auth "Add line nine""#).await;
-        assert!(has_notice(
-            sessions.active(),
-            "spinoff auth is merged into main"
-        ));
-        let subject = git_output(&repo, &["log", "-1", "--format=%s"]);
-        assert_eq!(subject, "Add line nine\n");
+        assert!(jobs.require_idle().is_ok());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn press(app: &mut App, code: KeyCode) {
@@ -7415,21 +6981,6 @@ pub(crate) mod tests {
             assert!(app.steering.is_empty());
             assert!(app.queued.is_empty());
         }
-    }
-
-    #[test]
-    fn a_background_question_marks_its_session_in_the_sidebar() {
-        use crate::sessions::{Session, Sessions};
-        let mut sessions = Sessions::new(test_app());
-        let mut app = test_app();
-        let _answer = open_question(&mut app);
-        sessions.list.push(Session {
-            label: "auth".to_string(),
-            app,
-        });
-        let screen = draw_sessions(&mut sessions, 100, 30);
-        assert!(screen.contains("? auth"), "{screen}");
-        assert!(!screen.contains("Where should presets live?"), "{screen}");
     }
 
     #[test]
@@ -7684,7 +7235,6 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn reloaded_sessions_listen_for_questions() {
         use crate::app::ReloadTarget;
-        // In place keeps the session, New opens one, like /spinoff does.
         for (name, target) in [
             ("current", ReloadTarget::Current),
             ("new", ReloadTarget::New),

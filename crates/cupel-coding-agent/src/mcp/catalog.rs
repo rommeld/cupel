@@ -1,0 +1,278 @@
+use std::fmt::Write as _;
+
+use serde::Serialize;
+use serde_json::Value;
+use sha2::{Digest as _, Sha256};
+
+use crate::mcp::dispatch::WireValidators;
+use crate::mcp::http::WireTool;
+
+pub(crate) const MAX_QUERY_BYTES: usize = 256;
+const MAX_MATCHES: usize = 6;
+const MAX_PYTHON_BYTES: usize = 12 * 1024;
+const MAX_DECLARATION_BYTES: usize = 4 * 1024;
+const MAX_TYPE_DEPTH: usize = 6;
+const MAX_TYPE_NODES: usize = 48;
+pub(super) const PYTHON_HEADER: &str = "from typing import NotRequired, TypedDict, TypeAlias, Union\n\n\
+    JsonValue: TypeAlias = Union[None, bool, int, float, str, list[\"JsonValue\"], dict[str, \"JsonValue\"]]\n\
+    McpBlock = TypedDict(\"McpBlock\", {\"type\": str, \"handle\": str, \"text\": NotRequired[str]})\n";
+
+pub(super) struct CatalogTool {
+    wire: WireTool,
+    python_name: String,
+    declaration: String,
+    validators: Option<WireValidators>,
+}
+
+impl CatalogTool {
+    pub(super) fn wire(&self) -> &WireTool {
+        &self.wire
+    }
+
+    pub(super) fn alias(&self) -> &str {
+        &self.python_name
+    }
+
+    pub(super) fn declaration(&self) -> &str {
+        &self.declaration
+    }
+
+    pub(super) fn validators(&self) -> Option<&WireValidators> {
+        self.validators.as_ref()
+    }
+
+    pub(super) fn new(wire: WireTool, server: &str, validators: Option<WireValidators>) -> Self {
+        let python_name = python_alias(server, &wire.name);
+        let declaration = declaration(&python_name, &wire);
+        Self {
+            wire,
+            python_name,
+            declaration,
+            validators,
+        }
+    }
+}
+
+fn python_alias(server: &str, wire_name: &str) -> String {
+    let mut alias = format!(
+        "{}_{}__",
+        identifier_part(server),
+        identifier_part(wire_name)
+    );
+    if !alias.starts_with(|ch: char| ch.is_ascii_alphabetic()) {
+        alias.insert_str(0, "mcp");
+    }
+
+    let mut identity = Sha256::new();
+    identity.update(server.len().to_string().as_bytes());
+    identity.update(b":");
+    identity.update(server.as_bytes());
+    identity.update(wire_name.as_bytes());
+    for byte in identity.finalize() {
+        let _ = write!(alias, "{byte:02x}");
+    }
+    alias
+}
+
+fn identifier_part(name: &str) -> String {
+    let mut part: String = name
+        .chars()
+        .take(48)
+        .map(|ch| match ch {
+            'A'..='Z' => ch.to_ascii_lowercase(),
+            'a'..='z' | '0'..='9' => ch,
+            _ => '_',
+        })
+        .collect();
+    if part.is_empty() {
+        part.push('_');
+    }
+    part
+}
+
+#[derive(Serialize)]
+struct Match<'tool> {
+    server: &'tool str,
+    server_label: String,
+    name: &'tool str,
+    description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revision: Option<&'tool str>,
+}
+
+#[derive(Serialize)]
+pub(super) struct Description<'tool> {
+    tools: Vec<Match<'tool>>,
+    python: String,
+    truncated: bool,
+}
+
+pub(super) fn describe<'tool>(
+    tools: impl Iterator<Item = (&'tool str, &'tool CatalogTool, Option<&'tool str>)>,
+    query: &str,
+) -> Description<'tool> {
+    let query = query.to_lowercase();
+    let words: Vec<&str> = query.split_whitespace().collect();
+    let mut result = Description {
+        tools: Vec::new(),
+        python: String::new(),
+        truncated: false,
+    };
+    for (server, tool, revision) in tools {
+        let description = bounded_label(tool.wire.description.as_deref().unwrap_or_default(), 256);
+        let haystack = format!(
+            "{server} {} {} {description}",
+            tool.python_name, tool.wire.name
+        )
+        .to_lowercase();
+        if !words.iter().all(|word| haystack.contains(*word)) {
+            continue;
+        }
+        if result.tools.len() == MAX_MATCHES
+            || result.python.len() + tool.declaration.len() + PYTHON_HEADER.len() > MAX_PYTHON_BYTES
+        {
+            result.truncated = true;
+            break;
+        }
+        if result.python.is_empty() {
+            result.python.push_str(PYTHON_HEADER);
+        }
+        result.python.push_str(&tool.declaration);
+        result.tools.push(Match {
+            server,
+            server_label: bounded_label(server, 96),
+            name: &tool.python_name,
+            description,
+            revision,
+        });
+    }
+    result
+}
+
+fn bounded_label(text: &str, limit: usize) -> String {
+    text.chars()
+        .take(limit)
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect()
+}
+
+fn declaration(name: &str, tool: &WireTool) -> String {
+    let mut types = PythonTypes {
+        prefix: format!("Mcp_{name}"),
+        definitions: String::new(),
+        remaining: MAX_TYPE_NODES,
+    };
+    let args = types.schema_type(&tool.input_schema, &tool.input_schema, 0);
+    let data = tool.output_schema.as_ref().map_or_else(
+        || "JsonValue".to_owned(),
+        |schema| types.schema_type(schema, schema, 0),
+    );
+    let result = result_declaration(name, &args, &data, &types.definitions);
+    if result.len() > MAX_DECLARATION_BYTES {
+        result_declaration(name, "dict[str, JsonValue]", "JsonValue", "")
+    } else {
+        result
+    }
+}
+
+fn result_declaration(name: &str, args: &str, data: &str, definitions: &str) -> String {
+    let result = format!("Mcp_{name}_Result");
+    format!(
+        "\n{definitions}{result} = TypedDict(\"{result}\", {{\"data\": NotRequired[{data}], \
+        \"blocks\": list[McpBlock]}})\ndef {name}(args: {args}) -> {result}: ...\n"
+    )
+}
+
+struct PythonTypes {
+    prefix: String,
+    definitions: String,
+    remaining: usize,
+}
+
+impl PythonTypes {
+    fn schema_type(&mut self, schema: &Value, root: &Value, depth: usize) -> String {
+        if depth == MAX_TYPE_DEPTH || self.remaining == 0 {
+            return "JsonValue".to_owned();
+        }
+        self.remaining -= 1;
+        if let Some(reference) = schema["$ref"].as_str() {
+            return reference
+                .strip_prefix('#')
+                .filter(|pointer| pointer.starts_with('/'))
+                .and_then(|pointer| root.pointer(pointer))
+                .map_or_else(
+                    || "JsonValue".to_owned(),
+                    |target| self.schema_type(target, root, depth + 1),
+                );
+        }
+        match &schema["type"] {
+            Value::String(kind) => self.kind(kind, schema, root, depth),
+            Value::Array(kinds) if (2..=4).contains(&kinds.len()) => {
+                let kinds = kinds
+                    .iter()
+                    .map(|kind| self.kind(kind.as_str().unwrap_or_default(), schema, root, depth));
+                let types: Vec<String> = kinds.collect();
+                types.join(" | ")
+            }
+            _ => "JsonValue".to_owned(),
+        }
+    }
+
+    fn kind(&mut self, kind: &str, schema: &Value, root: &Value, depth: usize) -> String {
+        let primitive = match kind {
+            "null" => "None",
+            "boolean" => "bool",
+            "integer" => "int",
+            "number" => "float | int",
+            "string" => "str",
+            "array" => {
+                return format!(
+                    "list[{}]",
+                    self.schema_type(&schema["items"], root, depth + 1)
+                );
+            }
+            "object" => return self.object_type(schema, root, depth),
+            _ => "JsonValue",
+        };
+        primitive.to_owned()
+    }
+
+    fn object_type(&mut self, schema: &Value, root: &Value, depth: usize) -> String {
+        if schema["additionalProperties"] != false
+            || schema.get("patternProperties").is_some_and(|patterns| {
+                patterns
+                    .as_object()
+                    .is_none_or(|entries| !entries.is_empty())
+            })
+        {
+            return "dict[str, JsonValue]".to_owned();
+        }
+        let Some(properties) = schema["properties"].as_object() else {
+            return "dict[str, JsonValue]".to_owned();
+        };
+        if properties.len() > self.remaining || properties.keys().any(|key| key.len() > 128) {
+            return "dict[str, JsonValue]".to_owned();
+        }
+        let required = schema["required"].as_array();
+        let mut fields = String::new();
+        for (key, field) in properties {
+            let field_type = self.schema_type(field, root, depth + 1);
+            let quoted_key = Value::String(key.clone());
+            if required.is_some_and(|keys| keys.iter().any(|entry| entry == key)) {
+                let _ = write!(fields, "{quoted_key}: {field_type}, ");
+            } else {
+                let _ = write!(fields, "{quoted_key}: NotRequired[{field_type}], ");
+            }
+        }
+        let alias = format!(
+            "{}_Type{}",
+            self.prefix,
+            self.definitions.lines().count() + 1
+        );
+        let _ = writeln!(
+            self.definitions,
+            "{alias} = TypedDict(\"{alias}\", {{{fields}}})"
+        );
+        alias
+    }
+}

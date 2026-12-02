@@ -42,7 +42,10 @@ impl InstructionCache {
             skills: HashMap::new(),
         };
         for skill in skills {
-            let alias = PathBuf::from(&skill.path);
+            let Some(declared_path) = skill.local_path() else {
+                continue;
+            };
+            let alias = PathBuf::from(declared_path);
             if let Ok(path) = fs::canonicalize(&alias) {
                 cache.aliases.insert(alias, path.clone());
                 cache.skills.insert(path, skill.clone());
@@ -92,7 +95,10 @@ impl InstructionCache {
         }
         let Some(skill) = skill else { return Ok(None) };
         let name = skill.name.clone();
-        let declared_path = PathBuf::from(&skill.path);
+        let Some(declared_path) = skill.local_path() else {
+            return Ok(None);
+        };
+        let declared_path = PathBuf::from(declared_path);
         let content: Arc<str> = tokio::fs::read_to_string(path).await?.into();
         let warnings = self.load_guides(&declared_path, &content).await;
         self.files.insert(path.to_path_buf(), Arc::clone(&content));

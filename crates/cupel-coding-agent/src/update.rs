@@ -7,9 +7,8 @@
 //! `0.10.0` is newer than `0.9.0`, and the first beta of `0.30.0` comes before `0.30.0`.
 //!
 //! [`install`] downloads the archive for this platform and the release's
-//! `sha256sums.txt`, compares the checksum, and renames the new binary over the old
-//! one. It replaces only a binary that install.sh put in place (its [`INSTALL_MARKER`]
-//! sits next to it); other installations belong to whoever put them there.
+//! `sha256sums.txt`, compares the checksum, and installs the bundle. It updates only
+//! an installation with the [`INSTALL_MARKER`] that install.sh writes.
 //!
 //! Nothing here knows about the terminal. The TUI decides when to ask and what to
 //! show.
@@ -249,9 +248,7 @@ pub async fn install(
     notify(format!("downloading cupel {} ({name})...", release.version));
     let listed = download(client, checksums).await?;
     let listed = String::from_utf8_lossy(&listed);
-    let expected = listed_checksum(&listed, name).ok_or_else(|| {
-        UpdateError::BadRelease(format!("{CHECKSUMS} lists no checksum for {name}"))
-    })?;
+    let expected = listed_checksum(&listed, name)?;
     let bytes = download(client, archive).await?;
     let actual = sha256_hex(&bytes);
     if !actual.eq_ignore_ascii_case(expected) {
@@ -265,7 +262,7 @@ pub async fn install(
         "checksum verified - installing cupel {}...",
         release.version
     ));
-    // `replace` runs `tar` and waits for the disk. Blocking work like that belongs on
+    // `replace` unpacks the archive and waits for the disk. Blocking work belongs on
     // tokio's blocking threads, where it can't stall the async ones.
     let target = binary.to_path_buf();
     tokio::task::spawn_blocking(move || replace(&target, &bytes))
@@ -290,14 +287,29 @@ async fn download(client: &reqwest::Client, asset: &Asset) -> Result<Vec<u8>, Up
     Ok(bytes.to_vec())
 }
 
-/// The checksum that `listed` (a `sha256sums.txt`) gives for the file `name`.
-fn listed_checksum<'a>(listed: &'a str, name: &str) -> Option<&'a str> {
-    listed.lines().find_map(|line| {
-        // sha256sum writes `<hash> <name>`, or `<hash> *<name>` in binary mode.
-        let (hash, file) = line.split_once(' ')?;
-        let file = file.trim_start().trim_start_matches('*');
-        (file == name).then_some(hash)
-    })
+/// The unique SHA-256 digest for `name` in sha256sum's text or binary format.
+fn listed_checksum<'a>(listed: &'a str, name: &str) -> Result<&'a str, UpdateError> {
+    let mut matching = listed.split('\n').filter_map(|line| {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let prefix = line.strip_suffix(name)?;
+        prefix
+            .strip_suffix("  ")
+            .or_else(|| prefix.strip_suffix(" *"))
+    });
+    let digest = matching.next().ok_or_else(|| {
+        UpdateError::BadRelease(format!("{CHECKSUMS} lists no checksum for {name}"))
+    })?;
+    if matching.next().is_some() {
+        return Err(UpdateError::BadRelease(format!(
+            "{CHECKSUMS} lists more than one checksum for {name}"
+        )));
+    }
+    if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(UpdateError::BadRelease(format!(
+            "{CHECKSUMS} lists an invalid SHA-256 digest for {name}"
+        )));
+    }
+    Ok(digest)
 }
 
 /// The SHA 256 of `bytes` as lowercase hex, the way sha256sum prints it.
@@ -313,44 +325,31 @@ fn sha256_hex(bytes: &[u8]) -> String {
         })
 }
 
-/// Put the `cupel` inside `archive` (a release's .tar.gz) in place of `binary`.
+/// Install an already verified release archive next to `binary`.
 ///
-/// The new file is unpacked into a directory next to `binary` and then renamed over
-/// it. A rename inside one file system is atomic, whoever starts cupel gets the old
-/// file or the new one, never half of one, and every failure before the rename
-/// leaves the old binary as it was. A running process keeps the file it started
-/// from (the old file lives on until the process ends), so replacing the binary of
-/// this very process is safe.
+/// # Errors
+/// Returns an error if staging, unpacking, or replacing any executable fails.
 pub fn replace(binary: &Path, archive: &[u8]) -> Result<(), UpdateError> {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let dir = binary
         .parent()
         .ok_or_else(|| UpdateError::Install(format!("{} has no directory", binary.display())))?;
     let staging = Staging::create(dir)?;
     let packed = staging.0.join("cupel.tar.gz");
     std::fs::write(&packed, archive).map_err(|error| install_error(&packed, &error))?;
-    // `tar` comes with macOS and Linux, and install.sh relies on it too. Only the
-    // member `cupel` comes out, README.md and LICENSE stay in the archive.
-    let output = std::process::Command::new("tar")
-        .arg("-xzf")
+    let output = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(include_str!("../../../install.sh"))
+        .arg("install.sh")
+        .arg("--install-verified-archive")
         .arg(&packed)
-        .arg("-C")
-        .arg(&staging.0)
-        .arg("cupel")
+        .arg(binary)
         .output()
-        .map_err(|error| UpdateError::Install(format!("cannot run tar: {error}")))?;
+        .map_err(|error| UpdateError::Install(format!("cannot run the installer: {error}")))?;
     if !output.status.success() {
         let reason = String::from_utf8_lossy(&output.stderr);
-        return Err(UpdateError::Install(format!(
-            "tar cannot unpack the archive: {}",
-            reason.trim()
-        )));
+        return Err(UpdateError::Install(reason.trim().to_owned()));
     }
-    let unpacked = staging.0.join("cupel");
-    std::fs::set_permissions(&unpacked, std::fs::Permissions::from_mode(0o755))
-        .map_err(|error| install_error(&unpacked, &error))?;
-    std::fs::rename(&unpacked, binary).map_err(|error| install_error(binary, &error))
+    Ok(())
 }
 
 /// A scratch directory next to the binary. `Drop` removes it however `replace`
@@ -359,17 +358,22 @@ struct Staging(PathBuf);
 
 impl Staging {
     fn create(dir: &Path) -> Result<Self, UpdateError> {
-        // Hidden, and named after this process, so two cupels never share one.
-        let path = dir.join(format!(".cupel-update-{}", std::process::id()));
-        // A crash can leave one behind, and process ids are reused.
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).map_err(|error| {
-            UpdateError::Install(format!(
-                "cannot write to {}: {error} - /update never uses sudo; reinstall with \
-                install.sh as the user who owns that directory",
-                dir.display()
-            ))
+        use std::os::unix::fs::DirBuilderExt as _;
+
+        let nonce = getrandom::u64().map_err(|error| {
+            UpdateError::Install(format!("cannot choose a staging directory name: {error}"))
         })?;
+        let path = dir.join(format!(".cupel-update-{nonce:016x}"));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .map_err(|error| {
+                UpdateError::Install(format!(
+                    "cannot write to {}: {error} - /update never uses sudo; reinstall with \
+                install.sh as the user who owns that directory",
+                    dir.display()
+                ))
+            })?;
         Ok(Self(path))
     }
 }
@@ -584,16 +588,28 @@ mod tests {
     /// A release archive packed like release.yml packs it, with a `cupel` that is a
     /// script printing `text`.
     fn archive(name: &str, text: &str) -> Vec<u8> {
+        let script = format!("#!/bin/sh\necho {text}\n");
+        archive_members(name, &[("cupel", &script), ("README.md", "read me")])
+    }
+
+    fn archive_members(name: &str, members: &[(&str, &str)]) -> Vec<u8> {
+        use std::os::unix::fs::PermissionsExt as _;
+
         let dir = temp_dir(&format!("{name}-archive"));
-        std::fs::write(dir.join("cupel"), format!("#!/bin/sh\necho {text}\n")).unwrap();
-        std::fs::write(dir.join("README.md"), "read me").unwrap();
+        for &(name, content) in members {
+            let member = dir.join(name);
+            std::fs::write(&member, content).unwrap();
+            if matches!(name, "cupel" | "cupel-acp") || name.starts_with("cupel-monty-") {
+                std::fs::set_permissions(member, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
         let packed = dir.join("packed.tar.gz");
         let status = std::process::Command::new("tar")
             .arg("-czf")
             .arg(&packed)
             .arg("-C")
             .arg(&dir)
-            .args(["cupel", "README.md"])
+            .args(members.iter().map(|(name, _)| name))
             .status()
             .unwrap();
         assert!(status.success());
@@ -609,13 +625,17 @@ mod tests {
         binary
     }
 
-    /// Whatever `replace` leaves in the binary's directory besides the binary and
-    /// the marker.
+    /// Whatever `replace` leaves besides the binary, marker, and stable lock file.
     fn leftovers(binary: &Path) -> Vec<String> {
         std::fs::read_dir(binary.parent().unwrap())
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|name| name != "cupel" && name != INSTALL_MARKER)
+            .filter(|name| {
+                !matches!(
+                    name.as_str(),
+                    "cupel" | INSTALL_MARKER | ".cupel-install.lock"
+                )
+            })
             .collect()
     }
 
@@ -634,15 +654,23 @@ mod tests {
 
     #[test]
     fn checksums_are_read_the_way_sha256sum_writes_them() {
-        let listed = "aaa  cupel-linux-x86_64.tar.gz.sig\n\
-            bbb  cupel-linux-x86_64.tar.gz\n\
-            ccc *cupel-macos-universal.tar.gz\n";
+        let linux = "b".repeat(64);
+        let macos = "C".repeat(64);
+        let listed = format!(
+            "aaa  cupel-linux-x86_64.tar.gz.sig\n\
+            {linux}  cupel-linux-x86_64.tar.gz\n\
+            {macos} *cupel-macos-universal.tar.gz\r\n"
+        );
         // The whole name must match, not a part of it.
-        let found = listed_checksum(listed, "cupel-linux-x86_64.tar.gz");
-        assert_eq!(found, Some("bbb"));
-        let found = listed_checksum(listed, "cupel-macos-universal.tar.gz");
-        assert_eq!(found, Some("ccc"));
-        assert_eq!(listed_checksum(listed, "cupel-linux-aarch64.tar.gz"), None);
+        assert_eq!(
+            listed_checksum(&listed, "cupel-linux-x86_64.tar.gz").unwrap(),
+            linux
+        );
+        assert_eq!(
+            listed_checksum(&listed, "cupel-macos-universal.tar.gz").unwrap(),
+            macos
+        );
+        assert!(listed_checksum(&listed, "cupel-linux-aarch64.tar.gz").is_err());
         // The SHA 256 of "abc" from FIPS 180 2.
         assert_eq!(
             sha256_hex(b"abc"),
@@ -737,10 +765,25 @@ mod tests {
 
     #[tokio::test]
     async fn install_puts_a_newer_release_in_place() {
-        let packed = archive("install", "new");
+        let worker = "cupel-monty-2.9.4";
+        let worker_script = "#!/bin/sh\necho 'monty-runtime 2.9.4'\n";
+        let packed = archive_members(
+            "install",
+            &[
+                ("cupel", "new"),
+                ("cupel-acp", "new acp"),
+                ("cupel-bundle", "v1 2.9.4\n"),
+                ("LICENSE-monty", "license"),
+                (worker, worker_script),
+            ],
+        );
         let checksum = sha256_hex(&packed);
         let base = release_server("v0.30.0", packed, &checksum).await;
         let binary = installed("install");
+        std::fs::write(binary.with_file_name("cupel-acp"), "old acp").unwrap();
+        let previous_worker =
+            binary.with_file_name(format!("cupel-monty-{}", monty_types::MONTY_VERSION));
+        std::fs::write(&previous_worker, "old worker").unwrap();
         let notes = std::sync::Mutex::new(Vec::new());
         let outcome = install(
             &test_client(),
@@ -758,7 +801,19 @@ mod tests {
                 binary: binary.clone(),
             }
         );
-        assert!(std::fs::read_to_string(&binary).unwrap().contains("new"));
+        assert_eq!(std::fs::read_to_string(&binary).unwrap(), "new");
+        assert_eq!(
+            std::fs::read_to_string(binary.with_file_name("cupel-acp")).unwrap(),
+            "new acp"
+        );
+        assert_eq!(
+            std::fs::read_to_string(binary.with_file_name(worker)).unwrap(),
+            worker_script
+        );
+        assert_eq!(
+            std::fs::read_to_string(previous_worker).unwrap(),
+            "old worker"
+        );
         let notes = notes.into_inner().unwrap();
         let name = archive_name(std::env::consts::OS, std::env::consts::ARCH).unwrap();
         assert_eq!(
@@ -802,40 +857,64 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn install_refuses_a_missing_checksum_before_downloading_the_archive() {
+    async fn install_refuses_bad_checksum_lists_before_downloading_the_archive() {
         let name = archive_name(std::env::consts::OS, std::env::consts::ARCH).unwrap();
-        // No archive route, trying to download it would give a Network error.
-        let base = serve(|base| {
-            vec![
-                (
-                    "/latest".to_string(),
-                    200,
-                    release_json(base, "v0.30.0", &[name, CHECKSUMS]),
-                ),
-                (
-                    format!("/download/{CHECKSUMS}"),
-                    200,
-                    b"abc  some-other-file.tar.gz\n".to_vec(),
-                ),
-            ]
-        })
-        .await;
         let binary = installed("missing-checksum");
-        let result = install(
-            &test_client(),
-            &format!("{base}/latest"),
-            &binary,
-            &version("0.29.3"),
-            drop,
-        )
-        .await;
-        assert!(
-            matches!(&result, Err(UpdateError::BadRelease(message))
-                if message == &format!("{CHECKSUMS} lists no checksum for {name}")),
-            "{result:?}"
-        );
-        assert_eq!(std::fs::read_to_string(&binary).unwrap(), "old");
-        assert!(leftovers(&binary).is_empty(), "{:?}", leftovers(&binary));
+        let digest = "a".repeat(64);
+        let other_digest = "b".repeat(64);
+        let invalid_digest = "g".repeat(64);
+        let valid = format!("{digest}  {name}\n");
+        let cases = [
+            ("abc  some-other-file.tar.gz\n".to_owned(), "no checksum"),
+            (
+                format!("{valid}{digest} *{name}\n"),
+                "more than one checksum",
+            ),
+            (
+                format!("{valid}{other_digest}  {name}\n"),
+                "more than one checksum",
+            ),
+            (format!("{valid}abc  {name}\n"), "more than one checksum"),
+            (
+                format!("{invalid_digest}  {name}\n"),
+                "invalid SHA-256 digest",
+            ),
+            (format!("abc *{name}\n"), "invalid SHA-256 digest"),
+            (format!("{digest} {name}\n"), "no checksum"),
+        ];
+        for (listed, reason) in cases {
+            // No archive route, trying to download it would give a Network error.
+            let base = serve(|base| {
+                vec![
+                    (
+                        "/latest".to_string(),
+                        200,
+                        release_json(base, "v0.30.0", &[name, CHECKSUMS]),
+                    ),
+                    (
+                        format!("/download/{CHECKSUMS}"),
+                        200,
+                        listed.clone().into_bytes(),
+                    ),
+                ]
+            })
+            .await;
+            let result = install(
+                &test_client(),
+                &format!("{base}/latest"),
+                &binary,
+                &version("0.29.3"),
+                drop,
+            )
+            .await;
+            assert!(
+                matches!(&result, Err(UpdateError::BadRelease(message))
+                    if message.contains(reason) && message.ends_with(name)),
+                "checksum list {listed:?} should report {reason:?}: {result:?}"
+            );
+            assert_eq!(std::fs::read_to_string(&binary).unwrap(), "old");
+            assert!(leftovers(&binary).is_empty(), "{:?}", leftovers(&binary));
+        }
     }
 
     #[tokio::test]

@@ -16,7 +16,6 @@
 use std::path::{Path, PathBuf};
 
 use crate::resources::split_frontmatter;
-use crate::spinoff::{SpinoffError, SpinoffName};
 
 /// Split a command's argument string bash style, whitespace separates,
 /// single or double quotes group.
@@ -258,6 +257,14 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         description: "Undo the latest edited turn's patch edits, refusing newer file changes",
     },
     BuiltinCommand {
+        name: "mcp-export",
+        description: "Save a selected MCP artifact: /mcp-export <id> <path>",
+    },
+    BuiltinCommand {
+        name: "plugin",
+        description: "Manage MCP selection and defaults",
+    },
+    BuiltinCommand {
         name: "model",
         description: "Switch model: /model <id> (no argument lists them)",
     },
@@ -286,10 +293,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         description: "Switch the color theme: /themes <id> (no argument lists them)",
     },
     BuiltinCommand {
-        name: "spinoff",
-        description: "Parallel sessions in git worktrees: /spinoff <name> [preset] starts one, /spinoff merge <name> [message] or /spinoff drop <name> ends one, no argument lists them",
-    },
-    BuiltinCommand {
         name: "sessions",
         description: "List or search saved sessions by their opening prompt: /sessions [search]",
     },
@@ -314,72 +317,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         description: "Quit cupel (alias for /quit)",
     },
 ];
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SpinoffCommand {
-    List,
-    Create {
-        name: SpinoffName,
-        preset: Option<String>,
-    },
-    Merge {
-        name: String,
-        message: Option<String>,
-    },
-    Drop {
-        name: String,
-    },
-}
-
-impl core::str::FromStr for SpinoffCommand {
-    type Err = SpinoffError;
-
-    fn from_str(args: &str) -> Result<Self, Self::Err> {
-        let words: Vec<&str> = args.split_whitespace().collect();
-        match words.as_slice() {
-            [] => Ok(Self::List),
-            ["merge", name, ..] => Ok(Self::Merge {
-                name: (*name).to_string(),
-                message: merge_message(args),
-            }),
-            ["drop", name] => Ok(Self::Drop {
-                name: (*name).to_string(),
-            }),
-            [name] if !matches!(*name, "merge" | "drop") => Ok(Self::Create {
-                name: name.parse()?,
-                preset: None,
-            }),
-            [name, preset] => Ok(Self::Create {
-                name: name.parse()?,
-                preset: Some((*preset).to_string()),
-            }),
-            _ => Err(SpinoffError::Blocked(
-                "usage: /spinoff <name> [preset], /spinoff merge <name> [message], \
-                    /spinoff drop <name> (no argument lists the spinoffs)"
-                    .to_string(),
-            )),
-        }
-    }
-}
-
-/// The commit message of `merge <name> <message>`, the rest of the lines as typed,
-/// without one pair of surrounding quotes. `None` when thre is none.
-fn merge_message(args: &str) -> Option<String> {
-    let (_merge, rest) = args.trim().split_once(char::is_whitespace)?;
-    let (_name, message) = rest.trim_start().split_once(char::is_whitespace)?;
-    let message = unquote(message.trim());
-    (!message.is_empty()).then(|| message.to_string())
-}
-
-/// `text` without one pair of surrounding quotes, `"…"` or `'…'`.
-fn unquote(text: &str) -> &str {
-    for quote in ['"', '\''] {
-        if let Some(inner) = text.strip_prefix(quote).and_then(|t| t.strip_suffix(quote)) {
-            return inner;
-        }
-    }
-    text
-}
 
 #[cfg(test)]
 mod tests {
@@ -470,67 +407,5 @@ mod tests {
         assert_eq!(expanded, "Project review of src/main.rs quickly.");
         assert!(expand_prompt_template("/unknown", &templates).is_none());
         assert!(expand_prompt_template("no slash", &templates).is_none());
-    }
-
-    #[test]
-    fn spinoff_arguments_parse_into_commands() {
-        assert_eq!("".parse::<SpinoffCommand>().unwrap(), SpinoffCommand::List);
-        let auth: SpinoffName = "auth".parse().unwrap();
-        let plain = SpinoffCommand::Create {
-            name: auth.clone(),
-            preset: None,
-        };
-        assert_eq!("auth".parse::<SpinoffCommand>().unwrap(), plain);
-        let with_preset = SpinoffCommand::Create {
-            name: auth,
-            preset: Some("fast".to_string()),
-        };
-        assert_eq!(
-            " auth  fast ".parse::<SpinoffCommand>().unwrap(),
-            with_preset
-        );
-        // The name rules come from SpinoffName, a third word is a usage error.
-        let bad_name = "Auth".parse::<SpinoffCommand>();
-        assert!(matches!(bad_name, Err(SpinoffError::Blocked(_))));
-        let error = "auth fast extra".parse::<SpinoffCommand>().unwrap_err();
-        assert!(error.to_string().starts_with("usage: /spinoff"));
-    }
-
-    #[test]
-    fn spinoff_merge_and_drop_take_a_name() {
-        let merge = SpinoffCommand::Merge {
-            name: "auth".to_string(),
-            message: None,
-        };
-        assert_eq!("merge auth".parse::<SpinoffCommand>().unwrap(), merge);
-        let drop = SpinoffCommand::Drop {
-            name: "auth".to_string(),
-        };
-        assert_eq!(" drop  auth ".parse::<SpinoffCommand>().unwrap(), drop);
-        // Without a name they are usage errors, not spinoffs named merge or drop.
-        for args in ["merge", "drop", "drop auth now"] {
-            let error = args.parse::<SpinoffCommand>().unwrap_err();
-            assert!(error.to_string().starts_with("usage: /spinoff"), "{args}");
-        }
-    }
-
-    #[test]
-    fn a_merge_message_is_the_rest_of_the_line() {
-        let message = |args: &str| match args.parse::<SpinoffCommand>().unwrap() {
-            SpinoffCommand::Merge { message, .. } => message,
-            other => panic!("expected Merge, got {other:?}"),
-        };
-        assert_eq!(message("merge auth"), None);
-        let spaced = message("merge  auth  Fix the  login flow ");
-        assert_eq!(spaced.as_deref(), Some("Fix the  login flow"));
-        let quoted = message(r#"merge auth "Fix the login flow""#);
-        assert_eq!(quoted.as_deref(), Some("Fix the login flow"));
-        let single = message("merge auth 'Fix the login flow'");
-        assert_eq!(single.as_deref(), Some("Fix the login flow"));
-        assert_eq!(
-            message(r#"merge auth """#),
-            None,
-            "empty quotes, no message"
-        );
     }
 }

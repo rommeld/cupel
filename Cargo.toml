@@ -34,6 +34,9 @@ grep-matcher = "0.1"
 grep-regex = "0.1"
 grep-searcher = "0.1"
 ignore = "0.4"
+jsonschema = { version = "0.63", default-features = false }
+monty-pool = "=1.7.0"
+monty-types = "=1.7.0"
 percent-encoding = "2"
 pulldown-cmark = { version = "0.13", default-features = false }
 ratatui = "0.30.2"
@@ -46,6 +49,7 @@ similar = "3"
 thiserror = "2"
 tokio = { version = "1.53.3", features = ["full"] }
 tokio-util = "0.7"
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unicode-normalization = "0.1"

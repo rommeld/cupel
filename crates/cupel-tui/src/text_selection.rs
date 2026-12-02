@@ -129,7 +129,6 @@ impl TextSelection {
 mod tests {
     use super::{Point, TextSelection};
     use crate::app::App;
-    use crate::sessions::{Session, Sessions};
     use crate::theme::CUPEL;
     use crate::transcript::Cell;
     use crate::ui::tests::test_app;
@@ -327,7 +326,7 @@ mod tests {
     }
 
     #[test]
-    fn focus_resize_toggle_and_session_switch_do_not_leave_a_live_drag() {
+    fn focus_resize_and_toggle_do_not_leave_a_live_drag() {
         for event in [Event::FocusLost, Event::Resize(60, 24)] {
             let mut app = short_selection();
             app.on_terminal_event(event);
@@ -340,18 +339,5 @@ mod tests {
         let mut app = short_selection();
         app.apply_mouse_toggle();
         assert!(app.text_selection.is_none());
-
-        let mut sessions = Sessions::new(short_selection());
-        sessions.list.push(Session {
-            label: "second".into(),
-            app: test_app(),
-        });
-        for code in ['n', 'p'] {
-            sessions.on_terminal_event(Event::Key(KeyEvent::new(
-                KeyCode::Char(code),
-                KeyModifiers::CONTROL,
-            )));
-        }
-        assert!(!sessions.active().text_selection.as_ref().unwrap().dragging);
     }
 }
