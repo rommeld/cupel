@@ -26,7 +26,7 @@ pub use artifacts::ArtifactExportError;
 pub(crate) use artifacts::ArtifactStore;
 pub use plugins::{
     AccountStatus, PluginChange, PluginEdit, PluginEditError, PluginRow, PluginView, Plugins,
-    SessionOverrides,
+    SessionOverrides, register_server,
 };
 pub use session::ServerStatus;
 pub(crate) use session::{McpSession, StartupError};
