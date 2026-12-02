@@ -30,7 +30,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      pull-requests: read
     outputs:
       tag: ${{ steps.metadata.outputs.tag }}
     steps:
@@ -42,10 +41,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.13"
-      - name: Prepare release from PR comments
+      - name: Prepare release from the PR description
         id: metadata
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
@@ -59,6 +56,44 @@ jobs:
         run: |
           gh auth setup-git
           git push origin "refs/tags/$RELEASE_TAG"
+
+  bookkeeping:
+    needs: prepare
+    if: needs.prepare.outputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ format('refs/tags/{0}', needs.prepare.outputs.tag) }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Open the release bookkeeping PR against main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if git merge-base --is-ancestor HEAD origin/main; then
+            exit 0
+          fi
+          branch="release/changelog-$RELEASE_TAG"
+          gh auth setup-git
+          git push origin "HEAD:refs/heads/$branch"
+          pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --base main --head "$branch" --json url --jq '.[0].url // empty')
+          if [[ -z "$pr" ]]; then
+            pr=$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" --title "changelog: $RELEASE_TAG" \
+              --body "Record $RELEASE_TAG in CHANGELOG.md, Cargo.toml, and Cargo.lock.")
+          fi
+          gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$branch"
+          if [[ "$(gh api "repos/$GITHUB_REPOSITORY" --jq '.allow_auto_merge')" == true ]]; then
+            gh pr merge "$pr" --repo "$GITHUB_REPOSITORY" --auto --merge --match-head-commit "$(git rev-parse HEAD)"
+          else
+            echo "::notice::Auto-merge is disabled; merge $pr when the required checks pass"
+          fi
 
   build:
     needs: prepare
