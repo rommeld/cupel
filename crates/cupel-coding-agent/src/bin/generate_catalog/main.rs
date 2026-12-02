@@ -397,7 +397,7 @@ fn to_model(
         ));
     }
     let (context_window, max_context_window) = match row.window {
-        Window::ModelsDev | Window::FlatPricing => (entry.limit.context, None),
+        Window::ModelsDev => (entry.limit.context, None),
         Window::PriceTier => {
             // The lowest price tier threshold is the planning window, a
             // PriceTier row whose models.dev entry lists no tier is a
@@ -433,20 +433,18 @@ fn to_model(
             output: cost.output,
             cached_read: cost.cache_read,
             cached_write: cost.cache_write,
-            tiers: (!matches!(row.window, Window::FlatPricing) && !cost.tiers.is_empty()).then(
-                || {
-                    cost.tiers
-                        .iter()
-                        .map(|tier| CostTier {
-                            context_over: tier.tier.size,
-                            input: tier.input,
-                            output: tier.output,
-                            cached_read: tier.cache_read,
-                            cached_write: tier.cache_write,
-                        })
-                        .collect()
-                },
-            ),
+            tiers: (!cost.tiers.is_empty()).then(|| {
+                cost.tiers
+                    .iter()
+                    .map(|tier| CostTier {
+                        context_over: tier.tier.size,
+                        input: tier.input,
+                        output: tier.output,
+                        cached_read: tier.cache_read,
+                        cached_write: tier.cache_write,
+                    })
+                    .collect()
+            }),
         },
         context_window,
         max_context_window,
@@ -1089,9 +1087,16 @@ mod tests {
     }
 
     #[test]
-    fn gpt62_ignores_upstream_context_tiers_and_ultrafast_surcharges() {
+    fn gpt62_uses_api_tiers_without_changing_codex_estimates() {
         let (models, _) = generate(include_str!("models_dev.json")).expect("valid catalog");
-        for base_id in ["gpt-6.2-sol", "gpt-6.2-astra"] {
+        for (base_id, standard, ultrafast) in [
+            ("gpt-6.2-sol", (2.0, 10.0, 0.1, 2.5), (6.0, 30.0, 0.3, 7.5)),
+            (
+                "gpt-6.2-astra",
+                (8.0, 40.0, 0.4, 10.0),
+                (24.0, 120.0, 1.2, 30.0),
+            ),
+        ] {
             for prefix in ["", "codex/"] {
                 let id = format!("{prefix}{base_id}");
                 let base = models.iter().find(|m| m.id == id).expect("standard row");
@@ -1100,28 +1105,39 @@ mod tests {
                     .iter()
                     .find(|m| m.id == twin_id)
                     .expect("ultrafast row");
-                assert!(base.cost.tiers.is_none(), "{id}: flat even above 272k");
-                assert_eq!(twin.cost, base.cost, "{id}: standard-equivalent estimate");
                 assert_eq!(twin.context_window, base.context_window);
                 assert_eq!(twin.max_context_window, base.max_context_window);
-                let expected = if base_id == "gpt-6.2-sol" {
-                    (2.0, 10.0, 0.1, 2.5)
-                } else {
-                    (8.0, 40.0, 0.4, 10.0)
-                };
-                for (actual, expected) in [
-                    (base.cost.input, expected.0),
-                    (base.cost.output, expected.1),
-                    (base.cost.cached_read, expected.2),
-                    (base.cost.cached_write, expected.3),
-                ] {
-                    assert_close(actual, expected);
-                }
-                if prefix.is_empty() {
-                    assert_eq!(base.context_window, 1_050_000);
-                    assert_eq!(base.max_context_window, None);
+                let direct = prefix.is_empty();
+                if direct {
+                    assert_eq!(base.context_window, 272_000, "{id}");
+                    assert_eq!(base.max_context_window, Some(922_000), "{id}");
                 } else {
                     assert_eq!(base.max_context_window, Some(872_000));
+                }
+                let twin_prices = if direct { ultrafast } else { standard };
+                for (cost, (input, output, cached_read, cached_write)) in
+                    [(&base.cost, standard), (&twin.cost, twin_prices)]
+                {
+                    let tiers = direct.then(|| {
+                        vec![CostTier {
+                            context_over: 272_000,
+                            input: input * 2.0,
+                            output: output * 1.5,
+                            cached_read: cached_read * 2.0,
+                            cached_write: cached_write * 2.0,
+                        }]
+                    });
+                    assert_eq!(
+                        *cost,
+                        ModelCost {
+                            input,
+                            output,
+                            cached_read,
+                            cached_write,
+                            tiers
+                        },
+                        "{id}"
+                    );
                 }
             }
         }
