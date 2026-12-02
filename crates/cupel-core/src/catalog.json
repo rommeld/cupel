@@ -434,9 +434,19 @@
       "input": 2.0,
       "output": 10.0,
       "cachedRead": 0.1,
-      "cachedWrite": 2.5
+      "cachedWrite": 2.5,
+      "tiers": [
+        {
+          "contextOver": 272000,
+          "input": 4.0,
+          "output": 15.0,
+          "cachedRead": 0.2,
+          "cachedWrite": 5.0
+        }
+      ]
     },
-    "contextWindow": 1050000,
+    "contextWindow": 272000,
+    "maxContextWindow": 922000,
     "maxTokens": 128000,
     "compat": {
       "supportsTemperature": false
@@ -458,12 +468,22 @@
       "image"
     ],
     "cost": {
-      "input": 2.0,
-      "output": 10.0,
-      "cachedRead": 0.1,
-      "cachedWrite": 2.5
+      "input": 6.0,
+      "output": 30.0,
+      "cachedRead": 0.3,
+      "cachedWrite": 7.5,
+      "tiers": [
+        {
+          "contextOver": 272000,
+          "input": 12.0,
+          "output": 45.0,
+          "cachedRead": 0.6,
+          "cachedWrite": 15.0
+        }
+      ]
     },
-    "contextWindow": 1050000,
+    "contextWindow": 272000,
+    "maxContextWindow": 922000,
     "maxTokens": 128000,
     "compat": {
       "requestModel": "gpt-6.2-sol",
@@ -490,9 +510,19 @@
       "input": 8.0,
       "output": 40.0,
       "cachedRead": 0.4,
-      "cachedWrite": 10.0
+      "cachedWrite": 10.0,
+      "tiers": [
+        {
+          "contextOver": 272000,
+          "input": 16.0,
+          "output": 60.0,
+          "cachedRead": 0.8,
+          "cachedWrite": 20.0
+        }
+      ]
     },
-    "contextWindow": 1050000,
+    "contextWindow": 272000,
+    "maxContextWindow": 922000,
     "maxTokens": 128000,
     "compat": {
       "supportsTemperature": false
@@ -514,12 +544,22 @@
       "image"
     ],
     "cost": {
-      "input": 8.0,
-      "output": 40.0,
-      "cachedRead": 0.4,
-      "cachedWrite": 10.0
+      "input": 24.0,
+      "output": 120.0,
+      "cachedRead": 1.2,
+      "cachedWrite": 30.0,
+      "tiers": [
+        {
+          "contextOver": 272000,
+          "input": 48.0,
+          "output": 180.0,
+          "cachedRead": 2.4,
+          "cachedWrite": 60.0
+        }
+      ]
     },
-    "contextWindow": 1050000,
+    "contextWindow": 272000,
+    "maxContextWindow": 922000,
     "maxTokens": 128000,
     "compat": {
       "requestModel": "gpt-6.2-astra",
@@ -2284,6 +2324,36 @@
     }
   },
   {
+    "id": "z-ai/glm-5.4",
+    "name": "GLM-5.4",
+    "api": "openai-completions",
+    "provider": "openrouter",
+    "baseUrl": "https://openrouter.ai/api/v1",
+    "reasoning": true,
+    "thinkingLevelMap": {
+      "medium": null,
+      "minimal": null,
+      "off": null,
+      "xhigh": null
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "cost": {
+      "input": 1.4,
+      "output": 4.4,
+      "cachedRead": 0.26,
+      "cachedWrite": 0.0
+    },
+    "contextWindow": 1048576,
+    "maxTokens": 131072,
+    "compat": {
+      "supportsDeveloperRole": false,
+      "thinkingFormat": "openrouter"
+    }
+  },
+  {
     "id": "deepseek/deepseek-v4-pro",
     "name": "DeepSeek V4 Pro",
     "api": "openai-completions",
@@ -2389,13 +2459,13 @@
       "image"
     ],
     "cost": {
-      "input": 0.15,
-      "output": 0.6,
-      "cachedRead": 0.003,
+      "input": 0.02,
+      "output": 0.2,
+      "cachedRead": 0.001,
       "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
-    "maxTokens": 393216,
+    "maxTokens": 384000,
     "compat": {
       "supportsDeveloperRole": false,
       "thinkingFormat": "openrouter"
@@ -2584,10 +2654,10 @@
       "image"
     ],
     "cost": {
-      "input": 2.0,
-      "output": 10.0,
-      "cachedRead": 0.1,
-      "cachedWrite": 0.1875
+      "input": 4.0,
+      "output": 20.0,
+      "cachedRead": 0.2,
+      "cachedWrite": 0.375
     },
     "contextWindow": 1048576,
     "maxTokens": 65536,
@@ -4432,8 +4502,8 @@
     }
   },
   {
-    "id": "inclusionai/ling-3.2-flash:free",
-    "name": "Ling 3.2 Flash (free)",
+    "id": "inclusionai/ling-3.2-air",
+    "name": "Ling 3.2 Air",
     "api": "openai-completions",
     "provider": "openrouter",
     "baseUrl": "https://openrouter.ai/api/v1",
@@ -4443,13 +4513,13 @@
       "image"
     ],
     "cost": {
-      "input": 0.0,
-      "output": 0.0,
-      "cachedRead": 0.0,
+      "input": 0.5,
+      "output": 1.0,
+      "cachedRead": 0.05,
       "cachedWrite": 0.0
     },
-    "contextWindow": 1048576,
-    "maxTokens": 262144,
+    "contextWindow": 262144,
+    "maxTokens": 32768,
     "compat": {
       "supportsDeveloperRole": false,
       "thinkingFormat": "openrouter"
@@ -4640,6 +4710,34 @@
     }
   },
   {
+    "id": "stepfun/step-5",
+    "name": "Step 5",
+    "api": "openai-completions",
+    "provider": "openrouter",
+    "baseUrl": "https://openrouter.ai/api/v1",
+    "reasoning": true,
+    "thinkingLevelMap": {
+      "minimal": null,
+      "off": null
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "cost": {
+      "input": 1.0,
+      "output": 2.7,
+      "cachedRead": 0.1,
+      "cachedWrite": 0.0
+    },
+    "contextWindow": 1000000,
+    "maxTokens": 64000,
+    "compat": {
+      "supportsDeveloperRole": false,
+      "thinkingFormat": "openrouter"
+    }
+  },
+  {
     "id": "stepfun/step-5-preview",
     "name": "Step 5 Preview",
     "api": "openai-completions",
@@ -4662,8 +4760,8 @@
       "cachedRead": 0.1,
       "cachedWrite": 0.0
     },
-    "contextWindow": 1000000,
-    "maxTokens": 64000,
+    "contextWindow": 262144,
+    "maxTokens": 32768,
     "compat": {
       "supportsDeveloperRole": false,
       "thinkingFormat": "openrouter"
@@ -4801,37 +4899,6 @@
     "compat": {
       "supportsDeveloperRole": false,
       "supportsTemperature": false,
-      "thinkingFormat": "openrouter"
-    }
-  },
-  {
-    "id": "nex-agi/nex-n2.5-pro",
-    "name": "Nex-N2.5-Pro",
-    "api": "openai-completions",
-    "provider": "openrouter",
-    "baseUrl": "https://openrouter.ai/api/v1",
-    "reasoning": true,
-    "thinkingLevelMap": {
-      "low": null,
-      "max": null,
-      "minimal": null,
-      "off": "none",
-      "xhigh": null
-    },
-    "input": [
-      "text",
-      "image"
-    ],
-    "cost": {
-      "input": 0.075,
-      "output": 0.25,
-      "cachedRead": 0.015,
-      "cachedWrite": 0.0
-    },
-    "contextWindow": 262144,
-    "maxTokens": 235929,
-    "compat": {
-      "supportsDeveloperRole": false,
       "thinkingFormat": "openrouter"
     }
   },
@@ -5156,33 +5223,6 @@
     }
   },
   {
-    "id": "particle-ai/particle-1:free",
-    "name": "Particle-1 (free)",
-    "api": "openai-completions",
-    "provider": "openrouter",
-    "baseUrl": "https://openrouter.ai/api/v1",
-    "reasoning": true,
-    "thinkingLevelMap": {
-      "off": "none"
-    },
-    "input": [
-      "text",
-      "image"
-    ],
-    "cost": {
-      "input": 0.0,
-      "output": 0.0,
-      "cachedRead": 0.0,
-      "cachedWrite": 0.0
-    },
-    "contextWindow": 1048576,
-    "maxTokens": 943718,
-    "compat": {
-      "supportsDeveloperRole": false,
-      "thinkingFormat": "openrouter"
-    }
-  },
-  {
     "id": "baidu/ernie-light-dt-1.0-intl",
     "name": "ERNIE-Light-DT-1.0",
     "api": "openai-completions",
@@ -5316,37 +5356,6 @@
     }
   },
   {
-    "id": "nex-agi/nex-n2.6",
-    "name": "Nex-N2.6",
-    "api": "openai-completions",
-    "provider": "openrouter",
-    "baseUrl": "https://openrouter.ai/api/v1",
-    "reasoning": true,
-    "thinkingLevelMap": {
-      "low": null,
-      "max": null,
-      "minimal": null,
-      "off": null,
-      "xhigh": null
-    },
-    "input": [
-      "text",
-      "image"
-    ],
-    "cost": {
-      "input": 0.12,
-      "output": 0.4,
-      "cachedRead": 0.024,
-      "cachedWrite": 0.0
-    },
-    "contextWindow": 262144,
-    "maxTokens": 235929,
-    "compat": {
-      "supportsDeveloperRole": false,
-      "thinkingFormat": "openrouter"
-    }
-  },
-  {
     "id": "google/gemini-4-carbon",
     "name": "Gemini 4 Carbon",
     "api": "openai-completions",
@@ -5364,10 +5373,10 @@
       "image"
     ],
     "cost": {
-      "input": 2.0,
-      "output": 10.0,
-      "cachedRead": 0.1,
-      "cachedWrite": 0.1875
+      "input": 4.0,
+      "output": 20.0,
+      "cachedRead": 0.2,
+      "cachedWrite": 0.375
     },
     "contextWindow": 1048576,
     "maxTokens": 65536,
@@ -5475,6 +5484,33 @@
     },
     "contextWindow": 1048576,
     "maxTokens": 65536,
+    "compat": {
+      "supportsDeveloperRole": false,
+      "thinkingFormat": "openrouter"
+    }
+  },
+  {
+    "id": "amazon/ergo-1.0",
+    "name": "Ergo 1.0",
+    "api": "openai-completions",
+    "provider": "openrouter",
+    "baseUrl": "https://openrouter.ai/api/v1",
+    "reasoning": true,
+    "thinkingLevelMap": {
+      "minimal": null,
+      "off": null
+    },
+    "input": [
+      "text"
+    ],
+    "cost": {
+      "input": 1.0,
+      "output": 3.0,
+      "cachedRead": 0.03,
+      "cachedWrite": 0.0
+    },
+    "contextWindow": 1048576,
+    "maxTokens": 131072,
     "compat": {
       "supportsDeveloperRole": false,
       "thinkingFormat": "openrouter"

@@ -38,8 +38,6 @@ pub enum Thinking {
 pub enum Window {
     ModelsDev,
     PriceTier,
-    /// Use the full context window and standard prices, ignoring upstream tiers.
-    FlatPricing,
 }
 
 /// Named compat templates for the per API quirk blobs from the old
@@ -303,16 +301,8 @@ pub const PROVIDERS: &[CuratedProvider] = &[
             openai("gpt-6-astra", None),
             openai("gpt-6.1-terra", None),
             openai("gpt-6-luna", None),
-            // GPT-6.2 has flat pricing across the full window. Keep this
-            // explicit override even while models.dev still lists old tiers.
-            Curated {
-                window: Window::FlatPricing,
-                ..openai("gpt-6.2-sol", None)
-            },
-            Curated {
-                window: Window::FlatPricing,
-                ..openai("gpt-6.2-astra", None)
-            },
+            openai("gpt-6.2-sol", None),
+            openai("gpt-6.2-astra", None),
         ],
     },
     CuratedProvider {
@@ -524,6 +514,7 @@ pub const PROVIDERS: &[CuratedProvider] = &[
             openrouter("z-ai/glm-5.3-flashx", Thinking::FromEffort),
             openrouter("z-ai/glm-5.3-flashx-legal", Thinking::FromEffort),
             openrouter("z-ai/glm-5v-turbo", Thinking::FromEffort),
+            openrouter("z-ai/glm-5.4", Thinking::FromEffort),
             openrouter("deepseek/deepseek-v4-pro", Thinking::FromEffort),
             openrouter("deepseek/deepseek-v4-pro-0813", Thinking::FromEffort),
             openrouter("deepseek/deepseek-v4-flash-0731", Thinking::FromEffort),
@@ -605,7 +596,7 @@ pub const PROVIDERS: &[CuratedProvider] = &[
             openrouter("prism-ml/ternary-bonsai-2-9b", Thinking::FromEffort),
             openrouter("prism-ml/ternary-bonsai-2-27b", Thinking::FromEffort),
             openrouter("inclusionai/ling-3.1-flash", Thinking::FromEffort),
-            openrouter("inclusionai/ling-3.2-flash:free", Thinking::FromEffort),
+            openrouter("inclusionai/ling-3.2-air", Thinking::FromEffort),
             openrouter("inclusionai/ling-3.0-flash-vl", Thinking::FromEffort),
             openrouter("inclusionai/lingsante-3.1-air-vl", Thinking::FromEffort),
             openrouter("aion-labs/aion-3.5", Thinking::FromEffort),
@@ -613,12 +604,12 @@ pub const PROVIDERS: &[CuratedProvider] = &[
             openrouter("upstage/solar-pro4", Thinking::FromEffort),
             openrouter("upstage/solar-mini4", Thinking::FromEffort),
             openrouter("upstage/solar-mini-4-5", Thinking::FromEffort),
+            openrouter("stepfun/step-5", Thinking::FromEffort),
             openrouter("stepfun/step-5-preview", Thinking::FromEffort),
             openrouter("stepfun/step-3.7-flash", Thinking::FromEffort),
             openrouter_tiered("sakana/fugu-ultra-v2"),
             openrouter("sakana/fugu-max", Thinking::FromEffort),
             openrouter("sakana/sakana-namazu", Thinking::FromEffort),
-            openrouter("nex-agi/nex-n2.5-pro", Thinking::FromEffort),
             openrouter("tencent/hy4-preview", Thinking::FromEffort),
             openrouter("tencent/hy4", Thinking::FromEffort),
             openrouter("tencent/hy4-flash", Thinking::FromEffort),
@@ -630,18 +621,17 @@ pub const PROVIDERS: &[CuratedProvider] = &[
             openrouter_tiered("bytedance-seed/seed-2.0-mini"),
             openrouter("perceptron/perceptron-mk1.5", Thinking::FromEffort),
             openrouter("particle-ai/particle-1", Thinking::FromEffort),
-            openrouter("particle-ai/particle-1:free", Thinking::FromEffort),
             openrouter("baidu/ernie-light-dt-1.0-intl", Thinking::FromEffort),
             openrouter("baidu/ernie-5.5-flash-preview:free", Thinking::FromEffort),
             openrouter("meta/muse-ember", Thinking::FromEffort),
             openrouter("liquid/lfm-3-1.7b", Thinking::FromEffort),
             openrouter("liquid/lfm-3-1.7b:free", Thinking::FromEffort),
-            openrouter("nex-agi/nex-n2.6", Thinking::FromEffort),
             openrouter("google/gemini-4-carbon", Thinking::FromEffort),
             openrouter("kt/midm-k-3.0-pro", Thinking::FromEffort),
             openrouter("motif-technologies/motif-3", Thinking::FromEffort),
             openrouter("radixark/daisyrose-27b", Thinking::FromEffort),
             openrouter("thinkingmachines/inkling-2-mini", Thinking::FromEffort),
+            openrouter("amazon/ergo-1.0", Thinking::FromEffort),
         ],
     },
 ];
@@ -769,13 +759,15 @@ pub const OPENAI_CODEX_MODELS: &[PinnedCodex] = &[
 /// launch), the backend, not cupel, enforces that.
 /// Source OpenAI's developer guide to ultrafast mode
 /// Each base has an explicit price factor. GPT-6.1 keeps its published 6x
-/// surcharge, including long-context tiers. models.dev publishes no GPT-6.2
-/// ultrafast prices; use standard-equivalent estimates for the $500 plan.
+/// surcharge, including long-context tiers. The GPT-6.2 API promotion is 3x
+/// through February 28, 2027, Pacific time, then 6x. Codex GPT-6.2 rows keep
+/// standard-equivalent estimates rather than subscription usage rates.
+/// https://developers.openai.com/api/docs/pricing#text-tokens
 pub const ULTRAFAST_BASES: &[(&str, f64)] = &[
     ("gpt-6.1-sol", 6.0),
     ("codex/gpt-6.1-sol", 6.0),
-    ("gpt-6.2-sol", 1.0),
-    ("gpt-6.2-astra", 1.0),
+    ("gpt-6.2-sol", 3.0),
+    ("gpt-6.2-astra", 3.0),
     ("codex/gpt-6.2-sol", 1.0),
     ("codex/gpt-6.2-astra", 1.0),
 ];
