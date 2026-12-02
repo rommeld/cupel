@@ -100,3 +100,10 @@ jobs:
           fi
       - name: Packaging regression tests
         run: python3 -m unittest discover -s packaging -p 'test_*.py' -v
+      - name: Verify the protected coding TUI on Linux x86_64
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --locked -p cupel-tui
+          previous="$RUNNER_TEMP/cupel-linux-x86_64.tar.gz"
+          curl --retry 3 -fsSL https://github.com/rommeld/cupel/releases/download/v0.54.0/cupel-linux-x86_64.tar.gz -o "$previous"
+          sudo "$(command -v python3)" packaging/check-protected.py target/debug "$previous"

@@ -63,8 +63,10 @@ class Inference(BaseHTTPRequestHandler):
             user = max(i for i, message in enumerate(messages) if message["role"] == "user")
             prompt = messages[user]["content"]
             steps, reply = self.server.scripts[prompt]
-            tools = {tool["function"]["name"] for tool in body["tools"]}
-            require("mcp" not in tools, "expected zero MCP plugins")
+            tools = {tool["function"]["name"]: tool["function"] for tool in body["tools"]}
+            expected = self.server.operations.get(prompt)
+            operations = tools.get("mcp", {}).get("parameters", {}).get("properties", {}).get("operation", {}).get("enum")
+            require(operations == expected, f"{prompt}: expected MCP operations {expected}, got {operations}")
             results = [message["content"] for message in messages[user:] if message["role"] == "tool"]
             index = len(results)
             if index == len(steps):
@@ -95,6 +97,7 @@ class Inference(BaseHTTPRequestHandler):
 def loopback():
     with ThreadingHTTPServer(("127.0.0.1", 0), Inference) as server:
         server.scripts, server.results, server.errors = {}, {}, []
+        server.operations = {}
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
         try:
