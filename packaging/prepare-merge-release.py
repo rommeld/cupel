@@ -22,7 +22,7 @@ def release_bump(pr):
     }
     if "Changelog: added" in directives:
         return "minor"
-    if directives & {"Changelog: fixed", "Changelog: refact"}:
+    if directives & {"Changelog: changed", "Changelog: fixed", "Changelog: patched"}:
         return "patch"
     return None
 
@@ -44,6 +44,15 @@ def is_ancestor(ancestor, descendant):
     return True
 
 
+def unreleased_notes(changelog, published):
+    section = re.search(r"^## \[Unreleased\][ \t]*\n(.*?)(?=^## |\Z)", changelog, re.M | re.S)
+    if section is None:
+        return ""
+    entries = re.split(r"\n(?=\S)", section[1].strip())
+    history = f"\n{published}\n"
+    return "\n".join(entry for entry in entries if f"\n{entry.rstrip()}\n" not in history).strip()
+
+
 def prepare(pr):
     marker = f"Release PR #{pr['number']}"
     tags = list(stable_tags())
@@ -56,15 +65,17 @@ def prepare(pr):
         print("No eligible changelog directive in the PR description; skipping release", file=sys.stderr)
         return ""
 
+    changelog = Path("CHANGELOG.md")
+    source = changelog.read_text(encoding="utf-8")
+    published = ""
     if tags:
         (major, minor, patch), previous, _ = max(tags)
         if is_ancestor("HEAD", previous):
             print(f"Merge already included in {previous}; skipping release", file=sys.stderr)
             return ""
+        published = git("show", f"{previous}:CHANGELOG.md")
         if not is_ancestor(previous, "HEAD"):
-            Path("CHANGELOG.md").write_bytes(subprocess.check_output([
-                "git", "show", f"{previous}:CHANGELOG.md",
-            ]))
+            changelog.write_text(published, encoding="utf-8")
     else:
         previous = ""
         workspace = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]
@@ -74,6 +85,12 @@ def prepare(pr):
     script = Path(__file__).with_name("prepare-release.sh")
     git("switch", "--detach")
     subprocess.run(["sh", str(script), tag, previous], check=True, stdout=sys.stderr)
+    notes = unreleased_notes(source, published)
+    if notes:
+        rendered = changelog.read_text(encoding="utf-8")
+        rendered = re.sub(rf"^## \[{re.escape(tag)}\] - [^\n]+\n\n",
+                          lambda heading: f"{heading[0]}{notes}\n\n", rendered, count=1, flags=re.M)
+        changelog.write_text(rendered, encoding="utf-8")
     git("add", "--", "Cargo.toml", "Cargo.lock", "CHANGELOG.md")
     git("commit", "-m", f"changelog: {tag}")
     git("tag", "-a", tag, "-m", marker)

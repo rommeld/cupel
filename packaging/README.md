@@ -5,38 +5,32 @@ versioned Monty worker, a `cupel-bundle` declaration, both licenses, `README.md`
 and the ACP client examples under `examples/`. Archive names and `sha256sums.txt`
 stay unchanged.
 
-## Track unreleased changes
-
-Open a PR into `develop` from a branch named `feat/*`, `feature/*`, `fix/*`,
-`refactor/*`, `doc/*`, or `docs/*`. On merge, CI runs the Linux and macOS tests,
-the security audit, and the `no-new-comments` advisory. After the checks pass,
-CI updates `CHANGELOG.unreleased.md` on `develop`. The file lists commits since
-the highest stable tag. CI skips the update if a newer push has moved `develop`.
-
 ## Automatic releases
 
-Open a PR from this repository's `develop` branch into `main`. In **Add a
-description**, put one of these directives on its own line:
+Open a PR from this repository's `develop` branch into `main`. In the PR
+description, put the release directive on its own line:
 
 | PR description line | Version bump |
 | --- | --- |
-| `Changelog: added` | Minor (`0.53.0` → `0.54.0`) |
-| `Changelog: fixed` | Patch (`0.53.0` → `0.53.1`) |
-| `Changelog: refact` | Patch (`0.53.0` → `0.53.1`) |
+| `Changlog: added` | Minor |
+| `Changlog: changed` | Patch |
+| `Changlog: fixed` | Patch |
+| `Changlog: patched` | Patch |
 
-Use a merge commit to promote `develop`, so the next release can distinguish
-already released commits. CI reads the description at merge time. The PR author
-must be a repository owner, member, or collaborator. `added` wins if both bump
-types appear. CI also accepts `Changlog:`. It skips the release if the description
-has no matching line or if a newer release already includes the merge.
+Select **Create a merge commit**. The workflow runs only after a same-repository
+`develop` PR merges into `main`. It checks formatting, runs Clippy, tests, and
+the dependency audit, reports `no-new-comments` warnings, and builds the archives.
+No directive means no tag or GitHub release. The checks and builds still run.
 
-The workflow bumps from the highest stable version tag (or the workspace
-version if none exists). It commits `Cargo.toml`, `Cargo.lock`, and `CHANGELOG.md`
-on top of the merge commit and pushes the tag. It opens a bookkeeping PR with
-that commit and dispatches CI for the required checks. If auto-merge is disabled,
-merge the bookkeeping PR with a merge commit after the checks pass. The release
-build uses the tag and does not wait for the bookkeeping PR. If a release run
-fails after pushing the tag, rerun it to reuse the same version.
+CI reads the description at merge time. The PR author must be a repository
+owner, member, or collaborator. `Changelog:` is also accepted. `added` takes
+precedence over patch directives.
+
+CI bumps from the highest stable tag, or from the workspace version if there is
+no stable tag. It moves unpublished entries under `## [Unreleased]` into the
+versioned section and adds commit subjects since the last version. The release
+tag contains the new `CHANGELOG.md`, `Cargo.toml`, and `Cargo.lock`. CI does not
+write these files back to `main` or `develop`.
 
 The workflow builds both executables as macOS universal binaries and Linux musl
 binaries. It publishes the archives and `sha256sums.txt` as a full GitHub
@@ -49,22 +43,8 @@ curl -fsSL https://raw.githubusercontent.com/rommeld/cupel/main/install.sh | sh
 Release publication is retryable: an interrupted draft resumes its uploads.
 Release runs are serialized.
 
-### Manual releases
-
-You can still push a `v*` tag to trigger a release. Choose a version above the
-latest release and prepare it in a checkout with full history and tags:
-
-```sh
-sh packaging/prepare-release.sh v0.54.1
-```
-
-If the previous version was tagged by CI, first copy its `CHANGELOG.md` into
-the checkout (`git show v0.54.0:CHANGELOG.md > CHANGELOG.md`) and pass its tag
-as the second argument to the script. Review, test, and commit the metadata,
-then run `git tag v0.54.1 && git push origin v0.54.1`. Release builds verify
-that the tag matches the committed workspace version and changelog section.
-
-Re-running a release uses the workflow definition from the original run.
+If a run fails after pushing the tag, rerun it to reuse the same version. A tag
+push does not start CI.
 
 The installer and `/update` verify the release archive and install the worker
 and both frontends into `${CUPEL_INSTALL_DIR:-${CUPEL_HOME:-$HOME/.cupel}/bin}`.
@@ -145,7 +125,8 @@ This pipeline is hand-rolled so every step is visible. `cargo-dist`
 (`dist init`) can generate an equivalent workflow plus installers from
 Cargo.toml metadata, and keeps them updated with the tool.
 Migrate when maintaining the YAML by hand stops being instructive:
-delete `release.yml` + `install.sh`, run `dist init`, commit its output.
+delete `.github/workflows/promotion.yml` and `install.sh`, run `dist init`,
+and commit its output.
 
 ## Platform support
 
@@ -245,7 +226,7 @@ Mutation approval requires the [protected Linux x86_64 installation](protected/R
 | --- | --- |
 | macOS arm64 | App Sandbox confined the test shell, but installed tools and an older sibling reached synthetic protected state. |
 | macOS x86_64 | No native isolation run. |
-| Linux x86_64, protected systemd installation | `check-protected.py` runs the installed TUI against a loopback MCP server. It checks cancel, approve, the returned issue link, workspace edits, shell jobs, hooks, undo, reload, and a sibling from v0.54.0. CI and release builds run the fixture on a disposable Linux host. |
+| Linux x86_64, protected systemd installation | `check-protected.py` installs from the extracted archive and runs the TUI against a loopback MCP server. It checks cancel, approve, the returned issue link, workspace edits, shell jobs, hooks, undo, reload, and a sibling from v0.54.0. CI runs the fixture on a disposable Linux host. |
 | Ordinary Linux x86_64 and aarch64 | Native tools run under the session owner's identity. Writes are unavailable. |
 
 Run `python3 packaging/probe-macos-workspace.py` on macOS with the Xcode
