@@ -1,0 +1,31 @@
+[Unit]
+Description=Cupel workspace session
+
+[Service]
+User=cupel-workspace
+Group=cupel-workspace
+ExecStart=/opt/cupel-protected/bin/cupel workspace-worker
+WorkingDirectory=/opt/cupel-protected/project
+Environment=HOME=/var/lib/cupel-workspace PATH=/usr/bin:/bin
+StandardInput=socket
+StandardOutput=inherit
+StandardError=journal
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+TemporaryFileSystem=/run:ro
+InaccessiblePaths=/var/lib/cupel-control
+BindPaths=/var/lib/cupel-workspace:/opt/cupel-protected/project
+ReadWritePaths=/var/lib/cupel-workspace /opt/cupel-protected/project
+TimeoutStopSec=5

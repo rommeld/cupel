@@ -66,6 +66,7 @@ struct HookConfig {
     session_ref: PathBuf,
     cwd: PathBuf,
     timeout: Duration,
+    worker: Option<Arc<crate::workspace_worker::Client>>,
 }
 
 /// Discovers and executes hooks for one session.
@@ -90,9 +91,19 @@ impl HookRunner {
                 session_ref: session_ref.to_path_buf(),
                 cwd: cwd.to_path_buf(),
                 timeout: Duration::from_mins(1),
+                worker: crate::workspace_execution::WorkspaceExecution::requested()
+                    .then(|| Arc::new(crate::workspace_worker::Client::connect())),
             }),
             pending: None,
         }
+    }
+
+    pub(crate) fn worker(&self) -> Option<&Arc<crate::workspace_worker::Client>> {
+        self.config.worker.as_ref()
+    }
+
+    pub(crate) async fn dispatch_payload(&self, name: &str, payload: &str) {
+        run_scripts(&self.config, name, payload).await;
     }
 
     /// Test hook, shrink the per hook timeout (private, since production always
@@ -163,8 +174,24 @@ fn payload_json(config: &HookConfig, event: &HookEvent<'_>) -> String {
 
 /// Run all hooks for one event, sequentially in discovery order.
 async fn dispatch_event(config: &HookConfig, event_name: &str, payload: String) {
+    if let Some(worker) = &config.worker {
+        if !config.roots.contains(&config.cwd.join(".cupel")) {
+            return;
+        }
+        worker
+            .notify(crate::workspace_worker::Request::Hook {
+                name: event_name.into(),
+                payload,
+            })
+            .await;
+    } else {
+        run_scripts(config, event_name, &payload).await;
+    }
+}
+
+async fn run_scripts(config: &HookConfig, event_name: &str, payload: &str) {
     for script in hook_scripts(&config.roots, event_name) {
-        run_one(&script, &payload, &config.cwd, config.timeout).await;
+        run_one(&script, payload, &config.cwd, config.timeout).await;
     }
 }
 

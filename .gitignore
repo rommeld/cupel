@@ -46,6 +46,8 @@
 !/packaging/**.py
 !/packaging/**.sh
 !/packaging/README.md
+!/packaging/protected/
+!/packaging/protected/*
 
 !/themes
 !/themes/**.json
