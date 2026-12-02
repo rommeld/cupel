@@ -5,9 +5,18 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::{Command, Output};
 
-    use cupel_coding_agent::mcp::Registry;
+    use cupel_coding_agent::mcp::{AuthMethod, Registry};
 
     struct Home(PathBuf);
+
+    impl Home {
+        fn new(case: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("cupel-cli-mcp-{}-{case}", std::process::id()));
+            fs::DirBuilder::new().create(&path).unwrap();
+            Self(path)
+        }
+    }
 
     impl Drop for Home {
         fn drop(&mut self) {
@@ -25,9 +34,35 @@ mod tests {
     }
 
     #[test]
+    fn registration_defaults_to_oauth_without_signing_in() {
+        let cases: [(&str, &[&str], AuthMethod); 2] = [
+            ("default", &[], AuthMethod::OAuth),
+            ("anonymous", &["--anonymous"], AuthMethod::None),
+        ];
+        for (case, flags, expected_auth) in cases {
+            let home = Home::new(case);
+            let output = add(&home.0, flags);
+            assert!(
+                output.status.success(),
+                "{case}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let registry = Registry::load(Some(&home.0)).unwrap();
+            let rows = registry
+                .resolve(&home.0, &std::collections::BTreeMap::new())
+                .unwrap();
+            let [row] = rows.as_slice() else {
+                panic!("expected one registration for {case}");
+            };
+            assert_eq!(row.server.auth(), expected_auth, "{case}");
+            assert!(!row.enabled);
+            assert!(!home.0.join("auth.json").exists());
+        }
+    }
+
+    #[test]
     fn confidential_registration_is_private_additive_and_never_echoes_the_secret() {
-        let home = Home(std::env::temp_dir().join(format!("cupel-cli-mcp-{}", std::process::id())));
-        fs::DirBuilder::new().create(&home.0).unwrap();
+        let home = Home::new("confidential");
         let config = home.0.join("config.toml");
         let original = "# preserve this comment\n[unrelated]\noption = 3\n";
         fs::write(&config, original).unwrap();

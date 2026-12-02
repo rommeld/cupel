@@ -22,6 +22,16 @@ For an anonymous server with a private certificate authority, set `tls_ca_pem` i
 
 ## Register a server from the command line
 
+For a server like Linear that supports dynamic OAuth client registration, omit authentication flags:
+
+```sh
+cupel mcp add linear --url https://mcp.linear.app/mcp
+```
+
+Open `/plugin`, select `linear`, and choose **Sign in**. Cupel registers an OAuth client at sign-in, so you don't need a client ID. Enable the server after signing in.
+
+`add` writes the registration to `~/.cupel/config.toml` or `$CUPEL_HOME/config.toml`. It doesn't connect to the server, open a browser, or enable the server. It refuses to overwrite an existing registration.
+
 For a preregistered public OAuth client, run:
 
 ```sh
@@ -35,11 +45,9 @@ cupel mcp add example --url https://mcp.example.com \
   --oauth-client-id my-client --oauth-client-secret "$MCP_CLIENT_SECRET"
 ```
 
-These are alternatives, not successive commands. `add` refuses to overwrite an existing registration. It writes `~/.cupel/config.toml` (or `$CUPEL_HOME/config.toml`) without connecting, signing in, or enabling the server. Open `/plugin` to sign in and enable it.
-
 The confidential-client command writes the literal `client_secret` under `[mcp.servers.example.oauth]` in the owner-only config file. The expanded argument may be visible to local processes. To avoid passing the secret on the command line, register with only `--oauth-client-id`, then edit the `client_secret` field in the file. Signing out removes the saved user grant, not the configured client secret.
 
-Omit authentication flags for an anonymous server, use `--oauth` for dynamic OAuth client registration, or use `--bearer-token-env-var NAME` to register a bearer token by environment variable name.
+For an anonymous server, pass `--anonymous`. To read a bearer token from the environment, pass `--bearer-token-env-var NAME`. The `--oauth` flag still works and selects the default OAuth behavior.
 
 ## Manage plugins in the TUI
 
