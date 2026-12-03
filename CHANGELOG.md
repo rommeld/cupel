@@ -2,7 +2,7 @@
 
 Notable user-facing changes by release.
 
-## [Unreleased]
+## [0.54.0] - 2026-11-26
 
 - Ordinary Cupel sessions can submit MCP writes to a separate broker. The broker holds the upstream credentials and runs unattended under a policy that limits tools and arguments.
 - Model presets still select the provider, model, and thinking level. Cupel ignores legacy preset `prompt` fields and removes them the next time it saves home settings. Put instructions that apply across presets in `AGENTS.md` or `CLAUDE.md`.
