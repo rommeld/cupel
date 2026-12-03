@@ -20,6 +20,7 @@ use crate::mcp::{AuthMethod, McpSession, Registry, Server, ServerStatus};
 use crate::workspace_execution::WorkspaceExecution;
 
 mod skills;
+mod stdio;
 
 pub(super) struct Request {
     path: String,
@@ -131,7 +132,10 @@ pub(super) async fn with_fixture<T>(
                 (
                     id.to_owned(),
                     Server {
-                        url: format!("http://{addr}/{id}").parse().unwrap(),
+                        transport: crate::mcp::Transport::Https(
+                            format!("http://{addr}/{id}").parse().unwrap(),
+                        ),
+                        all_tools: false,
                         auth,
                         allow_read: BTreeSet::new(),
                         bearer_token_env_var: None,
@@ -638,7 +642,7 @@ async fn interrupted_synthetic_writes_preserve_outcomes_without_replay() {
             };
             FixtureReply::Send(Reply::json(json!({"jsonrpc": "2.0", "id": request.body["id"], "result": result})))
         }, async |registry| {
-            let endpoint = registry.servers["fixture"].url().clone();
+            let endpoint = registry.servers["fixture"].url().unwrap().clone();
             let (connection, _) = Connection::discover(http::client(None).unwrap(), endpoint, None).await.unwrap();
             let outcomes = CallOutcomes::default();
             let cancel = CancellationToken::new();
@@ -776,7 +780,7 @@ async fn live_binding_and_grant_gate_code_mode_disclosure() {
                     let (registry, revoke_after_read) = &mut *live.lock().unwrap();
                     match change {
                         Change::Remove => { registry.servers.remove("tracker"); }
-                        Change::Rebind => registry.servers.get_mut("tracker").unwrap().url = "https://replacement.invalid/mcp".parse().unwrap(),
+                        Change::Rebind => registry.servers.get_mut("tracker").unwrap().transport = crate::mcp::Transport::Https("https://replacement.invalid/mcp".parse().unwrap()),
                         Change::RevokeAfterAdmission => *revoke_after_read = true,
                         Change::Defaults => registry.global_defaults.clear(),
                     }
@@ -812,6 +816,69 @@ async fn live_binding_and_grant_gate_code_mode_disclosure() {
             "{change:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn hosted_direct_calls_use_wire_names_and_review_ungranted_operations() {
+    use crate::tools::ask_user::Answer;
+    let arguments = json!({"title": "New title"});
+    let ((), requests) = with_fixture(&[("tracker", AuthMethod::None)], &["tracker"], |request| {
+        let result = match request.body["method"].as_str().unwrap() {
+            "server/discover" => json!({"supportedVersions": ["2026-07-28"], "capabilities": {"tools": {}}}),
+            "tools/list" => json!({"tools": [
+                {"name":"issue.read","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},
+                {"name":"issue.rename","inputSchema":{"type":"object","properties":{"title":{"type":"string"}}}},
+                {"name":"issue.unverified","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}
+            ]}),
+            "tools/call" => json!({"content": [], "structuredContent": request.body["params"]["name"]}),
+            method => panic!("unexpected MCP method {method}"),
+        };
+        FixtureReply::Send(Reply::json(json!({"jsonrpc":"2.0","id":request.body["id"],"result":result})))
+    }, async |mut registry| {
+        let server = registry.servers.get_mut("tracker").unwrap();
+        server.all_tools = true;
+        server.allow_read.insert("issue.read".into());
+        let mut session = McpSession::discover(
+            &registry, Path::new("/project"), &BTreeMap::new(), WorkspaceExecution::open()
+        ).await.unwrap();
+        let call = |name| json!({"operation":"call","server":"tracker","name":name,"arguments":arguments});
+        let result = session.execute("read", call("issue.read"), CancellationToken::new(), None).await.unwrap();
+        assert!(matches!(result.content.as_slice(), [ToolResultContent::Text(t)] if t.text.contains("issue.read")));
+        assert!(session.execute("headless", call("issue.rename"), CancellationToken::new(), None).await.is_err());
+
+        let (sender, mut questions) = tokio::sync::mpsc::unbounded_channel();
+        session.configure_skills(&mut Vec::new(), Some(sender)).await;
+        let tools = describe(&session, "issue").await;
+        assert_eq!(tools["tools"][0]["call"], "read");
+        let rename = &tools["tools"][1];
+        assert_eq!(rename["name"], "issue.rename");
+        assert_eq!(rename["inputSchema"]["properties"]["title"]["type"], "string");
+        assert_eq!(rename["call"], "approval");
+        for (name, answer) in [("issue.unverified", Answer::Picked(0)), ("issue.rename", Answer::Picked(1))] {
+            let approved = answer == Answer::Picked(1);
+            let submit = session.execute("review", call(name), CancellationToken::new(), None);
+            let review = async {
+                let question = questions.recv().await.unwrap();
+                let text = &question.question().question;
+                assert!(text.contains(name) && text.contains(&arguments.to_string()), "{text}");
+                question.answer(answer);
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(submit, review) }).await.unwrap();
+            assert_eq!(result.is_ok(), approved);
+        }
+    }).await;
+    let sent: Vec<_> = requests
+        .iter()
+        .filter(|r| r.body["method"] == "tools/call")
+        .map(|r| (&r.body["params"]["name"], &r.body["params"]["arguments"]))
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            (&json!("issue.read"), &arguments),
+            (&json!("issue.rename"), &arguments)
+        ]
+    );
 }
 
 #[tokio::test]
@@ -945,7 +1012,7 @@ async fn plugin_views_reconcile_live_bindings_and_grants_without_reselecting() {
             for replacement in [None, Some("different URL"), Some("same URL, new revision")] {
                 let mut registry = current.clone();
                 match replacement {
-                    Some("different URL") => registry.servers.get_mut("tracker").unwrap().url = "https://replacement.invalid/mcp".parse().unwrap(),
+                    Some("different URL") => registry.servers.get_mut("tracker").unwrap().transport = crate::mcp::Transport::Https("https://replacement.invalid/mcp".parse().unwrap()),
                     Some(_) => {
                         let tracker = registry.servers.get_mut("tracker").unwrap();
                         tracker.binding_revision = Some("0000000000000001".into());

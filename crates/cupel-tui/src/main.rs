@@ -127,7 +127,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<CliArgs, String> {
             }
             "--help" | "-h" => {
                 let mut help = String::from(
-                    "usage: cupel [--model <id>] [--thinking off|minimal|low|medium|high|xhigh|max (default: medium; high for codex/gpt-6-sol)] [--resume [\"prompt search\"]] [--plain]\n       cupel mcp add <name> --url <https-url> [options] (see cupel mcp add --help)\n\navailable models:\n",
+                    "usage: cupel [--model <id>] [--thinking off|minimal|low|medium|high|xhigh|max (default: medium; high for codex/gpt-6-sol)] [--resume [\"prompt search\"]] [--plain]\n       cupel mcp add <name> -- <command> [args...]\n       cupel mcp add <name> --url <https-url> [options] (see cupel mcp add --help)\n\navailable models:\n",
                 );
                 // Built ins + models.json layers, deliberately not the
                 // ollama probe because help must be instant and never touch the

@@ -24,7 +24,7 @@ impl AccountForm {
         };
         Self {
             id: row.id.to_owned(),
-            endpoint: row.server.url().as_str().to_owned(),
+            endpoint: row.server.display_target(),
             input,
         }
     }

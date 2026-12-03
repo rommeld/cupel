@@ -38,6 +38,10 @@ pub(super) enum RunError {
     CallLimit,
     #[error("MCP script requested a host operation that is not permitted")]
     Denied,
+    #[error("MCP tool call is unavailable in this session; check its access with describe")]
+    CallUnavailable,
+    #[error("unknown MCP tool; use the exact server and tool name from describe")]
+    UnknownTool,
     #[error("MCP result withheld because the registration or read grant changed")]
     ResultWithheld,
     #[error("MCP function requires one JSON object argument")]

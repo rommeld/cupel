@@ -220,15 +220,16 @@ MCP remains in preview.
 Ordinary installations use a named environment variable or an owner-only credential
 file for [MCP authentication](../docs/mcp-run.md#authenticate-to-a-server).
 These credentials are not isolated from other processes running as the same user.
-Direct mutation approval requires the [protected Linux x86_64 installation](protected/README.md).
-Ordinary installations can instead use a [separate broker](../docs/mcp-run.md#run-a-separate-broker).
+The ordinary TUI can [confirm individual hosted MCP writes](../docs/mcp-run.md#use-all-tools-from-a-hosted-mcp).
+The [protected Linux x86_64 installation](protected/README.md) isolates the credential store from
+workspace processes. A [separate broker](../docs/mcp-run.md#run-a-separate-broker) supports unattended writes.
 
 | Target | Isolation evidence |
 | --- | --- |
 | macOS arm64 | App Sandbox confined the test shell, but installed tools and an older sibling reached synthetic protected state. |
 | macOS x86_64 | No native isolation run. |
 | Linux x86_64, protected systemd installation | `check-protected.py` installs from the extracted archive and runs the TUI against a loopback MCP server. It checks cancel, approve, the returned issue link, workspace edits, shell jobs, hooks, undo, reload, and a sibling from v0.54.0. CI runs the fixture on a disposable Linux host. |
-| Ordinary Linux x86_64 and aarch64 | Native tools run under the session owner's identity. Direct writes are unavailable. |
+| Ordinary Linux x86_64 and aarch64 | Native tools run under the session owner's identity. |
 
 Run `python3 packaging/probe-macos-workspace.py` on macOS with the Xcode
 command-line tools. The probe uses synthetic files, a loopback listener, and a

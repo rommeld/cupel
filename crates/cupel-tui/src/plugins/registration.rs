@@ -55,21 +55,22 @@ impl RegistrationFlow {
         }
     }
 
-    pub(super) fn edit(row: &PluginRow<'_>) -> Self {
+    pub(super) fn edit(row: &PluginRow<'_>) -> Option<Self> {
+        let url = row.server.url()?;
         let auth = AUTH_METHODS
             .iter()
             .position(|method| *method == row.server.auth())
             .unwrap_or(0);
-        Self {
+        Some(Self {
             id: row.id.to_owned(),
             original: Some(row.server.clone()),
             enabled: row.enabled,
             stage: Stage::Draft(Draft {
-                url: row.server.url().as_str().to_owned(),
+                url: url.as_str().to_owned(),
                 auth,
                 field: Field::Endpoint,
             }),
-        }
+        })
     }
 
     pub(super) fn remove(row: &PluginRow<'_>) -> Self {
@@ -193,6 +194,11 @@ impl RegistrationFlow {
                 lines.push(Line::from(
                     "Tab next field · Ctrl+U clear field · Enter review · Esc cancel",
                 ));
+                if self.original.is_none() {
+                    lines.push(Line::from(
+                        "For a local command, run cupel mcp add <name> -- <command> [args...]",
+                    ));
+                }
             }
             Stage::Review(server) => {
                 lines.push(Line::from(format!("Review registration: {id}")));
@@ -201,7 +207,7 @@ impl RegistrationFlow {
                     lines.push(binding("Proposed", server));
                     if original.url() != server.url() || original.auth() != server.auth() {
                         lines.push(Line::from(
-                            "Changing the binding clears its read grants and session override.",
+                            "Changing the binding clears its tool grants and session override.",
                         ));
                     }
                 } else {
@@ -235,9 +241,13 @@ impl Draft {
 }
 
 fn binding(caption: &str, server: &Server) -> Line<'static> {
+    let target = label(&server.display_target());
+    if server.stdio().is_some() {
+        return Line::from(format!("{caption}: {target} · stdio"));
+    }
     Line::from(format!(
         "{caption}: {} · {}",
-        server.url(),
+        target,
         server.auth().as_str()
     ))
 }

@@ -66,6 +66,43 @@ pub(crate) enum Action {
     },
 }
 
+enum MenuAction {
+    Select(PluginChange),
+    Edit,
+    Remove,
+    SignIn,
+    SignOut,
+}
+
+fn actions(
+    row: &PluginRow<'_>,
+    plugins: &Plugins,
+) -> impl Iterator<Item = (&'static str, MenuAction)> {
+    let account = if row.server.auth() == AuthMethod::OAuth {
+        "Sign in"
+    } else {
+        "Set token"
+    };
+    CHOICES
+        .iter()
+        .map(|(name, change)| (*name, MenuAction::Select(*change)))
+        .chain(
+            row.server
+                .url()
+                .map(|_| ("Edit registration", MenuAction::Edit)),
+        )
+        .chain([("Remove registration", MenuAction::Remove)])
+        .chain(
+            (plugins.can_manage_accounts() && row.server.has_managed_account())
+                .then_some([
+                    (account, MenuAction::SignIn),
+                    ("Sign out", MenuAction::SignOut),
+                ])
+                .into_iter()
+                .flatten(),
+        )
+}
+
 impl Popup {
     pub(crate) fn error(&mut self, error: String) {
         self.error = Some(error);
@@ -75,7 +112,7 @@ impl Popup {
         let query = self.query.to_lowercase();
         rows.filter(|row| {
             row.id.to_lowercase().contains(&query)
-                || row.server.url().as_str().to_lowercase().contains(&query)
+                || row.server.display_target().to_lowercase().contains(&query)
         })
         .collect()
     }
@@ -124,35 +161,39 @@ impl Popup {
                 KeyCode::Esc => self.choice = None,
                 KeyCode::Up => *choice = choice.saturating_sub(1),
                 KeyCode::Down => {
-                    let account_choices = plugins.can_manage_accounts()
-                        && plugins
-                            .rows()
-                            .any(|row| row.id == id && row.server.has_managed_account());
-                    *choice =
-                        (*choice + 1).min(CHOICES.len() + if account_choices { 3 } else { 1 });
+                    if let Some(row) = plugins.rows().find(|row| row.id == id) {
+                        *choice = (*choice + 1).min(actions(&row, plugins).count() - 1);
+                    }
                 }
                 KeyCode::Enter => {
-                    if let Some(row) = plugins.rows().find(|row| row.id == id) {
-                        if let Some((_, change)) = CHOICES.get(*choice) {
-                            if let Some((enabled, _)) = plugins.preview(id, *change) {
-                                return Action::Apply {
-                                    id: row.id.to_owned(),
-                                    change: PluginEdit::Selection(*change),
-                                    disables: row.enabled && !enabled,
-                                };
+                    if let Some(row) = plugins.rows().find(|row| row.id == id)
+                        && let Some((_, action)) = actions(&row, plugins).nth(*choice)
+                    {
+                        match action {
+                            MenuAction::Select(change) => {
+                                if let Some((enabled, _)) = plugins.preview(id, change) {
+                                    return Action::Apply {
+                                        id: row.id.to_owned(),
+                                        change: PluginEdit::Selection(change),
+                                        disables: row.enabled && !enabled,
+                                    };
+                                }
                             }
-                        } else if *choice <= CHOICES.len() + 1 {
-                            self.registration = Some(if *choice == CHOICES.len() {
-                                RegistrationFlow::edit(&row)
-                            } else {
-                                RegistrationFlow::remove(&row)
-                            });
-                            return Action::KeepOpen;
-                        } else if plugins.can_manage_accounts() && row.server.has_managed_account()
-                        {
-                            self.account =
-                                Some(AccountForm::new(&row, *choice == CHOICES.len() + 3));
-                            return Action::KeepOpen;
+                            MenuAction::Edit => {
+                                self.registration = RegistrationFlow::edit(&row);
+                                return Action::KeepOpen;
+                            }
+                            MenuAction::Remove => {
+                                self.registration = Some(RegistrationFlow::remove(&row));
+                                return Action::KeepOpen;
+                            }
+                            MenuAction::SignIn | MenuAction::SignOut => {
+                                self.account = Some(AccountForm::new(
+                                    &row,
+                                    matches!(action, MenuAction::SignOut),
+                                ));
+                                return Action::KeepOpen;
+                            }
                         }
                     }
                     self.choice = None;
@@ -242,7 +283,10 @@ impl Popup {
                         theme.popup_row
                     };
                     lines.push(Line::styled(row_label(item), style));
-                    lines.push(Line::styled(format!("  {}", item.server.url()), style));
+                    lines.push(Line::styled(
+                        format!("  {}", label(&item.server.display_target())),
+                        style,
+                    ));
                 }
             } else {
                 lines.push(Line::from(if self.query.is_empty() {
@@ -273,7 +317,14 @@ fn render_change(
     theme: &Theme,
 ) {
     lines.push(Line::from(row_label(row)));
-    lines.push(Line::from(format!("Endpoint: {}", row.server.url())));
+    let target = label(&row.server.display_target());
+    if row.server.stdio().is_some() {
+        lines.push(Line::from(format!(
+            "Local command: {target} (edit in config.toml)"
+        )));
+    } else {
+        lines.push(Line::from(format!("Endpoint: {target}")));
+    }
     lines.push(Line::from(plugins.write_status(row)));
     if let Some((_, change)) = CHOICES.get(choice)
         && let Some((enabled, source)) = plugins.preview(row.id, *change)
@@ -286,24 +337,7 @@ fn render_change(
     lines.push(Line::from("↑/↓ choose · Enter select · Esc back"));
     let window = usize::from(inner.height.saturating_sub(8)).max(1);
     let start = choice.saturating_sub(window - 1);
-    let actions = CHOICES
-        .iter()
-        .map(|(label, _)| *label)
-        .chain(["Edit registration", "Remove registration"])
-        .chain(
-            (plugins.can_manage_accounts() && row.server.has_managed_account())
-                .then_some([
-                    if row.server.auth() == AuthMethod::OAuth {
-                        "Sign in"
-                    } else {
-                        "Set token"
-                    },
-                    "Sign out",
-                ])
-                .into_iter()
-                .flatten(),
-        );
-    for (index, label) in actions.enumerate().skip(start).take(window) {
+    for (index, (label, _)) in actions(row, plugins).enumerate().skip(start).take(window) {
         lines.push(Line::from(label).style(if index == choice {
             theme.popup_selected
         } else {
@@ -320,6 +354,7 @@ fn row_label(row: &PluginRow<'_>) -> String {
         ServerStatus::AuthenticationRequired => "Blocked",
     };
     let account = match row.account {
+        _ if row.server.stdio().is_some() => "Local process",
         AccountStatus::Anonymous => "Anonymous",
         AccountStatus::SignedIn => "Signed in",
         AccountStatus::SignInRequired => "Sign-in required",

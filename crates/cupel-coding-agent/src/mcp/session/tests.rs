@@ -39,7 +39,7 @@ async fn environment_token_is_bound_to_its_registration_and_not_saved() {
     let account = Account::connect(home.path(), "tracker", server)
         .await
         .unwrap();
-    let request = || reqwest::Request::new(reqwest::Method::POST, server.url().clone());
+    let request = || reqwest::Request::new(reqwest::Method::POST, server.url().unwrap().clone());
     let result = account
         .send(request(), async |request| {
             let header = &request.headers()[reqwest::header::AUTHORIZATION];
@@ -111,7 +111,7 @@ async fn account_actions_are_gated_and_sign_out_invalidates_two_sessions() {
             .unwrap();
         let connection = Connection::new(
             http::client(None).unwrap(),
-            registration.url().clone(),
+            registration.url().unwrap().clone(),
             Some(account),
         );
         let server = ReadyServer {
@@ -119,7 +119,7 @@ async fn account_actions_are_gated_and_sign_out_invalidates_two_sessions() {
             catalog: SyncMutex::new(Arc::new(CatalogSnapshot::new(
                 "tracker",
                 DiscoveredTools::default(),
-                &registration.allow_read,
+                &registration,
             ))),
             skills: Mutex::default(),
             skill_warning: None,

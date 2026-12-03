@@ -3,7 +3,7 @@ use thiserror::Error;
 /// The installation's workspace execution boundary, independent of MCP selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceExecution {
-    /// Native tools run without workspace isolation. MCP mutations are unavailable.
+    /// Native tools run without workspace isolation.
     Unsupported(UnsupportedWorkspace),
     Protected(ProtectedCredentials),
 }

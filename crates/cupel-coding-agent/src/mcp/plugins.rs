@@ -84,6 +84,10 @@ pub enum PluginEditError {
     DuplicateId,
     #[error("invalid MCP endpoint: {0}")]
     InvalidEndpoint(&'static str),
+    #[error("provide a nonempty MCP command and NUL-free arguments")]
+    InvalidCommand,
+    #[error("a broker registration uses its own policy and cannot enable all_tools")]
+    BrokerAllTools,
     #[error("OAuth client ID and client secret must not be empty")]
     InvalidOAuth,
     #[error("could not generate an MCP binding revision")]
@@ -526,8 +530,25 @@ fn write_registration(
     let registration = table(table(mcp, "servers")?, id)?;
     let nonce = getrandom::u64().map_err(|_random| PluginEditError::BindingRevision)?;
     let revision = format!("{nonce:016x}");
-    set_string(registration, "url", server.url().as_str());
-    set_string(registration, "auth", server.auth().as_str());
+    for key in ["url", "auth", "command", "args", "all_tools"] {
+        registration.remove(key);
+    }
+    match &server.transport {
+        crate::mcp::Transport::Https(url) => {
+            set_string(registration, "url", url.as_str());
+            set_string(registration, "auth", server.auth().as_str());
+            if server.all_tools {
+                registration.insert("all_tools", toml_edit::value(true));
+            }
+        }
+        crate::mcp::Transport::Stdio { command, args } => {
+            set_string(registration, "command", command);
+            if !args.is_empty() {
+                let values: Array = args.iter().map(String::as_str).collect();
+                registration.insert("args", Item::Value(Value::Array(values)));
+            }
+        }
+    }
     set_string(registration, "binding_revision", &revision);
     registration.remove("allow_read");
     registration.remove("tls_ca_pem");
