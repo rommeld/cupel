@@ -85,7 +85,9 @@ impl Binding {
             AuthMethod::Bearer => Method::Bearer,
             AuthMethod::XApiKey => Method::XApiKey,
             AuthMethod::AuthorizationApiKey => Method::AuthorizationApiKey,
-            AuthMethod::None | AuthMethod::OAuth => return Err(AuthError::Binding),
+            AuthMethod::None | AuthMethod::Broker | AuthMethod::OAuth => {
+                return Err(AuthError::Binding);
+            }
         };
         Self::new(registration, endpoint, profile, method)
     }

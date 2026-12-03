@@ -6,7 +6,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderValue};
 use reqwest::{Client, Request, Response, StatusCode, Url};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
 
@@ -17,7 +17,8 @@ use crate::mcp::account::Account;
 use crate::mcp::outcomes::CallOutcomes;
 use crate::mcp::worker::RunError;
 
-const MODERN_VERSION: &str = "2026-07-28";
+pub(super) const MODERN_VERSION: &str = "2026-07-28";
+pub(super) const BROKER_EXTENSION: &str = "com.cupel/approval-broker";
 const LEGACY_VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const MAX_REPLY_BYTES: usize = 256 * 1024;
 const MAX_PAGES: usize = 8;
@@ -37,6 +38,8 @@ pub(super) enum DiscoveryError {
     Transport(#[source] reqwest::Error),
     #[error("MCP endpoint returned HTTP {0}")]
     Status(StatusCode),
+    #[error("MCP endpoint does not advertise Cupel broker approval")]
+    BrokerRequired,
     #[error("MCP server rejected the request (JSON-RPC code {0})")]
     Rpc(i64),
     #[error("MCP server does not support a compatible Streamable HTTP protocol version")]
@@ -66,12 +69,14 @@ pub(super) fn client(tls_ca_pem: Option<&str>) -> Result<Client, reqwest::Error>
     builder.build().map_err(reqwest::Error::without_url)
 }
 
-#[derive(Deserialize, PartialEq)]
+#[derive(Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct WireTool {
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     pub input_schema: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<Value>,
     #[serde(default)]
     pub annotations: Value,
@@ -131,6 +136,7 @@ pub(super) struct Connection {
     next_id: AtomicU32,
     title: Option<String>,
     supports_skills: bool,
+    supports_broker: bool,
 }
 
 impl Connection {
@@ -140,6 +146,14 @@ impl Connection {
 
     pub(super) fn supports_skills(&self) -> bool {
         self.supports_skills
+    }
+
+    pub(super) fn require_broker(&self) -> Result<(), DiscoveryError> {
+        if self.supports_broker {
+            Ok(())
+        } else {
+            Err(DiscoveryError::BrokerRequired)
+        }
     }
 
     pub(super) fn account_current(&self) -> bool {
@@ -168,6 +182,8 @@ impl Connection {
         let Some(capabilities) = discovery.get("capabilities").and_then(Value::as_object) else {
             return Err(DiscoveryError::InvalidReply);
         };
+        connection.supports_broker = matches!(connection.protocol, Protocol::Modern)
+            && discovery["capabilities"]["extensions"][BROKER_EXTENSION]["version"] == 1;
         connection.supports_skills = matches!(connection.protocol, Protocol::Modern)
             && discovery["capabilities"]["resources"].is_object()
             && discovery["capabilities"]["extensions"]["io.modelcontextprotocol/skills"]
@@ -189,6 +205,7 @@ impl Connection {
             next_id: AtomicU32::new(1),
             title: None,
             supports_skills: false,
+            supports_broker: false,
         }
     }
 

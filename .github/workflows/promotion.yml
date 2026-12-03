@@ -163,6 +163,9 @@ jobs:
           done
           worker=$(python3 packaging/mcp_worker.py "$ASSET")
           set -- cupel-bundle cupel cupel-acp "$worker" LICENSE-monty LICENSE README.md
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            set -- "$@" packaging/broker
+          fi
           if [[ "$ASSET" == cupel-linux-x86_64 ]]; then
             set -- "$@" packaging/protected
           fi

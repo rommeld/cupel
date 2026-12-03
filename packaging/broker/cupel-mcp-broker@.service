@@ -1,0 +1,23 @@
+[Unit]
+Description=Cupel MCP broker for %i
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=cupel-broker
+Group=cupel-broker
+Environment=CUPEL_HOME=/var/lib/cupel-mcp-broker
+StateDirectory=cupel-mcp-broker
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/local/bin/cupel mcp broker %i 9784 --policy /etc/cupel/mcp-broker.json
+Restart=on-failure
+RestartSec=10s
+StandardInput=null
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target
