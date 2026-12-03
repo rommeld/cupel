@@ -9,6 +9,7 @@ use thiserror::Error;
 
 mod account;
 mod artifacts;
+mod broker;
 mod catalog;
 mod dispatch;
 mod http;
@@ -24,6 +25,7 @@ mod tests;
 pub use account::{AccountAction, AccountError};
 pub use artifacts::ArtifactExportError;
 pub(crate) use artifacts::ArtifactStore;
+pub use broker::{BrokerError, serve_broker};
 pub use plugins::{
     AccountStatus, PluginChange, PluginEdit, PluginEditError, PluginRow, PluginView, Plugins,
     SessionOverrides, register_server,
@@ -36,6 +38,7 @@ pub(crate) use skills::{SkillPolicy, is_remote_skill_result};
 #[serde(rename_all = "kebab-case")]
 pub enum AuthMethod {
     None,
+    Broker,
     #[serde(rename = "oauth")]
     OAuth,
     Bearer,
@@ -49,11 +52,16 @@ impl AuthMethod {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
+            Self::Broker => "broker",
             Self::OAuth => "oauth",
             Self::Bearer => "bearer",
             Self::XApiKey => "x-api-key",
             Self::AuthorizationApiKey => "authorization-apikey",
         }
+    }
+
+    fn uses_credentials(self) -> bool {
+        !matches!(self, Self::None | Self::Broker)
     }
 }
 
@@ -124,7 +132,7 @@ impl Server {
 
     #[must_use]
     pub fn has_managed_account(&self) -> bool {
-        self.auth != AuthMethod::None && self.bearer_token_env_var.is_none()
+        self.auth.uses_credentials() && self.bearer_token_env_var.is_none()
     }
 
     fn same_binding(&self, other: &Self) -> bool {
@@ -191,7 +199,7 @@ pub enum ConfigError {
     #[error("invalid binding revision for MCP server {id:?}")]
     InvalidBindingRevision { id: String },
     #[error(
-        "tls_ca_pem for MCP server {id:?} requires auth = \"none\" and a nonempty PEM of at most 16 KiB"
+        "tls_ca_pem for MCP server {id:?} requires none or broker auth and a nonempty PEM of at most 16 KiB"
     )]
     InvalidTlsCa { id: String },
     #[error(
@@ -410,7 +418,7 @@ impl Registry {
                 return Err(ConfigError::InvalidBindingRevision { id });
             }
             if server.tls_ca_pem.as_ref().is_some_and(|pem| {
-                server.auth != AuthMethod::None || pem.trim().is_empty() || pem.len() > 16 * 1024
+                server.auth.uses_credentials() || pem.trim().is_empty() || pem.len() > 16 * 1024
             }) {
                 return Err(ConfigError::InvalidTlsCa { id });
             }

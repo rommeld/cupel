@@ -33,6 +33,8 @@ enum AppError {
     Arguments(String),
     #[error(transparent)]
     Mcp(#[from] cupel_coding_agent::mcp::PluginEditError),
+    #[error(transparent)]
+    Broker(#[from] cupel_coding_agent::mcp::BrokerError),
     #[error("could not determine current directory")]
     CurrentDirectory(#[source] std::io::Error),
     #[error("model selection error: {0}")]
@@ -228,7 +230,7 @@ async fn run() -> Result<Option<cupel_tui::sessions::Restart>, AppError> {
         })?;
     }
     if command.next_if(|arg| arg == "mcp").is_some() {
-        mcp_command::run(command)?;
+        mcp_command::run(command).await?;
         return Ok(None);
     }
     let args = parse_args(std::env::args().skip(1 + usize::from(protected)))

@@ -2,8 +2,8 @@
 
 Each release has three platform archives. Each contains `cupel`, `cupel-acp`, the
 versioned Monty worker, a `cupel-bundle` declaration, both licenses, `README.md`,
-and the ACP client examples under `examples/`. Archive names and `sha256sums.txt`
-stay unchanged.
+and the ACP client examples under `examples/`. Linux archives also include the
+[MCP broker systemd unit](broker/README.md). Archive names and `sha256sums.txt` stay unchanged.
 
 ## Automatic releases
 
@@ -220,14 +220,15 @@ MCP remains in preview.
 Ordinary installations use a named environment variable or an owner-only credential
 file for [MCP authentication](../docs/mcp-run.md#authenticate-to-a-server).
 These credentials are not isolated from other processes running as the same user.
-Mutation approval requires the [protected Linux x86_64 installation](protected/README.md).
+Direct mutation approval requires the [protected Linux x86_64 installation](protected/README.md).
+Ordinary installations can instead use a [separate broker](../docs/mcp-run.md#run-a-separate-broker).
 
 | Target | Isolation evidence |
 | --- | --- |
 | macOS arm64 | App Sandbox confined the test shell, but installed tools and an older sibling reached synthetic protected state. |
 | macOS x86_64 | No native isolation run. |
 | Linux x86_64, protected systemd installation | `check-protected.py` installs from the extracted archive and runs the TUI against a loopback MCP server. It checks cancel, approve, the returned issue link, workspace edits, shell jobs, hooks, undo, reload, and a sibling from v0.54.0. CI runs the fixture on a disposable Linux host. |
-| Ordinary Linux x86_64 and aarch64 | Native tools run under the session owner's identity. Writes are unavailable. |
+| Ordinary Linux x86_64 and aarch64 | Native tools run under the session owner's identity. Direct writes are unavailable. |
 
 Run `python3 packaging/probe-macos-workspace.py` on macOS with the Xcode
 command-line tools. The probe uses synthetic files, a loopback listener, and a

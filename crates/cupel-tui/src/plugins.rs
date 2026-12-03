@@ -324,6 +324,7 @@ fn row_label(row: &PluginRow<'_>) -> String {
         AccountStatus::SignedIn => "Signed in",
         AccountStatus::SignInRequired => "Sign-in required",
         AccountStatus::Environment => "Environment token",
+        AccountStatus::Broker => "Policy broker",
     };
     format!(
         "{} · {} · {connection} · {account}",

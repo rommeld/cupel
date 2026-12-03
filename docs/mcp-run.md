@@ -18,7 +18,7 @@ allow_read = ["list_issues", "get_owners"]
 
 Use only operations you have verified are read-only. Cupel also requires the server to declare `readOnlyHint: true`, but that claim is not proof. Omitting `allow_read` grants no calls from Python. There is no cross-server dispatch.
 
-For an anonymous server with a private certificate authority, set `tls_ca_pem` in its registration to the trusted CA certificate in PEM format. Use a TOML multiline string. Cupel uses only that CA for this registration and still checks the HTTPS hostname. The setting does not affect other registrations or system trust. Editing the endpoint or authentication method in `/plugin` clears the CA.
+For an anonymous server or a broker with a private certificate authority, set `tls_ca_pem` in its registration to the trusted CA certificate in PEM format. Use a TOML multiline string. Cupel uses only that CA for this registration and still checks the HTTPS hostname. The setting does not affect other registrations or system trust. Editing the endpoint or authentication method in `/plugin` clears the CA.
 
 ## Register a server from the command line
 
@@ -85,7 +85,47 @@ On ordinary macOS and Linux installations, Cupel saves OAuth credentials and tok
 
 ## Mutation approval
 
-Ordinary installations cannot approve MCP mutations. This restriction is independent of authentication.
+Use a separate broker for unattended writes from ordinary Cupel sessions, including macOS, plain mode, and ACP. Direct writes still require the protected Linux TUI.
+
+### Run a separate broker
+
+Run the broker under a dedicated account on a trusted host. The agent must not be able to read the credential store or change the broker or its policy. A separate `CUPEL_HOME` under the agent's own account is not an isolation boundary. Do not copy upstream credentials to the agent host.
+If you already signed in on the agent host, sign out there before switching. Revoke any upstream tokens that the agent host previously held.
+
+1. As the broker account, register the upstream server and sign in. For Linear, run `cupel mcp add linear --url https://mcp.linear.app/mcp`, then choose **Sign in** for `linear` in `/plugin`. To expose verified reads, set `allow_read` on the upstream registration. Leave that list empty to expose no reads.
+2. Set the [write policy](#limit-unattended-writes) and start the [systemd service](../packaging/broker/README.md). With another service manager, start `cupel mcp broker linear 9784 --policy /etc/cupel/mcp-broker.json` at boot under the broker account. The broker listens on `127.0.0.1:9784/mcp` without a terminal.
+3. Use an HTTPS reverse proxy to forward `/mcp` to the loopback listener. Restrict access to authorized clients, including access to the listener on the broker host. Anyone who can reach the broker can execute policy-authorized operations without confirmation. Do not expose it to the public internet. Configure the proxy to wait at least 40 seconds for a response and never retry POST requests.
+4. On the agent host, run `cupel mcp add linear --broker --url https://broker.example.net/mcp` with your proxy's HTTPS URL. Enable the registration in `/plugin`. For plain mode or ACP, save it as a project or global default. Do not sign in on the agent host. If you want code mode to call broker reads, grant the exact read names in the agent host's `allow_read` too.
+5. Ask Cupel to create an issue in the team allowed by the policy. The broker sends a matching request without a prompt and denies requests outside the policy.
+
+If the connection drops after submission, check the upstream server before asking again. Cupel and its broker do not replay writes. The broker forwards tools, not MCP resources or skills. Writes do not require the Monty worker.
+
+### Limit unattended writes
+
+Set `allow_write` to an object whose keys are exact upstream tool names. Each value is a JSON Schema for the allowed arguments. The schema must use `"type": "object"` and `"additionalProperties": false`. Only expose tools and argument values you want reachable clients to use without confirmation. Use `{"allow_write": {}}` to allow no writes.
+
+This example allows `save_issue` to create issues for one Linear team. Replace the placeholder with your team's ID. The policy rejects an `id` argument, which would update an existing issue.
+
+```json
+{
+	"allow_write": {
+		"save_issue": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["team", "title"],
+			"properties": {
+				"team": { "const": "YOUR-LINEAR-TEAM-ID" },
+				"title": { "type": "string", "minLength": 1 },
+				"description": { "type": "string" }
+			}
+		}
+	}
+}
+```
+
+Only the broker administrator should be able to edit the policy. When the policy or upstream registration changes, the broker stops accepting calls until you restart it. Restart after a tool changes to load the new catalog, and verify that the policy still authorizes only the intended operations.
+
+### Approve a direct write in the protected TUI
 
 1. Start the [protected Linux coding TUI](../packaging/protected/README.md).
 2. Register the server in `/plugin`. For Linear, use `https://mcp.linear.app/mcp` and choose OAuth. Select **Sign in** and open the displayed URL in a browser on the same machine. Enable the registration.
@@ -93,7 +133,7 @@ Ordinary installations cannot approve MCP mutations. This restriction is indepen
 4. Ask Cupel to create an issue. In **Review one MCP mutation**, check the registration, endpoint, wire tool name, and JSON arguments. For Linear, check the team, title, and description.
 5. To send the call, select **Send this operation once** and press **Enter**. To cancel without sending, press **Esc**. If the review does not fit, enlarge the terminal or cancel.
 
-Cupel returns the server's result, including the issue link if the server provided one. If the connection drops after dispatch, check the server before asking again. Cupel does not retry the write. Plain mode and ACP cannot approve writes.
+Cupel returns the server's result, including the issue link if the server provided one. If the connection drops after dispatch, check the server before asking again. Cupel does not retry the write.
 
 ## Run the preview
 

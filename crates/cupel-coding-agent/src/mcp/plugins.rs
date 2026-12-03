@@ -62,6 +62,7 @@ pub enum AccountStatus {
     SignedIn,
     SignInRequired,
     Environment,
+    Broker,
 }
 
 pub struct PluginRow<'a> {
@@ -293,6 +294,7 @@ fn plugin_rows<'a>(
             .selection(id, &config.project, overrides.as_ref()?);
         let account = match (server.auth(), connection) {
             _ if server.bearer_token_env_var().is_some() => AccountStatus::Environment,
+            (AuthMethod::Broker, _) => AccountStatus::Broker,
             (_, ServerStatus::AuthenticationRequired) => AccountStatus::SignInRequired,
             (AuthMethod::None, _) => AccountStatus::Anonymous,
             (_, ServerStatus::Ready { .. }) => AccountStatus::SignedIn,

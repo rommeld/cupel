@@ -46,7 +46,7 @@ impl WireValidators {
     }
 }
 
-fn validator(schema: &Value) -> Result<jsonschema::Validator, RunError> {
+pub(super) fn validator(schema: &Value) -> Result<jsonschema::Validator, RunError> {
     let mut nodes = 512;
     if schema.to_string().len() > MAX_SCHEMA_BYTES || !supported_schema(schema, 0, &mut nodes) {
         return Err(RunError::Schema);

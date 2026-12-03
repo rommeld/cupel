@@ -21,6 +21,9 @@ getrandom.workspace = true
 grep-matcher.workspace = true
 grep-regex.workspace = true
 grep-searcher.workspace = true
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 ignore.workspace = true
 jsonschema.workspace = true
 monty-pool.workspace = true
