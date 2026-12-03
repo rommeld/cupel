@@ -21,13 +21,17 @@ use crate::workspace_execution::WorkspaceExecution;
 
 mod skills;
 
-struct Request {
+pub(super) struct Request {
     path: String,
     headers: BTreeMap<String, String>,
     body: Value,
 }
 
 impl Request {
+    pub(super) fn body(&self) -> &Value {
+        &self.body
+    }
+
     async fn read(socket: &mut TcpStream) -> Self {
         let mut reader = BufReader::new(socket);
         let mut line = String::new();
@@ -57,7 +61,7 @@ impl Request {
     }
 }
 
-struct Reply {
+pub(super) struct Reply {
     status: &'static str,
     mime: &'static str,
     extra_headers: &'static str,
@@ -65,7 +69,7 @@ struct Reply {
 }
 
 impl Reply {
-    fn json(body: Value) -> Self {
+    pub(super) fn json(body: Value) -> Self {
         Self {
             status: "200 OK",
             mime: "application/json",
@@ -87,7 +91,7 @@ impl Reply {
     }
 }
 
-enum FixtureReply {
+pub(super) enum FixtureReply {
     Send(Reply),
     Paused(Reply, std::sync::Arc<tokio::sync::Barrier>),
     Disconnect,
@@ -112,7 +116,7 @@ async fn discover(
     .await
 }
 
-async fn with_fixture<T>(
+pub(super) async fn with_fixture<T>(
     definitions: &[(&str, AuthMethod)],
     defaults: &[&str],
     respond: impl Fn(&Request) -> FixtureReply,
@@ -231,7 +235,7 @@ fn modern_reply(request: &Request) -> FixtureReply {
     }
 }
 
-async fn describe(session: &McpSession, query: &str) -> Value {
+pub(super) async fn describe(session: &McpSession, query: &str) -> Value {
     let result = session
         .execute(
             "describe",

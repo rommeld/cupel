@@ -5,12 +5,13 @@ use ratatui::text::Line;
 use crate::plugins::{Action, label};
 use crate::theme::Theme;
 
-const AUTH_METHODS: [AuthMethod; 5] = [
+const AUTH_METHODS: [AuthMethod; 6] = [
     AuthMethod::None,
     AuthMethod::OAuth,
     AuthMethod::Bearer,
     AuthMethod::XApiKey,
     AuthMethod::AuthorizationApiKey,
+    AuthMethod::Broker,
 ];
 const MAX_FIELD_CHARS: usize = 2048;
 

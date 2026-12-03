@@ -2,14 +2,14 @@ name: Develop promotion
 
 on:
   pull_request:
-    branches: [main]
-    types: [closed]
+    branches: [develop, main]
+    types: [opened, synchronize, reopened, closed]
 
 permissions:
   contents: read
 
 concurrency:
-  group: develop-promotion
+  group: ${{ github.event.action == 'closed' && 'develop-promotion' || format('pull-request-{0}', github.event.pull_request.number) }}
   queue: max
 
 env:
@@ -19,10 +19,13 @@ env:
 
 jobs:
   verify:
+    name: ${{ github.event.action == 'closed' && 'verify' || 'test' }} (${{ matrix.os }})
     if: >-
-      github.event.pull_request.merged == true &&
-      github.event.pull_request.head.ref == 'develop' &&
-      github.event.pull_request.head.repo.full_name == github.repository
+      github.event.action != 'closed' ||
+      (github.event.pull_request.merged == true &&
+       github.event.pull_request.base.ref == 'main' &&
+       github.event.pull_request.head.ref == 'develop' &&
+       github.event.pull_request.head.repo.full_name == github.repository)
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest]
@@ -30,10 +33,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ env.MERGE_SHA }}
+          ref: ${{ github.event.pull_request.merged && env.MERGE_SHA || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Require a merge commit
+        if: github.event.pull_request.merged == true
         env:
           DEVELOP_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
@@ -48,6 +52,9 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Run workspace tests
         run: cargo test --workspace --locked
+      - name: Build the workspace
+        if: github.event.action != 'closed'
+        run: cargo build --workspace --locked
       - name: Check new Rust comments and blanket lint suppressions
         if: runner.os == 'Linux'
         run: cargo run --locked -p no-new-comments -- --base HEAD^1 --head HEAD --github-actions
@@ -78,6 +85,7 @@ jobs:
 
   prepare:
     needs: verify
+    if: github.event.pull_request.merged == true && github.event.pull_request.base.ref == 'main'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -163,6 +171,9 @@ jobs:
           done
           worker=$(python3 packaging/mcp_worker.py "$ASSET")
           set -- cupel-bundle cupel cupel-acp "$worker" LICENSE-monty LICENSE README.md
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            set -- "$@" packaging/broker
+          fi
           if [[ "$ASSET" == cupel-linux-x86_64 ]]; then
             set -- "$@" packaging/protected
           fi

@@ -35,9 +35,10 @@ mod tests {
 
     #[test]
     fn registration_defaults_to_oauth_without_signing_in() {
-        let cases: [(&str, &[&str], AuthMethod); 2] = [
+        let cases: [(&str, &[&str], AuthMethod); 3] = [
             ("default", &[], AuthMethod::OAuth),
             ("anonymous", &["--anonymous"], AuthMethod::None),
+            ("broker", &["--broker"], AuthMethod::Broker),
         ];
         for (case, flags, expected_auth) in cases {
             let home = Home::new(case);
