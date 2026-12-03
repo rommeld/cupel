@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use base64::Engine as _;
@@ -15,12 +16,13 @@ use cupel_core::sse::{ServerSentEvent, SseDecoder};
 use crate::auth::mcp::AuthError;
 use crate::mcp::account::Account;
 use crate::mcp::outcomes::CallOutcomes;
+use crate::mcp::stdio::StdioConnection;
 use crate::mcp::worker::RunError;
 
 pub(super) const MODERN_VERSION: &str = "2026-07-28";
 pub(super) const BROKER_EXTENSION: &str = "com.cupel/approval-broker";
-const LEGACY_VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
-const MAX_REPLY_BYTES: usize = 256 * 1024;
+pub(super) const LEGACY_VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
+pub(super) const MAX_REPLY_BYTES: usize = 256 * 1024;
 const MAX_PAGES: usize = 8;
 const MAX_TOOLS: usize = 128;
 const MAX_CURSOR_BYTES: usize = 1024;
@@ -36,13 +38,15 @@ pub(super) enum DiscoveryError {
     Account(#[source] AuthError),
     #[error("cannot reach the MCP endpoint")]
     Transport(#[source] reqwest::Error),
+    #[error("local MCP process I/O failed: {0}")]
+    Stdio(#[from] std::io::Error),
     #[error("MCP endpoint returned HTTP {0}")]
     Status(StatusCode),
     #[error("MCP endpoint does not advertise Cupel broker approval")]
     BrokerRequired,
     #[error("MCP server rejected the request (JSON-RPC code {0})")]
     Rpc(i64),
-    #[error("MCP server does not support a compatible Streamable HTTP protocol version")]
+    #[error("MCP server does not support a compatible protocol version")]
     Version,
     #[error("invalid MCP response")]
     InvalidReply,
@@ -128,10 +132,19 @@ enum Protocol {
     },
 }
 
-pub(super) struct Connection {
+pub(super) enum Connection {
+    Http(Box<HttpConnection>),
+    Stdio {
+        transport: StdioConnection,
+        title: String,
+    },
+}
+
+pub(super) struct HttpConnection {
     client: Client,
     endpoint: Url,
     account: Option<Account>,
+    all_tools: bool,
     protocol: Protocol,
     next_id: AtomicU32,
     title: Option<String>,
@@ -140,16 +153,19 @@ pub(super) struct Connection {
 }
 
 impl Connection {
-    pub(super) fn endpoint(&self) -> &Url {
-        &self.endpoint
+    pub(super) fn endpoint(&self) -> Option<&Url> {
+        match self {
+            Self::Http(http) => Some(&http.endpoint),
+            Self::Stdio { .. } => None,
+        }
     }
 
     pub(super) fn supports_skills(&self) -> bool {
-        self.supports_skills
+        matches!(self, Self::Http(http) if http.supports_skills)
     }
 
     pub(super) fn require_broker(&self) -> Result<(), DiscoveryError> {
-        if self.supports_broker {
+        if matches!(self, Self::Http(http) if http.supports_broker) {
             Ok(())
         } else {
             Err(DiscoveryError::BrokerRequired)
@@ -157,14 +173,36 @@ impl Connection {
     }
 
     pub(super) fn account_current(&self) -> bool {
-        self.account.as_ref().is_none_or(Account::current)
+        match self {
+            Self::Http(http) => http.account.as_ref().is_none_or(Account::current),
+            Self::Stdio { .. } => true,
+        }
     }
 
     pub(super) fn display_title(&self) -> &str {
-        self.title
-            .as_deref()
-            .or_else(|| self.endpoint.host_str())
-            .unwrap_or("MCP server")
+        match self {
+            Self::Http(http) => http
+                .title
+                .as_deref()
+                .or_else(|| http.endpoint.host_str())
+                .unwrap_or("MCP server"),
+            Self::Stdio { title, .. } => title,
+        }
+    }
+
+    pub(super) async fn discover_stdio(
+        command: &str,
+        args: &[String],
+        cwd: &Path,
+    ) -> Result<(Self, DiscoveredTools), DiscoveryError> {
+        let (transport, title, has_tools) = StdioConnection::connect(command, args, cwd).await?;
+        let connection = Self::Stdio { transport, title };
+        let tools = if has_tools {
+            connection.list_tools().await?
+        } else {
+            DiscoveredTools::default()
+        };
+        Ok((connection, tools))
     }
 
     pub(super) async fn discover(
@@ -172,7 +210,17 @@ impl Connection {
         endpoint: Url,
         account: Option<Account>,
     ) -> Result<(Self, DiscoveredTools), DiscoveryError> {
-        let mut connection = Self::new(client, endpoint, account);
+        Self::discover_with_access(client, endpoint, account, false).await
+    }
+
+    pub(super) async fn discover_with_access(
+        client: Client,
+        endpoint: Url,
+        account: Option<Account>,
+        all_tools: bool,
+    ) -> Result<(Self, DiscoveredTools), DiscoveryError> {
+        let mut connection = HttpConnection::new(client, endpoint, account);
+        connection.all_tools = all_tools;
         let discovery = connection.open().await?;
         let server_info = match connection.protocol {
             Protocol::Modern => &discovery["_meta"]["io.modelcontextprotocol/serverInfo"],
@@ -188,6 +236,7 @@ impl Connection {
             && discovery["capabilities"]["resources"].is_object()
             && discovery["capabilities"]["extensions"]["io.modelcontextprotocol/skills"]
                 .is_object();
+        let connection = Self::Http(Box::new(connection));
         let tools = if capabilities.contains_key("tools") {
             connection.list_tools().await?
         } else {
@@ -196,11 +245,152 @@ impl Connection {
         Ok((connection, tools))
     }
 
+    #[cfg(test)]
     pub(super) fn new(client: Client, endpoint: Url, account: Option<Account>) -> Self {
+        Self::Http(Box::new(HttpConnection::new(client, endpoint, account)))
+    }
+
+    pub(super) async fn list_tools(&self) -> Result<DiscoveredTools, DiscoveryError> {
+        let mut catalog = DiscoveredTools::default();
+        let mut names = BTreeSet::new();
+        let mut cursors = BTreeSet::new();
+        let mut params = json!({});
+        let direct = !matches!(self, Self::Http(http) if !http.all_tools);
+        let mut catalog_bytes = MAX_PAGES * MAX_REPLY_BYTES;
+        let mut pages = 0;
+        loop {
+            pages += 1;
+            let result = match self {
+                Self::Http(http) => {
+                    let (id, response) = http.request("tools/list", params).await?;
+                    read_reply(response, id).await?
+                }
+                Self::Stdio { transport, .. } => transport.request("tools/list", params).await?,
+            };
+            if direct {
+                // A server chooses its page size. Keep the same aggregate data budget
+                // when a trusted registration splits its catalog across more pages.
+                catalog_bytes = catalog_bytes
+                    .checked_sub(result.to_string().len())
+                    .ok_or(DiscoveryError::CatalogLimit)?;
+            }
+            let Ok(page) = serde_json::from_value::<ToolPage>(result) else {
+                return Err(DiscoveryError::InvalidReply);
+            };
+            let seen = catalog.tools.len() + catalog.invalid_count;
+            if !direct && page.tools.len() > MAX_TOOLS - seen {
+                return Err(DiscoveryError::CatalogLimit);
+            }
+            for definition in page.tools {
+                let Some(tool) = WireTool::from_definition(definition) else {
+                    catalog.invalid_count += 1;
+                    continue;
+                };
+                if !names.insert(tool.name.clone()) {
+                    return Err(DiscoveryError::InvalidReply);
+                }
+                catalog.tools.push(tool);
+            }
+            let Some(cursor) = page.next_cursor else {
+                catalog
+                    .tools
+                    .sort_by(|left, right| left.name.cmp(&right.name));
+                return Ok(catalog);
+            };
+            if cursor.is_empty()
+                || cursor.len() > MAX_CURSOR_BYTES
+                || !cursors.insert(cursor.clone())
+            {
+                return Err(DiscoveryError::InvalidReply);
+            }
+            if !direct && pages >= MAX_PAGES {
+                return Err(DiscoveryError::CatalogLimit);
+            }
+            params = json!({"cursor": cursor});
+        }
+    }
+
+    pub(super) async fn skill_request(
+        &self,
+        method: &str,
+        params: Value,
+        limit: usize,
+    ) -> Result<Value, DiscoveryError> {
+        let Self::Http(http) = self else {
+            return Err(DiscoveryError::InvalidReply);
+        };
+        if !http.supports_skills {
+            return Err(DiscoveryError::InvalidReply);
+        }
+        let (id, response) = http.request(method, params).await?;
+        let status = response.status();
+        if !(status.is_success() || status.is_client_error() || status.is_server_error()) {
+            return Err(DiscoveryError::Status(status));
+        }
+        let result = read_reply_body(response, id, limit).await?;
+        if !status.is_success() {
+            return Err(DiscoveryError::Status(status));
+        }
+        if result["resultType"] != "complete" {
+            return Err(DiscoveryError::UnsupportedResultType);
+        }
+        Ok(result)
+    }
+
+    pub(super) async fn call(
+        &self,
+        name: &str,
+        args: Value,
+        outcomes: &CallOutcomes,
+    ) -> Result<Value, RunError> {
+        let params = json!({"name": name, "arguments": args});
+        let http = match self {
+            Self::Http(http) => http,
+            Self::Stdio { transport, .. } => {
+                return outcomes
+                    .dispatch(async {
+                        transport
+                            .request("tools/call", params)
+                            .await
+                            .map_err(|error| match error {
+                                DiscoveryError::Rpc(code) => RunError::RemoteRejected(code),
+                                _ => RunError::RemoteReply,
+                            })
+                    })
+                    .await;
+            }
+        };
+        let id = http.next_id.fetch_add(1, Ordering::Relaxed);
+        let request = http
+            .prepare_post("tools/call", Some(id), params)
+            .map_err(|_error| RunError::RequestNotSent)?;
+        outcomes
+            .dispatch(async {
+                let response = http.send(request).await.map_err(|error| match error {
+                    DiscoveryError::AuthenticationRequired => RunError::RequestNotSent,
+                    _ => RunError::RemoteReply,
+                })?;
+                let status = response.status();
+                if !(status.is_success() || status.is_client_error() || status.is_server_error()) {
+                    return Err(RunError::RemoteReply);
+                }
+                match read_reply_body(response, id, MAX_REPLY_BYTES).await {
+                    Ok(result) if status.is_success() => Ok(result),
+                    Err(DiscoveryError::Rpc(code)) => Err(RunError::RemoteRejected(code)),
+                    _ => Err(RunError::RemoteReply),
+                }
+            })
+            .await
+    }
+}
+
+impl HttpConnection {
+    fn new(client: Client, endpoint: Url, account: Option<Account>) -> Self {
         Self {
             client,
             endpoint,
             account,
+            all_tools: false,
             protocol: Protocol::Modern,
             next_id: AtomicU32::new(1),
             title: None,
@@ -284,105 +474,6 @@ impl Connection {
         Ok(info)
     }
 
-    pub(super) async fn list_tools(&self) -> Result<DiscoveredTools, DiscoveryError> {
-        let mut catalog = DiscoveredTools::default();
-        let mut names = BTreeSet::new();
-        let mut cursors = BTreeSet::new();
-        let mut params = json!({});
-        for _ in 0..MAX_PAGES {
-            let (id, response) = self.request("tools/list", params).await?;
-            let result = read_reply(response, id).await?;
-            let Ok(page) = serde_json::from_value::<ToolPage>(result) else {
-                return Err(DiscoveryError::InvalidReply);
-            };
-            let seen = catalog.tools.len() + catalog.invalid_count;
-            if page.tools.len() > MAX_TOOLS - seen {
-                return Err(DiscoveryError::CatalogLimit);
-            }
-            for definition in page.tools {
-                let Some(tool) = WireTool::from_definition(definition) else {
-                    catalog.invalid_count += 1;
-                    continue;
-                };
-                if !names.insert(tool.name.clone()) {
-                    return Err(DiscoveryError::InvalidReply);
-                }
-                catalog.tools.push(tool);
-            }
-            let Some(cursor) = page.next_cursor else {
-                catalog
-                    .tools
-                    .sort_by(|left, right| left.name.cmp(&right.name));
-                return Ok(catalog);
-            };
-            if cursor.is_empty()
-                || cursor.len() > MAX_CURSOR_BYTES
-                || !cursors.insert(cursor.clone())
-            {
-                return Err(DiscoveryError::InvalidReply);
-            }
-            params = json!({"cursor": cursor});
-        }
-        Err(DiscoveryError::CatalogLimit)
-    }
-
-    pub(super) async fn skill_request(
-        &self,
-        method: &str,
-        params: Value,
-        limit: usize,
-    ) -> Result<Value, DiscoveryError> {
-        if !self.supports_skills {
-            return Err(DiscoveryError::InvalidReply);
-        }
-        let (id, response) = self.request(method, params).await?;
-        let status = response.status();
-        if !(status.is_success() || status.is_client_error() || status.is_server_error()) {
-            return Err(DiscoveryError::Status(status));
-        }
-        let result = read_reply_body(response, id, limit).await?;
-        if !status.is_success() {
-            return Err(DiscoveryError::Status(status));
-        }
-        if result["resultType"] != "complete" {
-            return Err(DiscoveryError::UnsupportedResultType);
-        }
-        Ok(result)
-    }
-
-    pub(super) async fn call(
-        &self,
-        name: &str,
-        args: Value,
-        outcomes: &CallOutcomes,
-    ) -> Result<Value, RunError> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let request = self
-            .prepare_post(
-                "tools/call",
-                Some(id),
-                json!({"name": name, "arguments": args}),
-            )
-            .map_err(|_error| RunError::RequestNotSent)?;
-        outcomes
-            .dispatch(async {
-                let response = self.send(request).await.map_err(|error| match error {
-                    DiscoveryError::AuthenticationRequired => RunError::RequestNotSent,
-                    _ => RunError::RemoteReply,
-                })?;
-                let status = response.status();
-                if !(status.is_success() || status.is_client_error() || status.is_server_error()) {
-                    return Err(RunError::RemoteReply);
-                }
-                match read_reply_body(response, id, MAX_REPLY_BYTES).await {
-                    Ok(result) if status.is_success() => Ok(result),
-                    Err(DiscoveryError::Rpc(code)) => Err(RunError::RemoteRejected(code)),
-                    _ => Err(RunError::RemoteReply),
-                }
-            })
-            .await
-    }
-
     async fn request(
         &self,
         method: &str,
@@ -439,11 +530,7 @@ impl Connection {
             .header(ACCEPT, "application/json, text/event-stream");
         match &self.protocol {
             Protocol::Modern => {
-                params["_meta"] = json!({
-                    "io.modelcontextprotocol/protocolVersion": MODERN_VERSION,
-                    "io.modelcontextprotocol/clientInfo": client_info(),
-                    "io.modelcontextprotocol/clientCapabilities": {},
-                });
+                params["_meta"] = request_metadata();
                 request = request
                     .header(PROTOCOL_VERSION, MODERN_VERSION)
                     .header("mcp-method", method);
@@ -490,7 +577,7 @@ fn encode_mcp_name(value: &str) -> Cow<'_, str> {
     }
 }
 
-fn sanitize_title(title: &str) -> Option<String> {
+pub(super) fn sanitize_title(title: &str) -> Option<String> {
     let title: String = title.chars().take(MAX_TITLE_CHARS)
         .filter(|ch| !matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
         .map(|ch| if ch.is_control() || ch.is_whitespace() { ' ' } else { ch })
@@ -499,7 +586,15 @@ fn sanitize_title(title: &str) -> Option<String> {
     (!title.is_empty()).then(|| title.to_owned())
 }
 
-fn client_info() -> Value {
+pub(super) fn request_metadata() -> Value {
+    json!({
+        "io.modelcontextprotocol/protocolVersion": MODERN_VERSION,
+        "io.modelcontextprotocol/clientInfo": client_info(),
+        "io.modelcontextprotocol/clientCapabilities": {},
+    })
+}
+
+pub(super) fn client_info() -> Value {
     json!({"name": "cupel", "version": env!("CARGO_PKG_VERSION")})
 }
 
@@ -588,9 +683,17 @@ fn decode_events(
 }
 
 fn decode_reply(body: &[u8], id: u32, streamed: bool) -> Result<Option<Value>, DiscoveryError> {
-    let Ok(mut envelope) = serde_json::from_slice::<Value>(body) else {
+    let Ok(envelope) = serde_json::from_slice::<Value>(body) else {
         return Err(DiscoveryError::InvalidReply);
     };
+    decode_envelope(envelope, id, streamed)
+}
+
+pub(super) fn decode_envelope(
+    mut envelope: Value,
+    id: u32,
+    streamed: bool,
+) -> Result<Option<Value>, DiscoveryError> {
     if envelope["jsonrpc"] != "2.0" {
         return Err(DiscoveryError::InvalidReply);
     }

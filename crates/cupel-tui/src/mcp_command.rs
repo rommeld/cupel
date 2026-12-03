@@ -7,8 +7,8 @@ use cupel_coding_agent::resources;
 
 use crate::AppError;
 
-const USAGE: &str = "usage: cupel mcp add <name> --url <https-url> [--broker | --anonymous | --oauth | --oauth-client-id <id> [--oauth-client-secret <secret>] | --bearer-token-env-var <name>]\n       cupel mcp broker <upstream-registration> <loopback-port> --policy <file.json>";
-const HELP: &str = "Register an HTTPS MCP server without connecting or signing in.\nThe default is dynamic OAuth client registration (--oauth). Use --oauth-client-id for a preregistered client.\nUse --anonymous for a server that does not require credentials or --broker for a separately hosted Cupel approval broker.\nA client secret is stored in the Cupel home config.toml. Command-line values may be visible to local processes.\nOpen /plugin to sign in if needed and enable the server.";
+const USAGE: &str = "usage: cupel mcp add <name> -- <command> [args...]\n       cupel mcp add <name> --url <https-url> [--all-tools] [--broker | --anonymous | --oauth | --oauth-client-id <id> [--oauth-client-secret <secret>] | --bearer-token-env-var <name>]\n       cupel mcp broker <upstream-registration> <loopback-port> --policy <file.json>";
+const HELP: &str = "Cupel launches an enabled local MCP command over stdio in a trusted project. The agent can call every tool it provides.\nFor a hosted HTTPS server, --all-tools lets the TUI ask for confirmation before any call outside the approved reads.\nHTTPS authentication defaults to OAuth. Use --oauth-client-id for a preregistered client, --anonymous for public access, or --broker for a Cupel approval broker.\nA client secret is stored in the Cupel home config.toml. Command-line values may be visible to local processes.\nOpen /plugin to sign in if needed and enable the registration.";
 
 pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), AppError> {
     let args: Vec<String> = args
@@ -21,7 +21,10 @@ pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), AppE
     let action = args.next();
     if matches!(action, Some("--help" | "-h"))
         || (matches!(action, Some("add" | "broker"))
-            && args.clone().any(|arg| matches!(arg, "--help" | "-h")))
+            && args
+                .clone()
+                .take_while(|arg| *arg != "--")
+                .any(|arg| matches!(arg, "--help" | "-h")))
     {
         let _ = writeln!(std::io::stdout(), "{USAGE}\n\n{HELP}");
         return Ok(());
@@ -50,7 +53,27 @@ pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), AppE
         .next()
         .filter(|name| !name.starts_with('-'))
         .ok_or_else(|| AppError::Arguments(USAGE.into()))?;
-    let (mut oauth, mut anonymous, mut broker) = (false, false, false);
+    let server = if args.clone().next() == Some("--") {
+        args.next();
+        let command = args
+            .next()
+            .ok_or_else(|| AppError::Arguments("expected an MCP command after --".into()))?;
+        Server::stdio_registration(command.to_owned(), args.map(str::to_owned).collect())?
+    } else {
+        remote_registration(args)?
+    };
+    let next_step = if server.auth() == AuthMethod::OAuth {
+        "Sign in and enable it in /plugin."
+    } else {
+        "Enable it in /plugin."
+    };
+    register_server(&home()?, name, server)?;
+    let _ = writeln!(std::io::stdout(), "Registered {name}. {next_step}");
+    Ok(())
+}
+
+fn remote_registration<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<Server, AppError> {
+    let (mut oauth, mut anonymous, mut broker, mut all_tools) = (false, false, false, false);
     let (mut url, mut client_id, mut secret, mut bearer) = (None, None, None, None);
     while let Some(flag) = args.next() {
         let slot = match flag {
@@ -68,6 +91,10 @@ pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), AppE
             }
             "--broker" if !broker => {
                 broker = true;
+                continue;
+            }
+            "--all-tools" if !all_tools => {
+                all_tools = true;
                 continue;
             }
             _ => return Err(AppError::Arguments(USAGE.into())),
@@ -113,14 +140,11 @@ pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), AppE
             ));
         }
     };
-    let next_step = if server.auth() == AuthMethod::OAuth {
-        "Sign in and enable it in /plugin."
+    if all_tools {
+        Ok(server.with_all_tools()?)
     } else {
-        "Enable it in /plugin."
-    };
-    register_server(&home()?, name, server)?;
-    let _ = writeln!(std::io::stdout(), "Registered {name}. {next_step}");
-    Ok(())
+        Ok(server)
+    }
 }
 
 fn home() -> Result<std::path::PathBuf, AppError> {

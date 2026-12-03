@@ -104,7 +104,7 @@ disable = ["notion"]
         );
         assert_eq!(database.server.auth(), AuthMethod::AuthorizationApiKey);
         assert_eq!(
-            database.server.url().query(),
+            database.server.url().unwrap().query(),
             Some("project_ref=payments&read_only=true")
         );
 
@@ -310,6 +310,7 @@ disable = ["db"]
         ];
         let unsupported_config = [
             "url = 'https://a.invalid/mcp'\nheaders = { authorization = 'fake-secret' }\n",
+            "url = 'https://a.invalid/mcp'\ncommand = 'fake-secret'\n",
             "command = 'fake-secret'\nargs = ['mcp']\nenv = { KEY = 'fake-secret' }\n",
             "url = ['fake-secret'\n",
         ];

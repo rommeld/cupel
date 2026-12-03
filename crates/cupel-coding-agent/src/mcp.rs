@@ -17,6 +17,7 @@ mod outcomes;
 mod plugins;
 mod session;
 mod skills;
+mod stdio;
 mod worker;
 
 #[cfg(test)]
@@ -67,8 +68,9 @@ impl AuthMethod {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Server {
-    url: Url,
+    transport: Transport,
     auth: AuthMethod,
+    all_tools: bool,
     bearer_token_env_var: Option<String>,
     allow_read: BTreeSet<String>,
     binding_revision: Option<String>,
@@ -76,23 +78,83 @@ pub struct Server {
     tls_ca_pem: Option<Box<str>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Transport {
+    Https(Url),
+    Stdio { command: String, args: Vec<String> },
+}
+
 impl Server {
     pub fn registration(url: &str, auth: AuthMethod) -> Result<Self, PluginEditError> {
         let url = parse_endpoint(url).map_err(PluginEditError::InvalidEndpoint)?;
-        Ok(Self {
-            url,
+        Ok(Self::new(Transport::Https(url), auth))
+    }
+
+    fn new(transport: Transport, auth: AuthMethod) -> Self {
+        Self {
+            transport,
             auth,
+            all_tools: false,
             bearer_token_env_var: None,
             allow_read: BTreeSet::new(),
             binding_revision: None,
             oauth: None,
             tls_ca_pem: None,
-        })
+        }
+    }
+
+    pub fn stdio_registration(command: String, args: Vec<String>) -> Result<Self, PluginEditError> {
+        if command.trim().is_empty()
+            || command.contains('\0')
+            || args.iter().any(|arg| arg.contains('\0'))
+        {
+            return Err(PluginEditError::InvalidCommand);
+        }
+        Ok(Self::new(
+            Transport::Stdio { command, args },
+            AuthMethod::None,
+        ))
+    }
+
+    pub fn with_all_tools(mut self) -> Result<Self, PluginEditError> {
+        if self.auth == AuthMethod::Broker {
+            return Err(PluginEditError::BrokerAllTools);
+        }
+        self.all_tools = self.url().is_some();
+        Ok(self)
     }
 
     #[must_use]
-    pub fn url(&self) -> &Url {
-        &self.url
+    pub fn all_tools(&self) -> bool {
+        self.all_tools || self.stdio().is_some()
+    }
+
+    #[must_use]
+    pub fn url(&self) -> Option<&Url> {
+        match &self.transport {
+            Transport::Https(url) => Some(url),
+            Transport::Stdio { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub fn stdio(&self) -> Option<(&str, &[String])> {
+        match &self.transport {
+            Transport::Https(_) => None,
+            Transport::Stdio { command, args } => Some((command, args)),
+        }
+    }
+
+    #[must_use]
+    pub fn display_target(&self) -> String {
+        match &self.transport {
+            Transport::Https(url) => url.to_string(),
+            Transport::Stdio { command, args } => std::iter::once(command)
+                .chain(args)
+                .map(|arg| serde_json::Value::from(arg.as_str()).to_string())
+                .collect::<Vec<_>>()
+                .join(" "),
+        }
     }
 
     /// Register a preconfigured OAuth client. The secret never goes in the browser URL.
@@ -137,6 +199,7 @@ impl Server {
 
     fn same_binding(&self, other: &Self) -> bool {
         self.binding_revision == other.binding_revision
+            && self.all_tools == other.all_tools
             && self.same_destination(other)
             && self.bearer_token_env_var == other.bearer_token_env_var
             && self.oauth == other.oauth
@@ -144,7 +207,7 @@ impl Server {
     }
 
     pub(super) fn same_destination(&self, other: &Self) -> bool {
-        self.url == other.url && self.auth == other.auth
+        self.transport == other.transport && self.auth == other.auth
     }
 }
 
@@ -191,11 +254,15 @@ pub enum ConfigError {
     #[error("invalid TOML or unsupported MCP fields near line {line}")]
     InvalidToml { line: usize },
     #[error(
-        "unsupported MCP table [{table}]; use [mcp.servers.<id>] with a remote HTTPS `url` and an `auth` method"
+        "unsupported MCP table [{table}]; use [mcp.servers.<id>] with a local `command` or an HTTPS `url` and `auth` method"
     )]
     UnsupportedMcpTable { table: &'static str },
     #[error("invalid endpoint for MCP server {id:?}: {reason}")]
     InvalidEndpoint { id: String, reason: &'static str },
+    #[error("MCP server {id:?} requires a nonempty command and NUL-free arguments")]
+    InvalidCommand { id: String },
+    #[error("MCP broker registration {id:?} cannot enable all_tools")]
+    BrokerAllTools { id: String },
     #[error("invalid binding revision for MCP server {id:?}")]
     InvalidBindingRevision { id: String },
     #[error(
@@ -252,8 +319,24 @@ struct RegistryConfig {
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum ServerConfig {
+    Https(HttpsConfig),
+    Stdio(StdioConfig),
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ServerConfig {
+struct StdioConfig {
+    command: String,
+    #[serde(default)]
+    args: Vec<String>,
+    binding_revision: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HttpsConfig {
     url: String,
     auth: AuthMethod,
     bearer_token_env_var: Option<String>,
@@ -262,6 +345,8 @@ struct ServerConfig {
     tls_ca_pem: Option<Box<str>>,
     #[serde(default)]
     allow_read: BTreeSet<String>,
+    #[serde(default)]
+    all_tools: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -404,10 +489,35 @@ impl Registry {
             global_defaults: mcp.default,
             project_defaults: mcp.projects,
         };
-        for (id, server) in mcp.servers {
-            let url = match parse_endpoint(&server.url) {
-                Ok(url) => url,
-                Err(reason) => return Err(ConfigError::InvalidEndpoint { id, reason }),
+        for (id, config) in mcp.servers {
+            let server = match config {
+                ServerConfig::Stdio(local) => {
+                    let mut server = Server::stdio_registration(local.command, local.args)
+                        .map_err(|_invalid| ConfigError::InvalidCommand { id: id.clone() })?;
+                    server.binding_revision = local.binding_revision;
+                    server
+                }
+                ServerConfig::Https(remote) => {
+                    let url = parse_endpoint(&remote.url).map_err(|reason| {
+                        ConfigError::InvalidEndpoint {
+                            id: id.clone(),
+                            reason,
+                        }
+                    })?;
+                    if remote.all_tools && remote.auth == AuthMethod::Broker {
+                        return Err(ConfigError::BrokerAllTools { id });
+                    }
+                    Server {
+                        transport: Transport::Https(url),
+                        auth: remote.auth,
+                        all_tools: remote.all_tools,
+                        bearer_token_env_var: remote.bearer_token_env_var,
+                        allow_read: remote.allow_read,
+                        binding_revision: remote.binding_revision,
+                        oauth: remote.oauth,
+                        tls_ca_pem: remote.tls_ca_pem,
+                    }
+                }
             };
             if server.binding_revision.as_ref().is_some_and(|revision| {
                 revision.len() != 16
@@ -438,18 +548,7 @@ impl Registry {
             {
                 return Err(ConfigError::InvalidOAuth { id });
             }
-            registry.servers.insert(
-                id,
-                Server {
-                    url,
-                    auth: server.auth,
-                    bearer_token_env_var: server.bearer_token_env_var,
-                    allow_read: server.allow_read,
-                    binding_revision: server.binding_revision,
-                    oauth: server.oauth,
-                    tls_ca_pem: server.tls_ca_pem,
-                },
-            );
+            registry.servers.insert(id, server);
         }
         registry.validate_ids(registry.global_defaults.iter(), "global defaults")?;
         for (project, defaults) in &registry.project_defaults {

@@ -347,7 +347,10 @@ async fn approve(
         question: format!(
             "Activate MCP skill {:?} from server {server_id:?} ({}) at {}?",
             entry.name(),
-            server.connection.endpoint(),
+            server
+                .connection
+                .endpoint()
+                .ok_or(SkillError::InvalidEntry)?,
             entry.uri()
         ),
         options: vec![

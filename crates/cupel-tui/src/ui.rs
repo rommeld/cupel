@@ -2486,7 +2486,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn plugin_popup_registers_rebinds_and_removes_without_touching_other_aliases() {
         use crate::app::ReloadTarget;
-        use cupel_coding_agent::mcp::SelectionSource;
+        use cupel_coding_agent::mcp::{self, SelectionSource, Server};
         use tokio::net::TcpListener;
 
         fn control(app: &mut App, ch: char) {
@@ -2591,12 +2591,8 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
         press(&mut app, KeyCode::Enter);
         tokio::join!(app.apply_pending_plugin(), observe_connection(&replacement));
-        assert!(
-            app.meta
-                .plugins
-                .rows()
-                .any(|row| row.id == "tracker" && row.server.url().as_str() == new_url)
-        );
+        assert!(app.meta.plugins.rows().any(|row| row.id == "tracker"
+            && row.server.url().is_some_and(|url| url.as_str() == new_url)));
         assert_eq!(
             sibling
                 .meta
@@ -2655,6 +2651,16 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>(),
             ["alias"]
         );
+        let local = Server::stdio_registration("local-mcp".to_owned(), Vec::new()).unwrap();
+        mcp::register_server(&root.join("home"), "local", local).unwrap();
+        let mut app = app.hot_reload(ReloadTarget::Current).await;
+        choose(&mut app, "local", 8);
+        let screen = draw(&mut app, 108, 22);
+        assert!(screen.contains("Remove registration: local?"), "{screen}");
+        assert!(screen.contains("local-mcp"), "{screen}");
+        press(&mut app, KeyCode::Enter);
+        app.apply_pending_plugin().await;
+        assert!(app.meta.plugins.rows().all(|row| row.id != "local"));
         assert!(!root.join("home/auth.json").exists());
         std::fs::remove_dir_all(root).unwrap();
     }

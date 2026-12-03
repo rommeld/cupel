@@ -4,6 +4,7 @@ use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
+use crate::mcp::Server;
 use crate::mcp::dispatch::WireValidators;
 use crate::mcp::http::WireTool;
 
@@ -19,7 +20,7 @@ pub(super) const PYTHON_HEADER: &str = "from typing import NotRequired, TypedDic
 
 pub(super) struct CatalogTool {
     wire: WireTool,
-    python_name: String,
+    name: String,
     declaration: String,
     validators: Option<WireValidators>,
 }
@@ -30,7 +31,7 @@ impl CatalogTool {
     }
 
     pub(super) fn alias(&self) -> &str {
-        &self.python_name
+        &self.name
     }
 
     pub(super) fn declaration(&self) -> &str {
@@ -41,12 +42,25 @@ impl CatalogTool {
         self.validators.as_ref()
     }
 
-    pub(super) fn new(wire: WireTool, server: &str, validators: Option<WireValidators>) -> Self {
-        let python_name = python_alias(server, &wire.name);
-        let declaration = declaration(&python_name, &wire);
+    pub(super) fn new(wire: WireTool, id: &str, server: &Server) -> Self {
+        let validators = if wire.read_only()
+            && server.stdio().is_none()
+            && (server.all_tools() || server.allow_read.contains(&wire.name))
+        {
+            WireValidators::new(&wire).ok()
+        } else {
+            None
+        };
+        let (name, declaration) = if server.all_tools() {
+            (wire.name.clone(), String::new())
+        } else {
+            let name = python_alias(id, &wire.name);
+            let declaration = declaration(&name, &wire);
+            (name, declaration)
+        };
         Self {
             wire,
-            python_name,
+            name,
             declaration,
             validators,
         }
@@ -98,6 +112,24 @@ struct Match<'tool> {
     description: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     revision: Option<&'tool str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    call: Option<DirectCall>,
+    #[serde(rename = "inputSchema", skip_serializing_if = "Option::is_none")]
+    input_schema: Option<&'tool Value>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum DirectCall {
+    Local,
+    Read,
+    Approval,
+    Unavailable,
+}
+
+pub(super) enum ToolAccess<'tool> {
+    Python(Option<&'tool str>),
+    Direct(DirectCall),
 }
 
 #[derive(Serialize)]
@@ -105,11 +137,14 @@ pub(super) struct Description<'tool> {
     tools: Vec<Match<'tool>>,
     python: String,
     truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_offset: Option<usize>,
 }
 
 pub(super) fn describe<'tool>(
-    tools: impl Iterator<Item = (&'tool str, &'tool CatalogTool, Option<&'tool str>)>,
+    tools: impl Iterator<Item = (&'tool str, &'tool CatalogTool, ToolAccess<'tool>)>,
     query: &str,
+    offset: usize,
 ) -> Description<'tool> {
     let query = query.to_lowercase();
     let words: Vec<&str> = query.split_whitespace().collect();
@@ -117,33 +152,52 @@ pub(super) fn describe<'tool>(
         tools: Vec::new(),
         python: String::new(),
         truncated: false,
+        next_offset: None,
     };
-    for (server, tool, revision) in tools {
+    let mut skipped = 0;
+    for (server, tool, access) in tools {
         let description = bounded_label(tool.wire.description.as_deref().unwrap_or_default(), 256);
-        let haystack = format!(
-            "{server} {} {} {description}",
-            tool.python_name, tool.wire.name
-        )
-        .to_lowercase();
+        let haystack =
+            format!("{server} {} {} {description}", tool.name, tool.wire.name).to_lowercase();
         if !words.iter().all(|word| haystack.contains(*word)) {
             continue;
         }
+        if skipped < offset {
+            skipped += 1;
+            continue;
+        }
         if result.tools.len() == MAX_MATCHES
-            || result.python.len() + tool.declaration.len() + PYTHON_HEADER.len() > MAX_PYTHON_BYTES
+            || (matches!(access, ToolAccess::Python(_))
+                && result.python.len() + tool.declaration.len() + PYTHON_HEADER.len()
+                    > MAX_PYTHON_BYTES)
         {
             result.truncated = true;
+            result.next_offset = Some(skipped + result.tools.len());
             break;
         }
-        if result.python.is_empty() {
-            result.python.push_str(PYTHON_HEADER);
-        }
-        result.python.push_str(&tool.declaration);
+        let (name, revision, call, input_schema) = match access {
+            ToolAccess::Direct(call) => (
+                tool.wire.name.as_str(),
+                None,
+                Some(call),
+                Some(&tool.wire.input_schema),
+            ),
+            ToolAccess::Python(revision) => {
+                if result.python.is_empty() {
+                    result.python.push_str(PYTHON_HEADER);
+                }
+                result.python.push_str(&tool.declaration);
+                (tool.alias(), revision, None, None)
+            }
+        };
         result.tools.push(Match {
             server,
             server_label: bounded_label(server, 96),
-            name: &tool.python_name,
+            name,
             description,
             revision,
+            call,
+            input_schema,
         });
     }
     result

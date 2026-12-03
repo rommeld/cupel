@@ -1,8 +1,62 @@
-# MCP code mode preview
+# MCP tools in Cupel
+
+## Use a local MCP program
+
+Install the MCP program and give Cupel its executable and any arguments. This example uses the
+[filesystem MCP server](https://github.com/modelcontextprotocol/servers/tree/main/src/filesystem).
+With `mcp-server-filesystem` on your `PATH`, run this in the directory you want to share.
+
+```sh
+cupel mcp add files -- mcp-server-filesystem "$PWD"
+```
+
+Start Cupel in a trusted project. Open `/plugin`, select `files`, and enable it for the
+session or save a project default. Ask the agent to list the directory. Cupel launches the
+program in the project directory and communicates over standard input and output. Each
+argument after the executable is passed literally. The program inherits Cupel's launch
+environment. Enabling the program grants the agent
+all the tools it advertises, including writes, under your local account.
+
+For plain mode and ACP, save a project or global default. You can also configure an installed
+program in the Cupel home `config.toml` directly. This example enables it by default:
+
+```toml
+[mcp]
+default = ["files"]
+
+[mcp.servers.files]
+command = "mcp-server-filesystem"
+args = ["/absolute/path/to/shared-directory"]
+```
+
+## Use all tools from a hosted MCP
+
+```sh
+cupel mcp add linear --url https://mcp.linear.app/mcp --all-tools
+```
+
+In the ordinary macOS or Linux TUI, open `/plugin`, select `linear`, choose **Sign in**, and
+enable it. Ask the agent to create an issue. Cupel connects directly to Linear and shows you
+the endpoint, tool, and exact arguments. Choose **Send this operation once** to proceed or
+press **Esc** to cancel. Cupel handles the call on your machine, so you only need the
+provider's endpoint and your account.
+
+For an existing registration, set `all_tools = true` in its `[mcp.servers.<id>]` table in
+the home `config.toml` and run `/hot-reload`. By default the TUI asks before every hosted
+call in this mode. To permit a verified read without a prompt, list its exact tool name in
+`allow_read`. The server must also declare it read-only. Plain mode and ACP can use these
+reads. Hosted tools requiring a confirmation are available in the TUI.
+
+The agent discovers tools by name and input schema with `mcp`'s `describe` operation and
+calls them with `call`. This works without installing the Python code-mode worker.
+Direct calls return the MCP content and structured data, and supported images reach vision models
+as images.
+
+## Python code mode for reads
 
 `mcp.run` executes a short Python script in a fresh Monty subprocess. Each run can call approved read tools on one selected MCP server. Cupel validates arguments and structured results against the server's schemas. It rechecks the current home configuration and tool definition before each remote call.
 
-## Authorize read tools
+### Authorize read tools
 
 Add exact MCP wire tool names to `allow_read` in the Cupel home `config.toml`:
 
@@ -85,7 +139,9 @@ On ordinary macOS and Linux installations, Cupel saves OAuth credentials and tok
 
 ## Mutation approval
 
-Use a separate broker for unattended writes from ordinary Cupel sessions, including macOS, plain mode, and ACP. Direct writes still require the protected Linux TUI.
+For interactive hosted writes, use the [hosted MCP setup](#use-all-tools-from-a-hosted-mcp).
+For unattended hosted writes, Cupel also supports a separately managed broker that enforces a write policy.
+The protected Linux TUI provides a separate workspace identity for interactive approvals.
 
 ### Run a separate broker
 

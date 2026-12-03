@@ -532,8 +532,10 @@ async fn registration_changes_while_skill_replies_are_in_flight() {
                 let change_registration = async {
                     gate.wait().await;
                     if matches!(pause, Pause::SupportingFile | Pause::Refresh) {
-                        binding.lock().unwrap().as_mut().unwrap().url =
-                            "https://replacement.invalid/mcp".parse().unwrap();
+                        binding.lock().unwrap().as_mut().unwrap().transport =
+                            crate::mcp::Transport::Https(
+                                "https://replacement.invalid/mcp".parse().unwrap(),
+                            );
                     } else {
                         binding.lock().unwrap().take();
                     }

@@ -106,7 +106,7 @@ impl Account {
         let current = || require_binding(&self.home, &self.id, &self.registration).is_ok();
         match &self.credential {
             Credential::Environment(header) => {
-                if request.url() != self.registration.url() || !current() {
+                if Some(request.url()) != self.registration.url() || !current() {
                     return Err(AuthError::Changed);
                 }
                 request.headers_mut().insert(AUTHORIZATION, header.clone());
@@ -131,10 +131,11 @@ fn profile(server: &Server) -> &str {
 }
 
 fn binding(store: &Store<'_>, id: &str, server: &Server) -> Result<Binding, AccountError> {
+    let endpoint = server.url().ok_or(AccountError::Unavailable)?.as_str();
     if server.auth() != AuthMethod::OAuth {
         return Ok(Binding::static_header(
             id,
-            server.url().as_str(),
+            endpoint,
             profile(server),
             server.auth(),
         )?);
@@ -144,7 +145,7 @@ fn binding(store: &Store<'_>, id: &str, server: &Server) -> Result<Binding, Acco
         return Err(AuthError::Changed.into());
     };
     if saved.registration != id
-        || saved.endpoint != server.url().as_str()
+        || saved.endpoint != endpoint
         || saved.profile != profile(server)
         || server.oauth.as_ref().is_some_and(|settings| {
             settings.issuer.as_ref().is_some_and(|pin| pin != issuer)
@@ -169,7 +170,7 @@ async fn discover_saved(
     };
     Ok(store
         .discover_oauth(
-            server.url().as_str(),
+            server.url().ok_or(AccountError::Unavailable)?.as_str(),
             issuer,
             server.oauth.as_ref().map_or_else(
                 || ClientRegistration::new(client_id.clone(), None),
@@ -261,7 +262,7 @@ pub(super) async fn sign_in(
     let settings = server.oauth.as_deref();
     let oauth = store
         .prepare_login(
-            server.url().as_str(),
+            server.url().ok_or(AccountError::Unavailable)?.as_str(),
             settings.and_then(|s| s.issuer.as_deref()),
             settings.and_then(|s| s.client_id.as_deref().map(|id| s.registration(id))),
             &redirect,

@@ -42,10 +42,10 @@ async fn ordinary_session_submits_writes_only_through_the_broker() {
         },
         async |mut registry| {
             let mut broker_registration = registry.servers["misconfigured"].clone();
-            let (connection, catalog) = Connection::discover(http::client(None).unwrap(), registry.servers["direct"].url().clone(), None).await.unwrap();
+            let (connection, catalog) = Connection::discover(http::client(None).unwrap(), registry.servers["direct"].url().unwrap().clone(), None).await.unwrap();
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-            broker_registration.url = format!("http://{}/mcp", listener.local_addr().unwrap()).parse().unwrap();
-            let broker_url = broker_registration.url().clone();
+            broker_registration.transport = crate::mcp::Transport::Https(format!("http://{}/mcp", listener.local_addr().unwrap()).parse().unwrap());
+            let broker_url = broker_registration.url().unwrap().clone();
             registry.servers.insert("broker".into(), broker_registration);
             registry.global_defaults.insert("broker".into());
             let policy = WritePolicy::parse(br#"{"allow_write":{"create_issue":{

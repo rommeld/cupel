@@ -53,6 +53,8 @@ pub enum BrokerError {
     Registration(String),
     #[error("a broker cannot use a broker registration as its upstream")]
     NestedBroker,
+    #[error("a broker upstream requires an HTTPS registration")]
+    LocalUpstream,
     #[error(transparent)]
     Registry(#[from] LoadError),
     #[error("cannot connect to the upstream MCP endpoint: {0}")]
@@ -80,6 +82,7 @@ pub async fn serve_broker(
     if upstream.auth() == AuthMethod::Broker {
         return Err(BrokerError::NestedBroker);
     }
+    let url = upstream.url().ok_or(BrokerError::LocalUpstream)?;
     let upstream_error = |error: &dyn std::fmt::Display| BrokerError::Upstream(error.to_string());
     let (connection, catalog) = time::timeout(UPSTREAM_BUDGET, async {
         let client =
@@ -93,7 +96,7 @@ pub async fn serve_broker(
         } else {
             None
         };
-        Connection::discover(client, upstream.url().clone(), account)
+        Connection::discover(client, url.clone(), account)
             .await
             .map_err(|error| upstream_error(&error))
     })

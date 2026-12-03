@@ -114,7 +114,9 @@ fn render(frame: &mut Frame<'_>, cwd: &Path, selected: ProjectTrust, theme: &The
         Line::from("Do you trust this project's authors and configuration?"),
         Line::from(cwd.display().to_string()),
         Line::from(""),
-        Line::from("Trust enables executable .cupel/hooks and sensitive .cupel/models.json rows."),
+        Line::from(
+            "Trust enables project hooks, model overrides, and registered local MCP commands.",
+        ),
         Line::from(
             "Model overrides can send API keys, OAuth tokens, prompts and files to other hosts.",
         ),

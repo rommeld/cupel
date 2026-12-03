@@ -153,24 +153,29 @@ impl RunBlocks {
                 return Ok(Selection::Text(text.to_owned()));
             }
             if block["type"] == "image" {
-                let bytes = decode_data(&block)?;
-                let mime_type =
-                    image_mime_type_from_bytes(&bytes).ok_or(RunError::MalformedResult)?;
-                if block["mimeType"] != mime_type {
-                    return Err(RunError::MalformedResult);
-                }
-                let Value::String(data) = block["data"].take() else {
-                    return Err(RunError::MalformedResult);
-                };
-                return Ok(Selection::Image(ImageContent {
-                    data,
-                    mime_type: mime_type.to_owned(),
-                }));
+                return take_image(&mut block).map(Selection::Image);
             }
             return Ok(Selection::Artifact(block));
         }
         Ok(Selection::Text(value.to_string()))
     }
+}
+
+/// Move verified image data into a native model input, leaving its metadata in the MCP block.
+pub(super) fn take_image(block: &mut Value) -> Result<ImageContent, RunError> {
+    let bytes = decode_data(block)?;
+    let mime_type = image_mime_type_from_bytes(&bytes).ok_or(RunError::MalformedResult)?;
+    if block["mimeType"] != mime_type {
+        return Err(RunError::MalformedResult);
+    }
+    let Some(Value::String(data)) = block.as_object_mut().and_then(|block| block.remove("data"))
+    else {
+        return Err(RunError::MalformedResult);
+    };
+    Ok(ImageContent {
+        data,
+        mime_type: mime_type.to_owned(),
+    })
 }
 
 pub(super) enum Selection {

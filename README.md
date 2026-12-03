@@ -93,6 +93,26 @@ are outside this cleanup boundary.
 When Bash reports a full-output log path, the file remains readable until the session closes
 normally, even if the command failed. A crash can leave the file behind.
 
+### MCP tools
+
+Register an installed MCP program with its executable and arguments. For example, with the
+filesystem MCP executable on your `PATH`, run:
+
+```sh
+cupel mcp add files -- mcp-server-filesystem "$PWD"
+```
+
+In a trusted project, open `/plugin` and enable `files`. Cupel starts the program locally and
+the agent can use all of its tools. For a hosted service, register its URL instead:
+
+```sh
+cupel mcp add linear --url https://mcp.linear.app/mcp --all-tools
+```
+
+Sign in and enable Linear in `/plugin`. Ask the agent to create an issue. The TUI shows the
+tool and its arguments for your confirmation before sending the write. See the
+[MCP guide](docs/mcp-run.md) for existing registrations, read permissions, and plain mode.
+
 ### Configuration and sessions
 
 Put instructions in `AGENTS.md` or `CLAUDE.md`. Cupel looks for instructions and prompt templates in
