@@ -7,8 +7,8 @@ and the ACP client examples under `examples/`. Linux archives also include the
 
 ## Automatic releases
 
-Open a PR from this repository's `develop` branch into `main`. In the PR
-description, put the release directive on its own line:
+Open a PR from a branch in this repository into `main`. In the PR description,
+put the release directive on its own line:
 
 | PR description line | Version bump |
 | --- | --- |
@@ -17,10 +17,10 @@ description, put the release directive on its own line:
 | `Changlog: fixed` | Patch |
 | `Changlog: patched` | Patch |
 
-Select **Create a merge commit**. The workflow runs only after a same-repository
-`develop` PR merges into `main`. It checks formatting, runs Clippy, tests, and
-the dependency audit, reports `no-new-comments` warnings, and builds the archives.
-No directive means no tag or GitHub release. The checks and builds still run.
+Select **Create a merge commit**. CI tests all PRs into `main` before merge.
+For PRs from branches in this repository, CI checks the merge commit and builds
+the release archives after merge. Without a release directive, CI still runs
+these checks and builds but skips the tag and GitHub release.
 
 CI reads the description at merge time. The PR author must be a repository
 owner, member, or collaborator. `Changelog:` is also accepted. `added` takes
@@ -30,7 +30,7 @@ CI bumps from the highest stable tag, or from the workspace version if there is
 no stable tag. It moves unpublished entries under `## [Unreleased]` into the
 versioned section and adds commit subjects since the last version. The release
 tag contains the new `CHANGELOG.md`, `Cargo.toml`, and `Cargo.lock`. CI does not
-write these files back to `main` or `develop`.
+write these files back to `main`.
 
 The workflow builds both executables as macOS universal binaries and Linux musl
 binaries. It publishes the archives and `sha256sums.txt` as a full GitHub
@@ -84,7 +84,7 @@ with no registry and joins two dependent MCP reads with its sibling worker.
 The MCP fixture checks that the intermediate data stays out of inference. It
 also removes or replaces the worker and checks that `describe` survives but
 `run` fails without an interpreter fallback. Both servers run on loopback.
-The macOS checks run on native Apple Silicon and Intel runners.
+The macOS checks run on Apple Silicon runners.
 
 To repeat the checks locally on a matching host, use Python 3.12+ and OpenSSL.
 Download the candidate and the matching v0.54.0 archive first. The checks run
