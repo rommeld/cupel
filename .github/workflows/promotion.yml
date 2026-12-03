@@ -1,0 +1,240 @@
+name: Develop promotion
+
+on:
+  pull_request:
+    branches: [main]
+    types: [closed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: develop-promotion
+  queue: max
+
+env:
+  MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+  LEGACY_RELEASE: https://github.com/rommeld/cupel/releases/download/v0.54.0
+  LEGACY_CHECKSUMS: .github/requirements/cupel-v0.54.0.sha256sums
+
+jobs:
+  verify:
+    if: >-
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.head.ref == 'develop' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.MERGE_SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require a merge commit
+        env:
+          DEVELOP_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [[ "$(git rev-parse --verify --quiet HEAD^2)" != "$DEVELOP_HEAD" ]]; then
+            echo '::error::Promote develop with Create a merge commit, not squash or rebase.'
+            exit 1
+          fi
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+      - name: Check new Rust comments and blanket lint suppressions
+        if: runner.os == 'Linux'
+        run: cargo run --locked -p no-new-comments -- --base HEAD^1 --head HEAD --github-actions
+      - name: Audit dependencies
+        if: runner.os == 'Linux'
+        run: |
+          cargo install cargo-audit --version 0.22.2 --locked
+          cargo audit
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+      - name: Test release scripts and installers
+        run: python3 -m unittest discover -s packaging -p 'test_*.py' -v
+      - name: Test MCP code mode with the pinned worker
+        shell: bash
+        run: |
+          venv="$RUNNER_TEMP/cupel-monty-test"
+          python3 -m venv "$venv"
+          "$venv/bin/python" -m pip --isolated install --require-hashes --only-binary=:all: --no-deps \
+            --index-url https://pypi.org/simple -r .github/requirements/mcp-worker.txt
+          export CUPEL_TEST_MONTY="$venv/bin/monty"
+          test -x "$CUPEL_TEST_MONTY"
+          expected=$(python3 -c 'import tomllib; print(next(p["version"] for p in tomllib.load(open("Cargo.lock", "rb"))["package"] if p["name"] == "monty-types"))')
+          test "$("$CUPEL_TEST_MONTY" --version)" = "monty-runtime $expected"
+          log="$RUNNER_TEMP/mcp-test.log"
+          cargo test --locked -p cupel-coding-agent --lib mcp::tests:: -- --ignored --format pretty --color never | tee "$log"
+          grep -Fxq 'test mcp::tests::code_mode_joins_dependent_reads_and_only_returns_the_selection ... ok' "$log"
+
+  prepare:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      ref: ${{ steps.metadata.outputs.ref }}
+      tag: ${{ steps.metadata.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.MERGE_SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+      - name: Prepare release metadata
+        id: metadata
+        shell: bash
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          tag=$(python3 packaging/prepare-merge-release.py)
+          ref=$MERGE_SHA
+          if [[ -n "$tag" ]]; then
+            ref=$(git rev-parse "refs/tags/$tag^{commit}")
+          fi
+          printf 'tag=%s\nref=%s\n' "$tag" "$ref" >> "$GITHUB_OUTPUT"
+      - name: Push the release tag
+        if: steps.metadata.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.metadata.outputs.tag }}
+        run: |
+          gh auth setup-git
+          git push origin "refs/tags/$TAG"
+
+  build:
+    needs: prepare
+    strategy:
+      matrix:
+        include:
+          - os: macos-latest
+            targets: aarch64-apple-darwin x86_64-apple-darwin
+            asset: cupel-macos-universal
+          - os: ubuntu-latest
+            targets: x86_64-unknown-linux-musl
+            asset: cupel-linux-x86_64
+          - os: ubuntu-24.04-arm
+            targets: aarch64-unknown-linux-musl
+            asset: cupel-linux-aarch64
+    runs-on: ${{ matrix.os }}
+    env:
+      ASSET: ${{ matrix.asset }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+      - name: Install Linux build tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build and package the frontends
+        shell: bash
+        env:
+          TARGETS: ${{ matrix.targets }}
+        run: |
+          read -r -a targets <<< "$TARGETS"
+          rustup target add "${targets[@]}"
+          for target in "${targets[@]}"; do
+            cargo build --locked --release -p cupel-tui -p cupel-acp --target "$target"
+          done
+          for binary in cupel cupel-acp; do
+            if [[ "$RUNNER_OS" == macOS ]]; then
+              lipo -create "target/${targets[0]}/release/$binary" "target/${targets[1]}/release/$binary" -output "$binary"
+              lipo "$binary" -verify_arch arm64
+              lipo "$binary" -verify_arch x86_64
+            else
+              cp "target/${targets[0]}/release/$binary" .
+            fi
+          done
+          worker=$(python3 packaging/mcp_worker.py "$ASSET")
+          set -- cupel-bundle cupel cupel-acp "$worker" LICENSE-monty LICENSE README.md
+          if [[ "$ASSET" == cupel-linux-x86_64 ]]; then
+            set -- "$@" packaging/protected
+          fi
+          tar -czf "$ASSET.tar.gz" "$@" -C crates/cupel-acp examples
+          shasum -a 256 "$ASSET.tar.gz" > sha256sums.txt
+      - name: Verify the release archive and upgrades
+        shell: bash
+        run: |
+          previous="$RUNNER_TEMP/$ASSET.tar.gz"
+          curl -fsSL "$LEGACY_RELEASE/$ASSET.tar.gz" -o "$previous"
+          python3 packaging/check-release.py "$ASSET.tar.gz" sha256sums.txt "$previous" "$LEGACY_CHECKSUMS"
+          if [[ "$ASSET" == cupel-linux-x86_64 ]]; then
+            bundle=$(mktemp -d)
+            trap 'rm -rf "$bundle"' EXIT
+            tar -xzf "$ASSET.tar.gz" -C "$bundle"
+            sh packaging/check-protected.sh "$bundle" "$previous"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ matrix.asset }}
+          path: |
+            ${{ matrix.asset }}.tar.gz
+            sha256sums.txt
+          if-no-files-found: error
+          overwrite: true
+
+  verify-macos-intel:
+    needs: [prepare, build]
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cupel-macos-universal
+          path: dist
+      - name: Verify the universal archive on Intel
+        run: |
+          asset=cupel-macos-universal.tar.gz
+          previous="$RUNNER_TEMP/$asset"
+          curl -fsSL "$LEGACY_RELEASE/$asset" -o "$previous"
+          python3 packaging/check-release.py "dist/$asset" dist/sha256sums.txt "$previous" "$LEGACY_CHECKSUMS"
+
+  publish:
+    needs: [prepare, verify-macos-intel]
+    if: needs.prepare.outputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: cupel-*
+          path: dist
+      - name: Publish the verified archives
+        shell: bash
+        working-directory: dist
+        run: |
+          mv cupel-*/cupel-*.tar.gz .
+          sha256sum cupel-*.tar.gz > sha256sums.txt
+          if ! draft=$(gh release view "$TAG" --json isDraft --jq .isDraft); then
+            gh release create "$TAG" cupel-*.tar.gz sha256sums.txt --verify-tag --title "cupel $TAG" --generate-notes
+          elif [[ "$draft" == true ]]; then
+            gh release upload "$TAG" cupel-*.tar.gz sha256sums.txt --clobber
+            gh release edit "$TAG" --draft=false
+          fi

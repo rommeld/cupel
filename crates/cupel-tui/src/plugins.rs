@@ -274,6 +274,7 @@ fn render_change(
 ) {
     lines.push(Line::from(row_label(row)));
     lines.push(Line::from(format!("Endpoint: {}", row.server.url())));
+    lines.push(Line::from(plugins.write_status(row)));
     if let Some((_, change)) = CHOICES.get(choice)
         && let Some((enabled, source)) = plugins.preview(row.id, *change)
     {
@@ -283,7 +284,7 @@ fn render_change(
         )));
     }
     lines.push(Line::from("↑/↓ choose · Enter select · Esc back"));
-    let window = usize::from(inner.height.saturating_sub(7)).max(1);
+    let window = usize::from(inner.height.saturating_sub(8)).max(1);
     let start = choice.saturating_sub(window - 1);
     let actions = CHOICES
         .iter()

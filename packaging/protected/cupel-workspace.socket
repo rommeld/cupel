@@ -1,0 +1,13 @@
+[Unit]
+Description=Cupel protected workspace socket
+
+[Socket]
+ListenStream=/run/cupel-workspace.sock
+Accept=yes
+SocketUser=root
+SocketGroup=cupel-control
+SocketMode=0660
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
