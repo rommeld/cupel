@@ -49,8 +49,8 @@ cargo test --workspace --locked
 
 ### Advisory Rust checks
 
-When a `develop` PR merges into `main`, `no-new-comments` warns about new or
-rewritten ordinary Rust comments. Rust doc comments are excluded. Keep comments
+On PRs into `main`, `no-new-comments` warns about new or rewritten ordinary
+Rust comments. Rust doc comments are excluded. Keep comments
 that document a verified constraint or satisfy a legal or toolchain requirement.
 
 The same check reports new `allow(warnings)` and `allow(clippy::all)` attributes
