@@ -896,7 +896,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn user_markdown_has_a_background_without_changing_the_editor_or_source() {
+    fn user_fenced_code_has_a_background_without_changing_the_editor() {
         let mut app = test_app();
         app.transcript.push(Cell::User {
             text:
@@ -905,26 +905,17 @@ pub(crate) mod tests {
         });
         app.input.insert_str("**draft**");
         let screen = draw(&mut app, 80, 24);
-        assert!(screen.contains(">> User task"), "{screen}");
+        assert!(screen.contains(">> # User task"), "{screen}");
         assert!(
-            screen.contains("plain bold and italic with code"),
+            screen.contains("plain **bold** and *italic* with `code`"),
             "{screen}"
         );
         assert!(screen.contains("fn main() {}"), "{screen}");
-        assert!(
-            !screen.contains("**bold**") && !screen.contains("```"),
-            "{screen}"
-        );
-        for (text, modifier) in [
-            ("User task", Modifier::BOLD),
-            ("bold", Modifier::BOLD),
-            ("italic", Modifier::ITALIC),
-        ] {
-            let style = style_of(&mut app, text);
-            assert_eq!(style.fg, CUPEL.task.fg);
-            assert_eq!(style.bg, CUPEL.task.bg);
-            assert!(style.add_modifier.contains(modifier));
-        }
+        assert!(!screen.contains("```"), "{screen}");
+        let prose = style_of(&mut app, "**bold**");
+        assert_eq!(prose.fg, CUPEL.task.fg);
+        assert_eq!(prose.bg, CUPEL.task.bg);
+        assert!(!prose.add_modifier.contains(Modifier::BOLD));
         assert!(
             screen.contains("**draft**"),
             "the prompt stays raw:\n{screen}"

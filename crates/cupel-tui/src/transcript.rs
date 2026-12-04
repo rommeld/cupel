@@ -1020,12 +1020,10 @@ fn reasoning_title(line: &str) -> Option<&str> {
 
 /// A full width user surface with one column of padding on each side and a `>>`
 /// marker on the first content row.
-/// Render Markdown before adding the marker so
-/// headings and code fences are recognized at the start of source lines.
 fn user_lines(text: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
     let prefix = " >> ";
     let content_width = width.saturating_sub(prefix.len() + 1).max(1);
-    crate::markdown::render(text, content_width, theme.task, theme)
+    crate::markdown::render_user_request(text, content_width, theme)
         .into_iter()
         .enumerate()
         .map(|(index, mut line)| {
@@ -1355,9 +1353,7 @@ mod tests {
     }
 
     #[test]
-    fn user_messages_render_markdown_with_vertical_padding() {
-        use ratatui::style::{Color, Modifier};
-
+    fn user_messages_render_fenced_code_with_vertical_padding() {
         let source = "plain **bold** and *italic* with `code`\n```rust\nfn main() {}\n```";
         let transcript = Transcript {
             cells: vec![Cell::User {
@@ -1388,30 +1384,17 @@ mod tests {
         let prose = &rendered.lines[1];
         assert_eq!(
             line_text(prose).trim_end(),
-            " >> plain bold and italic with code"
+            " >> plain **bold** and *italic* with `code`"
         );
         assert_eq!(
             prose.spans[0].content, " >> ",
             "the marker has one column of left padding"
         );
-        for (word, modifier) in [("bold", Modifier::BOLD), ("italic", Modifier::ITALIC)] {
-            let span = prose
+        assert!(
+            prose
                 .spans
                 .iter()
-                .find(|span| span.content == word)
-                .unwrap();
-            assert_eq!(span.style.fg, CUPEL.task.fg);
-            assert!(span.style.add_modifier.contains(modifier));
-        }
-        let code = prose
-            .spans
-            .iter()
-            .find(|span| span.content == "code")
-            .unwrap();
-        assert_eq!(
-            code.style.fg,
-            Some(Color::Cyan),
-            "inline code retains its accent"
+                .all(|span| prose.style.patch(span.style) == CUPEL.task)
         );
         let fenced = &rendered.lines[2];
         assert_eq!(line_text(fenced).trim(), "fn main() {}");
@@ -1427,6 +1410,36 @@ mod tests {
             Some(source),
             "copy keeps Markdown source"
         );
+    }
+
+    #[test]
+    fn user_messages_keep_unfenced_text_literal() {
+        for source in [
+            "```rust\n    let x = 1;\n    let y = 2;",
+            "    let x = 1;\n    let y = 2;\n```",
+            "````rust\n    let x = 1;\n```",
+            "```rust\n    let x = 1;\n```not a closer",
+            "# Task\nKeep **this** and `that`\n- item",
+        ] {
+            let transcript = Transcript {
+                cells: vec![Cell::User {
+                    text: source.into(),
+                }],
+                ..Transcript::default()
+            };
+            let rendered = transcript.to_lines(48, None, &CUPEL);
+            let rows = &rendered.lines[1..rendered.lines.len() - 1];
+            let text: Vec<_> = rows
+                .iter()
+                .map(|line| line_text(line)[4..].trim_end().to_owned())
+                .collect();
+            assert_eq!(text, source.split('\n').collect::<Vec<_>>(), "{source:?}");
+            assert!(
+                rows.iter()
+                    .flat_map(|line| &line.spans)
+                    .all(|span| { CUPEL.task.patch(span.style) == CUPEL.task })
+            );
+        }
     }
 
     #[test]
@@ -1464,13 +1477,14 @@ mod tests {
                     .lines
                     .iter()
                     .flat_map(|line| &line.spans)
-                    .find(|span| span.content == "prose")
+                    .find(|span| span.content == if is_user { "**prose**" } else { "prose" })
                     .unwrap();
-                assert!(
+                assert_eq!(
                     prose
                         .style
                         .add_modifier
-                        .contains(ratatui::style::Modifier::BOLD)
+                        .contains(ratatui::style::Modifier::BOLD),
+                    !is_user
                 );
                 if is_user {
                     assert_eq!(
@@ -1489,11 +1503,9 @@ mod tests {
 
     #[test]
     fn user_messages_wrap_wide_characters_with_horizontal_padding() {
-        use ratatui::style::Modifier;
-
         let transcript = Transcript {
             cells: vec![Cell::User {
-                text: "**日本語日本語**".into(),
+                text: "日本語日本語".into(),
             }],
             ..Transcript::default()
         };
@@ -1502,9 +1514,6 @@ mod tests {
         assert_eq!(line_text(&rendered.lines[1]), " >> 日本語 ");
         assert_eq!(line_text(&rendered.lines[2]), "    日本語 ");
         assert!(rendered.lines.iter().all(|line| line.width() == 11));
-        for line in &rendered.lines[1..3] {
-            assert!(line.spans[1].style.add_modifier.contains(Modifier::BOLD));
-        }
     }
 
     #[test]
