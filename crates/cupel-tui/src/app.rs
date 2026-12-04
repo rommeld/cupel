@@ -132,7 +132,15 @@ pub struct TranscriptAnchor {
 pub struct OpenQuestion {
     pub pending: PendingQuestion,
     pub selected: usize,
-    pub review_visible: bool,
+    pub mutation_review: MutationReview,
+}
+
+#[derive(Default)]
+pub struct MutationReview {
+    pub viewport: Rect,
+    pub offset: usize,
+    pub page_rows: usize,
+    pub complete: bool,
 }
 
 /// What a running agent does right now. The input box title shows it.
@@ -743,8 +751,18 @@ impl App {
                     (KeyCode::Esc, _) => self.question = None,
                     (KeyCode::Up, KeyModifiers::NONE) => open.selected = 0,
                     (KeyCode::Down, KeyModifiers::NONE) => open.selected = 1,
+                    (KeyCode::PageUp | KeyCode::PageDown, KeyModifiers::NONE) => {
+                        let review = &mut open.mutation_review;
+                        let page_rows = std::mem::take(&mut review.page_rows);
+                        review.offset = if key.code == KeyCode::PageUp {
+                            review.offset.saturating_sub(page_rows)
+                        } else {
+                            review.offset.saturating_add(page_rows)
+                        };
+                        review.complete = false;
+                    }
                     (KeyCode::Enter, KeyModifiers::NONE)
-                        if open.selected == 0 || open.review_visible =>
+                        if open.selected == 0 || open.mutation_review.complete =>
                     {
                         if let Some(open) = self.question.take() {
                             open.pending.answer(Answer::Picked(open.selected));
@@ -754,7 +772,7 @@ impl App {
                     _ => {}
                 }
             } else if matches!(event, Event::Resize(..)) {
-                open.review_visible = false;
+                open.mutation_review = MutationReview::default();
             }
             return;
         }
@@ -2477,7 +2495,7 @@ impl App {
         self.question = Some(OpenQuestion {
             pending,
             selected,
-            review_visible: false,
+            mutation_review: MutationReview::default(),
         });
         // The question builds on what the agent just wrote, show the end.
         self.scroll_from_bottom = 0;

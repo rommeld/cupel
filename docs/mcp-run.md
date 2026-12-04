@@ -186,8 +186,8 @@ Only the broker administrator should be able to edit the policy. When the policy
 1. Start the [protected Linux coding TUI](../packaging/protected/README.md).
 2. Register the server in `/plugin`. For Linear, use `https://mcp.linear.app/mcp` and choose OAuth. Select **Sign in** and open the displayed URL in a browser on the same machine. Enable the registration.
 3. Open the registration's actions. Check for **Writes available with approval**. You do not need an `allow_read` grant for a write.
-4. Ask Cupel to create an issue. In **Review one MCP mutation**, check the registration, endpoint, wire tool name, and JSON arguments. For Linear, check the team, title, and description.
-5. To send the call, select **Send this operation once** and press **Enter**. To cancel without sending, press **Esc**. If the review does not fit, enlarge the terminal or cancel.
+4. Ask Cupel to create an issue. In **Review one MCP mutation**, check the registration, endpoint, wire tool name, and JSON arguments. For Linear, check the team, title, and description. Press **Page Down** or **Page Up** to read details that don't fit on one page.
+5. On the final page, use the arrow keys to select **Send this operation once** and press **Enter**. The option is labeled **Approve** in narrow terminals. To cancel without sending, press **Esc** at any point.
 
 Cupel returns the server's result, including the issue link if the server provided one. If the connection drops after dispatch, check the server before asking again. Cupel does not retry the write.
 

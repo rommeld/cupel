@@ -7,7 +7,7 @@
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, Borders, Clear, Padding, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
@@ -46,12 +46,12 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &Theme) {
             .saturating_add(input_lines + 2)
             .saturating_add(4),
     );
-    let question_gap = u16::from(app.question.is_some() && available >= 9);
-    let question_budget = (area.height / 2).min(available.saturating_sub(2 * question_gap));
     let mutation = app
         .question
         .as_ref()
         .is_some_and(|open| open.pending.is_mutation_approval());
+    let question_gap = u16::from(!mutation && app.question.is_some() && available >= 9);
+    let question_budget = (area.height / 2).min(available.saturating_sub(2 * question_gap));
     let question = if mutation {
         None
     } else {
@@ -363,50 +363,99 @@ fn question_pane(app: &App, area: Rect, theme: &Theme) -> Option<QuestionPane> {
     })
 }
 
-/// Paint a viewport derived from the selection, no second scroll state can become
-/// stale after Up/Down, a resize, or a switch to another session.
 fn render_mutation(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &Theme) {
-    let block = Block::bordered()
-        .title(" Review one MCP mutation ")
-        .style(theme.popup);
-    let inner = block.inner(area);
     let Some(open) = &mut app.question else {
         return;
     };
-    let question = open.pending.question();
-    let mut lines: Vec<_> = question
-        .question
-        .lines()
-        .flat_map(|line| {
-            line.as_bytes()
-                .chunks(usize::from(inner.width.max(1)))
-                .map(|part| Line::from(String::from_utf8_lossy(part).into_owned()))
+    let width = area.width.div_ceil(2).max(28).min(area.width);
+    let height = area.height.div_ceil(2).max(5).min(area.height);
+    let area = area.centered(Constraint::Length(width), Constraint::Length(height));
+    let framed = width >= 11 && height >= 5;
+    let mut block = if framed {
+        Block::bordered().title(if width >= 27 {
+            " Review one MCP mutation "
+        } else {
+            " Review "
         })
+    } else {
+        Block::new()
+    }
+    .style(theme.popup);
+    let inner = block.inner(area);
+    let controls_height = inner.height.min(2);
+    let viewport = Rect {
+        height: inner.height - controls_height,
+        ..inner
+    };
+    let controls = Rect {
+        y: viewport.bottom(),
+        height: controls_height,
+        ..inner
+    };
+
+    let question = open.pending.question();
+    let lines: Vec<_> = sanitize(&question.question)
+        .split('\n')
+        .flat_map(|line| transcript::wrap_line(line, usize::from(viewport.width.max(1))))
+        .map(Line::from)
         .collect();
-    lines.push(Line::default());
-    for (index, option) in question.options.iter().enumerate() {
-        lines.push(Line::styled(
-            option.label.clone(),
-            if index == open.selected {
+    let review = &mut open.mutation_review;
+    if review.viewport != viewport {
+        review.viewport = viewport;
+        review.offset = 0;
+    }
+    review.page_rows = usize::from(viewport.height);
+    let total = lines.len();
+    review.offset = review.offset.min(total.saturating_sub(review.page_rows));
+    let end = (review.offset + review.page_rows).min(total);
+    review.complete = !viewport.is_empty() && end == total && controls.width >= 9;
+
+    if framed {
+        let hint = if total > review.page_rows {
+            let progress = format!(" PgUp/PgDn {end}/{total} ");
+            if progress.len() <= usize::from(inner.width) {
+                progress
+            } else {
+                "PgUp/PgDn".into()
+            }
+        } else {
+            " ↑/↓ · Enter · Esc ".into()
+        };
+        block = block.title_bottom(Span::styled(hint, theme.chrome));
+    }
+    let choices: Vec<_> = question
+        .options
+        .iter()
+        .enumerate()
+        .take(usize::from(controls_height))
+        .map(|(index, option)| {
+            let selected = index == open.selected;
+            let prefix = if selected { "› " } else { "  " };
+            let label = if index == 1 && controls.width < 26 {
+                "Approve"
+            } else {
+                &option.label
+            };
+            let mut style = if selected {
                 theme.popup_selected
             } else {
                 theme.popup_row
-            },
-        ));
-    }
-    let fits = inner.width >= 40 && lines.len() < usize::from(inner.height);
-    open.review_visible = fits;
+            };
+            if index == 1 && !review.complete {
+                style = style.add_modifier(Modifier::DIM);
+            }
+            Line::styled(format!("{prefix}{label}"), style)
+        })
+        .collect();
+    let page: Vec<_> = lines
+        .into_iter()
+        .skip(review.offset)
+        .take(end - review.offset)
+        .collect();
     frame.render_widget(Clear, area);
     frame.render_widget(block, area);
-    if fits {
-        lines.push(Line::from("↑/↓ choose · Enter confirm · Esc cancel"));
-        frame.render_widget(Paragraph::new(lines), inner);
-    } else {
-        frame.render_widget(
-            Paragraph::new("Review does not fit. Enlarge the terminal or press Esc to cancel."),
-            inner,
-        );
-    }
+    frame.render_widget(Paragraph::new(page), viewport);
+    frame.render_widget(Paragraph::new(choices), controls);
 }
 
 fn render_question(frame: &mut Frame<'_>, pane: QuestionPane, area: Rect, theme: &Theme) {
@@ -7142,6 +7191,72 @@ pub(crate) mod tests {
         assert!(draw(&mut app, 80, 24).contains("› 4. choice-4"));
         press(&mut app, KeyCode::Enter);
         assert_eq!(answer.try_recv(), Ok(Answer::Picked(3)));
+    }
+
+    #[test]
+    fn mutation_details_scroll_without_covering_the_transcript_or_controls() {
+        use std::fmt::Write as _;
+
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let mut app = test_app();
+        app.transcript.push(Cell::Answer {
+            text: "Earlier context".into(),
+        });
+        let mut review = String::new();
+        for number in 1..=24 {
+            writeln!(review, "Argument {number:02}").unwrap();
+        }
+        review.push_str("END OF REVIEW");
+        let (pending, mut answer) = PendingQuestion::mutation(review.clone());
+        app.on_question(Some(pending));
+
+        let screen = draw(&mut app, 80, 24);
+        let top = screen.lines().find(|line| line.contains('┌')).unwrap();
+        let left = top.chars().position(|ch| ch == '┌').unwrap();
+        let right = top.chars().position(|ch| ch == '┐').unwrap();
+        let popup_height = screen
+            .lines()
+            .filter(|line| {
+                line.chars()
+                    .nth(left)
+                    .is_some_and(|ch| matches!(ch, '┌' | '│' | '└'))
+            })
+            .count();
+        assert_eq!((right - left + 1, popup_height), (40, 12), "{screen}");
+        assert!(screen.contains("Earlier context"), "{screen}");
+        assert!(screen.contains("Argument 01"), "{screen}");
+        assert!(!screen.contains("END OF REVIEW"), "{screen}");
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(answer.try_recv(), Err(TryRecvError::Empty));
+
+        for _ in 0..4 {
+            press(&mut app, KeyCode::PageDown);
+        }
+        let screen = draw(&mut app, 80, 24);
+        assert!(screen.contains("Argument 09"), "{screen}");
+        assert!(!screen.contains("END OF REVIEW"), "{screen}");
+
+        for expected in ["Argument 17", "END OF REVIEW"] {
+            press(&mut app, KeyCode::PageDown);
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(answer.try_recv(), Err(TryRecvError::Empty));
+            let screen = draw(&mut app, 80, 24);
+            assert!(screen.contains(expected), "{screen}");
+            assert!(screen.contains("Cancel"), "{screen}");
+            assert!(screen.contains("› Send this operation once"), "{screen}");
+        }
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(answer.try_recv(), Ok(Answer::Picked(1)));
+
+        let (pending, mut answer) = PendingQuestion::mutation(review);
+        app.on_question(Some(pending));
+        let screen = draw(&mut app, 20, 8);
+        assert!(screen.contains("› Cancel"), "{screen}");
+        assert!(screen.contains("Approve"), "{screen}");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(answer.try_recv(), Ok(Answer::Picked(0)));
     }
 
     #[test]
