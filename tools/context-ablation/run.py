@@ -97,12 +97,16 @@ def seatbelt(run_home, pool):
     quote = json.dumps
     original_home = Path.home()
     blocked = [REPO.parent, *(original_home / name for name in (
-        ".cupel", ".cursor", ".claude", ".codex", ".agents", ".config")),
+        ".cupel", ".cursor", ".claude", ".agents", ".config")),
         Path("/private/tmp/codex-app-tools")]
     return "(version 1)(allow default)" + "".join(
-        f"(deny file-read* file-write* (subpath {quote(str(path))}))" for path in blocked
-    ) + (f"(deny file-read* file-write* (require-all (subpath {quote(str(pool))})"
-         f" (require-not (subpath {quote(str(run_home))}))))")
+        f"(deny file-read* (subpath {quote(str(path))}))" for path in blocked
+    ) + (f"(deny file-read* (require-all (subpath {quote(str(pool))})"
+         f" (require-not (subpath {quote(str(run_home))}))))"
+         f"(deny file-read* (require-all (subpath {quote(str(original_home / '.codex'))})"
+         f" (require-not (subpath {quote(str(original_home / '.codex/packages'))}))))"
+         f"(deny file-write* (require-all (require-not (subpath {quote(str(run_home))}))"
+         " (require-not (literal \"/dev/null\"))))")
 
 
 def model(base, pool, cwd, name, prompt, skills=None):
@@ -117,10 +121,10 @@ def model(base, pool, cwd, name, prompt, skills=None):
     env = dict(os.environ, HOME=str(home), CODEX_HOME=str(codex), TMPDIR=str(tmp),
                RUSTUP_HOME=str(Path.home() / ".rustup"), GIT_CONFIG_NOSYSTEM="1",
                GIT_CONFIG_GLOBAL=os.devnull)
-    mode = "read-only" if skills is None else "workspace-write"
-    args = ["sandbox-exec", "-p", seatbelt(base, pool), "codex", "exec", "--ignore-user-config",
-            "--ignore-rules", "--json", "--color", "never", "-s", mode, "-m", name,
-            "-c", 'model_reasoning_effort="medium"', "-c", "sandbox_workspace_write.network_access=false"]
+    executable = str(Path(shutil.which("codex")).resolve())
+    args = ["sandbox-exec", "-p", seatbelt(base, pool), executable, "-a", "never", "exec", "--ignore-user-config",
+            "--ignore-rules", "--json", "--color", "never", "-s", "danger-full-access", "-m", name,
+            "-c", 'model_reasoning_effort="medium"']
     if skills:
         listing = "Project skills (open their paths if applicable):\n" + "\n".join(map(json.dumps, skills))
         args += ["-c", f"developer_instructions={json.dumps(listing)}"]
