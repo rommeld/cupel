@@ -100,10 +100,10 @@ def seatbelt(run_home, pool):
         ".cupel", ".cursor", ".claude", ".agents", ".config")),
         Path("/private/tmp/codex-app-tools")]
     return "(version 1)(allow default)" + "".join(
-        f"(deny file-read* (subpath {quote(str(path))}))" for path in blocked
-    ) + (f"(deny file-read* (require-all (subpath {quote(str(pool))})"
+        f"(deny file-read-data (subpath {quote(str(path))}))" for path in blocked
+    ) + (f"(deny file-read-data (require-all (subpath {quote(str(pool))})"
          f" (require-not (subpath {quote(str(run_home))}))))"
-         f"(deny file-read* (require-all (subpath {quote(str(original_home / '.codex'))})"
+         f"(deny file-read-data (require-all (subpath {quote(str(original_home / '.codex'))})"
          f" (require-not (subpath {quote(str(original_home / '.codex/packages'))}))))"
          f"(deny file-write* (require-all (require-not (subpath {quote(str(run_home))}))"
          " (require-not (literal \"/dev/null\"))))")
