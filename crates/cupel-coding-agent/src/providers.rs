@@ -193,7 +193,7 @@ mod tests {
             .iter()
             .find(|(provider, _)| provider == "google")
             .expect("Google appears in provider listing and autocomplete");
-        assert_eq!(model.id, "gemini-4-argon");
+        assert_eq!(model.id, "gemini-4-carbon");
         assert!(takes_api_key(&models, "google"));
         assert!(!provider_is_keyless(&models, "google"));
         let mut settings = crate::settings::Settings::default();
@@ -210,9 +210,9 @@ mod tests {
             .collect();
         let (default, key) =
             crate::startup::select_model(None, &google_models, &settings, None).expect("saved key");
-        assert_eq!(default.id, "gemini-4-argon");
+        assert_eq!(default.id, "gemini-4-carbon");
         assert!(key.is_some());
-        for id in ["gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-neon"] {
+        for id in ["gemini-4-argon", "gemini-4-hydrogen", "gemini-4-neon"] {
             let (selected, _) =
                 crate::startup::select_model(Some(id), &google_models, &settings, None)
                     .expect("explicit Gemini 4 model");

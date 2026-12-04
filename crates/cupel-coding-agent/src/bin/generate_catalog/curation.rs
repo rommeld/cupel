@@ -309,14 +309,8 @@ pub const PROVIDERS: &[CuratedProvider] = &[
         models_dev_id: "google",
         cupel_id: Provider::GOOGLE,
         models: &[
-            // Argon is the interactive coding default; Carbon spends more
-            // thinking tokens on difficult tasks. Introductory Gemini 4
-            // pricing for Argon, Carbon, and Hydrogen expires November 30,
-            // 2026; refresh the snapshot then.
-            // Sources: https://aistudio.google.com/docs/whats-new-gemini-4-carbon
-            // and https://aistudio.google.com/docs/pricing.
-            google("gemini-4-argon"),
             google("gemini-4-carbon"),
+            google("gemini-4-argon"),
             google("gemini-4-hydrogen"),
             google("gemini-4-neon"),
             // Flash introductory pricing expires December 31, 2026.
@@ -571,9 +565,10 @@ pub const PROVIDERS: &[CuratedProvider] = &[
             openrouter("xiaomi/mimo-v2.6-pro-ultraspeed", Thinking::FromEffort),
             openrouter("xiaomi/mimo-v2.6-flash", Thinking::FromEffort),
             openrouter("fireworks/ember-1", Thinking::FromEffort),
-            openrouter("recursive/flint-v1.0:free", Thinking::FromEffort),
+            openrouter("recursive/flint-v1.1:free", Thinking::FromEffort),
             openrouter("minimax/minimax-m3", Thinking::FromEffort),
             openrouter("minimax/minimax-m3.1-flash", Thinking::FromEffort),
+            openrouter("minimax/minimax-m4", Thinking::FromEffort),
             openrouter("elorian/glimpse", Thinking::FromEffort),
             openrouter("nvidia/nemotron-3.5-super-vl", Thinking::FromEffort),
             openrouter("nvidia/nemotron-3.5-super-vl:free", Thinking::FromEffort),
@@ -602,10 +597,8 @@ pub const PROVIDERS: &[CuratedProvider] = &[
             openrouter("aion-labs/aion-3.5", Thinking::FromEffort),
             openrouter("aion-labs/aion-3.5-mini", Thinking::FromEffort),
             openrouter("upstage/solar-pro4", Thinking::FromEffort),
-            openrouter("upstage/solar-mini4", Thinking::FromEffort),
             openrouter("upstage/solar-mini-4-5", Thinking::FromEffort),
             openrouter("stepfun/step-5", Thinking::FromEffort),
-            openrouter("stepfun/step-5-preview", Thinking::FromEffort),
             openrouter("stepfun/step-3.7-flash", Thinking::FromEffort),
             openrouter_tiered("sakana/fugu-ultra-v2"),
             openrouter("sakana/fugu-max", Thinking::FromEffort),
@@ -621,6 +614,7 @@ pub const PROVIDERS: &[CuratedProvider] = &[
             openrouter_tiered("bytedance-seed/seed-2.0-mini"),
             openrouter("perceptron/perceptron-mk1.5", Thinking::FromEffort),
             openrouter("particle-ai/particle-1", Thinking::FromEffort),
+            openrouter("particle-ai/particle-1:free", Thinking::FromEffort),
             openrouter("baidu/ernie-light-dt-1.0-intl", Thinking::FromEffort),
             openrouter("baidu/ernie-5.5-flash-preview:free", Thinking::FromEffort),
             openrouter("meta/muse-ember", Thinking::FromEffort),
