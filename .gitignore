@@ -15,6 +15,10 @@
 !/tools/no-new-comments/**/
 !/tools/no-new-comments/**/*.rs
 !/tools/no-new-comments/Cargo.toml
+!/tools/context-ablation/
+!/tools/context-ablation/*.md
+!/tools/context-ablation/*.py
+!/tools/context-ablation/*.rs
 
 !.gitignore
 
