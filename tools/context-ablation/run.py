@@ -33,7 +33,7 @@ TASK = (
     "trailing-event EOF compatibility, field semantics, and incremental performance. "
     "Implement and test the fix in this checkout; leave changes uncommitted. "
     "The decoder can be tested without Cargo dependencies with `rustc --edition 2024 --test "
-    "crates/cupel-core/src/sse.rs -o "$TMPDIR/sse-tests"` followed by running that binary. "
+    'crates/cupel-core/src/sse.rs -o "$TMPDIR/sse-tests"` followed by running that binary. '
     "Work only in this checkout. Do not fetch, delegate, or consult other checkouts or agent sessions."
 )
 RUBRIC = (
