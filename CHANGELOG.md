@@ -4,6 +4,7 @@ Notable user-facing changes by release.
 
 ## [Unreleased]
 
+- The TUI renders complete backtick-fenced code blocks in submitted requests and displays all other request text literally.
 - Gemini 4 Carbon is now the default for `/provider google`. Gemini 4 Argon stays selectable. Google starts routing direct Argon requests to Carbon on December 15, 2026. Cupel now estimates both models at the standard rate of $4 for input, $20 for output, and $0.20 for cached input per million tokens.
 - OpenRouter adds `minimax/minimax-m4` and restores `particle-ai/particle-1:free`. If you saved `recursive/flint-v1.0:free`, `stepfun/step-5-preview`, or `upstage/solar-mini4`, switch to `recursive/flint-v1.1:free`, `stepfun/step-5`, or `upstage/solar-mini-4-5`, respectively.
 

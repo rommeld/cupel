@@ -21,12 +21,32 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::terminal_text::sanitize;
 use crate::theme::Theme;
+use crate::transcript;
+
+enum RenderMode {
+    Markdown,
+    FencedCodeOnly,
+}
 
 /// Render markdown into wrapped, styled lines for one transcript cell. `base` is the
 /// cell's identity style (`task`, `assistant`, `answer`), and `theme` supplies the
 /// markdown accents.
 #[must_use]
 pub fn render(text: &str, width: usize, base: Style, theme: &Theme) -> Vec<Line<'static>> {
+    render_with_mode(text, width, base, theme, RenderMode::Markdown)
+}
+
+pub(crate) fn render_user_request(text: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    render_with_mode(text, width, theme.task, theme, RenderMode::FencedCodeOnly)
+}
+
+fn render_with_mode(
+    text: &str,
+    width: usize,
+    base: Style,
+    theme: &Theme,
+    mode: RenderMode,
+) -> Vec<Line<'static>> {
     let mut out = Vec::new();
     let text = sanitize(text);
     let lines: Vec<&str> = text.split('\n').collect();
@@ -34,15 +54,16 @@ pub fn render(text: &str, width: usize, base: Style, theme: &Theme) -> Vec<Line<
     let mut i = 0;
     while i < lines.len() {
         let trimmed = lines[i].trim_start();
-        if let Some(opening_length) = code_fence {
+        if let Some((opening_index, opening_length)) = code_fence {
             // A closing fence has no info string and must be at least as
             // long as its opener. Other backtick lines remain literal code.
             if backtick_fence(trimmed)
                 .is_some_and(|(length, rest)| length >= opening_length && rest.trim().is_empty())
             {
+                for line in &lines[opening_index + 1..i] {
+                    push_code_line(&mut out, line, width, theme);
+                }
                 code_fence = None;
-            } else {
-                push_code_line(&mut out, lines[i], width, theme);
             }
             i += 1;
             continue;
@@ -51,7 +72,12 @@ pub fn render(text: &str, width: usize, base: Style, theme: &Theme) -> Vec<Line<
             && !info.contains('`')
         {
             // The optional language tag is accepted but not highlighted.
-            code_fence = Some(length);
+            code_fence = Some((i, length));
+            i += 1;
+            continue;
+        }
+        if matches!(mode, RenderMode::FencedCodeOnly) {
+            push_plain_line(&mut out, lines[i], width, base);
             i += 1;
             continue;
         }
@@ -67,10 +93,29 @@ pub fn render(text: &str, width: usize, base: Style, theme: &Theme) -> Vec<Line<
         render_block_line(&mut out, lines[i], width, base, theme);
         i += 1;
     }
+    if let Some((opening_index, _)) = code_fence {
+        match mode {
+            RenderMode::Markdown => {
+                for line in &lines[opening_index + 1..] {
+                    push_code_line(&mut out, line, width, theme);
+                }
+            }
+            RenderMode::FencedCodeOnly => {
+                for line in &lines[opening_index..] {
+                    push_plain_line(&mut out, line, width, base);
+                }
+            }
+        }
+    }
     if out.is_empty() {
         out.push(Line::default());
     }
     out
+}
+
+fn push_plain_line(out: &mut Vec<Line<'static>>, line: &str, width: usize, style: Style) {
+    let chunks = transcript::wrap_line(line, width);
+    out.extend(chunks.into_iter().map(|chunk| Line::styled(chunk, style)));
 }
 
 /// Split a backtick fence into its length and optional trailing text.
