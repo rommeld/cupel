@@ -568,35 +568,6 @@
     }
   },
   {
-    "id": "gemini-4-argon",
-    "name": "Gemini 4 Argon",
-    "api": "google-generative-ai",
-    "provider": "google",
-    "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
-    "reasoning": true,
-    "thinkingLevelMap": {
-      "max": null,
-      "minimal": null,
-      "off": null,
-      "xhigh": null
-    },
-    "input": [
-      "text",
-      "image"
-    ],
-    "cost": {
-      "input": 2.0,
-      "output": 10.0,
-      "cachedRead": 0.1,
-      "cachedWrite": 0.0
-    },
-    "contextWindow": 1048576,
-    "maxTokens": 1048576,
-    "compat": {
-      "supportsTemperature": false
-    }
-  },
-  {
     "id": "gemini-4-carbon",
     "name": "Gemini 4 Carbon",
     "api": "google-generative-ai",
@@ -614,9 +585,38 @@
       "image"
     ],
     "cost": {
-      "input": 2.0,
-      "output": 10.0,
-      "cachedRead": 0.1,
+      "input": 4.0,
+      "output": 20.0,
+      "cachedRead": 0.2,
+      "cachedWrite": 0.0
+    },
+    "contextWindow": 1048576,
+    "maxTokens": 1048576,
+    "compat": {
+      "supportsTemperature": false
+    }
+  },
+  {
+    "id": "gemini-4-argon",
+    "name": "Gemini 4 Argon",
+    "api": "google-generative-ai",
+    "provider": "google",
+    "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
+    "reasoning": true,
+    "thinkingLevelMap": {
+      "max": null,
+      "minimal": null,
+      "off": null,
+      "xhigh": null
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "cost": {
+      "input": 4.0,
+      "output": 20.0,
+      "cachedRead": 0.2,
       "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
@@ -4003,8 +4003,8 @@
     }
   },
   {
-    "id": "recursive/flint-v1.0:free",
-    "name": "Flint (free)",
+    "id": "recursive/flint-v1.1:free",
+    "name": "Flint 1.1 (free)",
     "api": "openai-completions",
     "provider": "openrouter",
     "baseUrl": "https://openrouter.ai/api/v1",
@@ -4072,6 +4072,34 @@
     },
     "contextWindow": 1048576,
     "maxTokens": 131072,
+    "compat": {
+      "supportsDeveloperRole": false,
+      "thinkingFormat": "openrouter"
+    }
+  },
+  {
+    "id": "minimax/minimax-m4",
+    "name": "MiniMax-M4",
+    "api": "openai-completions",
+    "provider": "openrouter",
+    "baseUrl": "https://openrouter.ai/api/v1",
+    "reasoning": true,
+    "thinkingLevelMap": {
+      "minimal": null,
+      "off": null
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "cost": {
+      "input": 0.8,
+      "output": 3.1,
+      "cachedRead": 0.05,
+      "cachedWrite": 0.0
+    },
+    "contextWindow": 1000000,
+    "maxTokens": 524288,
     "compat": {
       "supportsDeveloperRole": false,
       "thinkingFormat": "openrouter"
@@ -4658,32 +4686,6 @@
     }
   },
   {
-    "id": "upstage/solar-mini4",
-    "name": "Solar Mini 4",
-    "api": "openai-completions",
-    "provider": "openrouter",
-    "baseUrl": "https://openrouter.ai/api/v1",
-    "reasoning": true,
-    "thinkingLevelMap": {
-      "off": "none"
-    },
-    "input": [
-      "text"
-    ],
-    "cost": {
-      "input": 0.05,
-      "output": 0.2,
-      "cachedRead": 0.005,
-      "cachedWrite": 0.0
-    },
-    "contextWindow": 524288,
-    "maxTokens": 131072,
-    "compat": {
-      "supportsDeveloperRole": false,
-      "thinkingFormat": "openrouter"
-    }
-  },
-  {
     "id": "upstage/solar-mini-4-5",
     "name": "Solar Mini 4.5 (Preview)",
     "api": "openai-completions",
@@ -4732,36 +4734,6 @@
     },
     "contextWindow": 1000000,
     "maxTokens": 64000,
-    "compat": {
-      "supportsDeveloperRole": false,
-      "thinkingFormat": "openrouter"
-    }
-  },
-  {
-    "id": "stepfun/step-5-preview",
-    "name": "Step 5 Preview",
-    "api": "openai-completions",
-    "provider": "openrouter",
-    "baseUrl": "https://openrouter.ai/api/v1",
-    "reasoning": true,
-    "thinkingLevelMap": {
-      "max": null,
-      "minimal": null,
-      "off": null,
-      "xhigh": null
-    },
-    "input": [
-      "text",
-      "image"
-    ],
-    "cost": {
-      "input": 1.0,
-      "output": 2.7,
-      "cachedRead": 0.1,
-      "cachedWrite": 0.0
-    },
-    "contextWindow": 262144,
-    "maxTokens": 32768,
     "compat": {
       "supportsDeveloperRole": false,
       "thinkingFormat": "openrouter"
@@ -5217,6 +5189,33 @@
     },
     "contextWindow": 1048576,
     "maxTokens": 943718,
+    "compat": {
+      "supportsDeveloperRole": false,
+      "thinkingFormat": "openrouter"
+    }
+  },
+  {
+    "id": "particle-ai/particle-1:free",
+    "name": "Particle-1 (free)",
+    "api": "openai-completions",
+    "provider": "openrouter",
+    "baseUrl": "https://openrouter.ai/api/v1",
+    "reasoning": true,
+    "thinkingLevelMap": {
+      "off": "none"
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "cost": {
+      "input": 0.0,
+      "output": 0.0,
+      "cachedRead": 0.0,
+      "cachedWrite": 0.0
+    },
+    "contextWindow": 1048576,
+    "maxTokens": 131072,
     "compat": {
       "supportsDeveloperRole": false,
       "thinkingFormat": "openrouter"

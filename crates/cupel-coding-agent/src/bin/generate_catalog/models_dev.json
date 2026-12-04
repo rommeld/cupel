@@ -1745,10 +1745,10 @@
       },
       "gemini-4-argon": {
         "cost": {
-          "cache_read": 0.1,
+          "cache_read": 0.2,
           "cache_write": 0.0,
-          "input": 2.0,
-          "output": 10.0,
+          "input": 4.0,
+          "output": 20.0,
           "tiers": []
         },
         "limit": {
@@ -1781,10 +1781,10 @@
       },
       "gemini-4-carbon": {
         "cost": {
-          "cache_read": 0.1,
+          "cache_read": 0.2,
           "cache_write": 0.0,
-          "input": 2.0,
-          "output": 10.0,
+          "input": 4.0,
+          "output": 20.0,
           "tiers": []
         },
         "limit": {
@@ -3882,6 +3882,42 @@
         ],
         "temperature": true
       },
+      "minimax/minimax-m4": {
+        "cost": {
+          "cache_read": 0.05,
+          "cache_write": 0.0,
+          "input": 0.8,
+          "output": 3.1,
+          "tiers": []
+        },
+        "limit": {
+          "context": 1000000,
+          "input": null,
+          "output": 524288
+        },
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "video"
+          ]
+        },
+        "name": "MiniMax-M4",
+        "reasoning": true,
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ]
+          }
+        ],
+        "temperature": true
+      },
       "mistralai/mistral-large-4-0": {
         "cost": {
           "cache_read": 0.07,
@@ -5002,6 +5038,43 @@
         ],
         "temperature": true
       },
+      "particle-ai/particle-1:free": {
+        "cost": {
+          "cache_read": 0.0,
+          "cache_write": 0.0,
+          "input": 0.0,
+          "output": 0.0,
+          "tiers": []
+        },
+        "limit": {
+          "context": 1048576,
+          "input": null,
+          "output": 131072
+        },
+        "modalities": {
+          "input": [
+            "text",
+            "image"
+          ]
+        },
+        "name": "Particle-1 (free)",
+        "reasoning": true,
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "none",
+              "minimal",
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ]
+          }
+        ],
+        "temperature": true
+      },
       "perceptron/perceptron-mk1.5": {
         "cost": {
           "cache_read": 0.0,
@@ -5434,7 +5507,7 @@
         ],
         "temperature": true
       },
-      "recursive/flint-v1.0:free": {
+      "recursive/flint-v1.1:free": {
         "cost": {
           "cache_read": 0.0,
           "cache_write": 0.0,
@@ -5452,7 +5525,7 @@
             "text"
           ]
         },
-        "name": "Flint (free)",
+        "name": "Flint 1.1 (free)",
         "reasoning": true,
         "reasoning_options": [],
         "temperature": true
@@ -5694,40 +5767,6 @@
               "high",
               "xhigh",
               "max"
-            ]
-          }
-        ],
-        "temperature": true
-      },
-      "stepfun/step-5-preview": {
-        "cost": {
-          "cache_read": 0.1,
-          "cache_write": 0.0,
-          "input": 1.0,
-          "output": 2.7,
-          "tiers": []
-        },
-        "limit": {
-          "context": 262144,
-          "input": null,
-          "output": 32768
-        },
-        "modalities": {
-          "input": [
-            "text",
-            "image",
-            "video"
-          ]
-        },
-        "name": "Step 5 Preview",
-        "reasoning": true,
-        "reasoning_options": [
-          {
-            "type": "effort",
-            "values": [
-              "low",
-              "medium",
-              "high"
             ]
           }
         ],
@@ -5990,42 +6029,6 @@
           ]
         },
         "name": "Solar Mini 4.5 (Preview)",
-        "reasoning": true,
-        "reasoning_options": [
-          {
-            "type": "effort",
-            "values": [
-              "none",
-              "minimal",
-              "low",
-              "medium",
-              "high",
-              "xhigh",
-              "max"
-            ]
-          }
-        ],
-        "temperature": true
-      },
-      "upstage/solar-mini4": {
-        "cost": {
-          "cache_read": 0.005,
-          "cache_write": 0.0,
-          "input": 0.05,
-          "output": 0.2,
-          "tiers": []
-        },
-        "limit": {
-          "context": 524288,
-          "input": null,
-          "output": 131072
-        },
-        "modalities": {
-          "input": [
-            "text"
-          ]
-        },
-        "name": "Solar Mini 4",
         "reasoning": true,
         "reasoning_options": [
           {
