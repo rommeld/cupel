@@ -109,6 +109,20 @@ def seatbelt(run_home, pool):
          " (require-not (literal \"/dev/null\"))))")
 
 
+def check_sandbox(pool):
+    with tempfile.TemporaryDirectory(dir=pool) as directory:
+        scratch = Path(directory) / "scratch"
+        scratch.mkdir()
+        blocked = Path(directory) / "other-trial"
+        blocked.write_text("private")
+        sandbox = ["sandbox-exec", "-p", seatbelt(scratch, pool)]
+        env = dict(os.environ, TMPDIR=str(scratch))
+        command([*sandbox, "/bin/sh", "-c", 'touch "$TMPDIR/sse-tests"'], scratch, env=env)
+        assert (scratch / "sse-tests").is_file()
+        assert command([*sandbox, "/bin/cat", str(blocked)], scratch, check=False).returncode
+        assert command([*sandbox, "/usr/bin/touch", str(blocked)], scratch, check=False).returncode
+
+
 def model(base, pool, cwd, name, prompt, skills=None):
     home = base / "home"
     codex = home / ".codex"
@@ -124,7 +138,8 @@ def model(base, pool, cwd, name, prompt, skills=None):
     executable = str(Path(shutil.which("codex")).resolve())
     args = ["sandbox-exec", "-p", seatbelt(base, pool), executable, "-a", "never", "exec", "--ignore-user-config",
             "--ignore-rules", "--json", "--color", "never", "-s", "danger-full-access", "-m", name,
-            "-c", 'model_reasoning_effort="medium"']
+            "-c", 'model_reasoning_effort="medium"',
+            "-c", f"shell_environment_policy.set.TMPDIR={json.dumps(str(tmp))}"]
     if skills:
         listing = "Project skills (open their paths if applicable):\n" + "\n".join(map(json.dumps, skills))
         args += ["-c", f"developer_instructions={json.dumps(listing)}"]
@@ -218,12 +233,19 @@ def judge(trial, pool, artifact):
 def main():
     parser = argparse.ArgumentParser(description="Run the preregistered macOS/Codex context ablation")
     parser.add_argument("--parallel", type=int, default=3)
+    parser.add_argument("--preflight-only", action="store_true", help="check isolation and baseline without inference")
     args = parser.parse_args()
     pool = Path(tempfile.mkdtemp(prefix="cupel-context-ablation-")).resolve()
     print(pool, flush=True)
+    check_sandbox(pool)
     baseline, logs = test_source(pool, git("show", f"{SOURCE}:{SSE}").decode())
-    assert sum(baseline.values()) == 2, baseline
+    assert {name for name, passed in baseline.items() if passed} == {
+        "original", "long_fragmented_line_and_large_batch_stay_intact",
+    }, baseline
     (pool / "baseline.txt").write_text(logs)
+    if args.preflight_only:
+        print("Sandbox passed; baseline scored 2/7 automated points.")
+        return
     trials = [{"condition": condition, "replicate": replicate, "worker": secrets.token_hex(8),
                "artifact": secrets.token_hex(8)} for condition in "ABC" for replicate in range(1, 4)]
     secrets.SystemRandom().shuffle(trials)
@@ -259,7 +281,7 @@ def main():
             winner = candidate
     (pool / "scorecard.json").write_text(json.dumps({"scores": scores, "medians": medians,
                                                    "winner_before_leak_audit": winner}, indent=2))
-    print(f"Medians: {medians}; provisional winner: {winner}. Audit the worker logs before unblinding.")
+    print(f"Medians: {medians}; provisional winner: {winner}. Audit worker logs before applying the prune rule.")
 
 
 if __name__ == "__main__":
