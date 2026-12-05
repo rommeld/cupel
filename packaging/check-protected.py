@@ -13,8 +13,6 @@ import sys
 import tarfile
 import tempfile
 
-import pyte
-
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "crates/cupel-acp/examples"))
 import mcp_smoke
@@ -44,12 +42,20 @@ def mutation_review(display):
     return []
 
 
+def reviewed_arguments(review):
+    start = review.index("Arguments:") + 1
+    end = review.index("› Cancel", start)
+    return json.loads("".join(review[start:end]))
+
+
 def owned(path, account):
     user = pwd.getpwnam(account)
     os.chown(path, user.pw_uid, user.pw_gid, follow_symlinks=False)
 
 
 def check(bundle, previous, root):
+    import pyte
+
     subprocess.run(["sh", bundle / "packaging/protected/install.sh", bundle], check=True)
     state = HOME / "synthetic"
     probe.create_state(state)
@@ -134,8 +140,7 @@ tls_ca_pem = """
                 review = mutation_review(display)
                 for field in ['Registration: "tracker"', f"Endpoint: {endpoint}", 'Tool: "save_issue"']:
                     assert field in review, review
-                arguments = review[review.index("Arguments:") + 1:-2]
-                assert json.loads("".join(arguments)) == ARGS, review
+                assert reviewed_arguments(review) == ARGS, review
                 assert not calls, "tools/call before approval"
                 send("\x1b[B" if approve else "")
                 wait(lambda: prompt in server.results, "mutation result")
