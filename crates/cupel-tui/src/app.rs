@@ -140,7 +140,7 @@ pub struct MutationReview {
     pub viewport: Rect,
     pub offset: usize,
     pub page_rows: usize,
-    pub complete: bool,
+    pub can_approve: bool,
 }
 
 /// What a running agent does right now. The input box title shows it.
@@ -759,10 +759,9 @@ impl App {
                         } else {
                             review.offset.saturating_add(page_rows)
                         };
-                        review.complete = false;
                     }
                     (KeyCode::Enter, KeyModifiers::NONE)
-                        if open.selected == 0 || open.mutation_review.complete =>
+                        if open.selected == 0 || open.mutation_review.can_approve =>
                     {
                         if let Some(open) = self.question.take() {
                             open.pending.answer(Answer::Picked(open.selected));

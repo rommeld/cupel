@@ -408,7 +408,7 @@ fn render_mutation(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &The
     let total = lines.len();
     review.offset = review.offset.min(total.saturating_sub(review.page_rows));
     let end = (review.offset + review.page_rows).min(total);
-    review.complete = !viewport.is_empty() && end == total && controls.width >= 9;
+    review.can_approve = !viewport.is_empty() && controls.width >= 9;
 
     if framed {
         let hint = if total > review.page_rows {
@@ -441,7 +441,7 @@ fn render_mutation(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &The
             } else {
                 theme.popup_row
             };
-            if index == 1 && !review.complete {
+            if index == 1 && !review.can_approve {
                 style = style.add_modifier(Modifier::DIM);
             }
             Line::styled(format!("{prefix}{label}"), style)
@@ -7199,9 +7199,22 @@ pub(crate) mod tests {
             writeln!(review, "Argument {number:02}").unwrap();
         }
         review.push_str("END OF REVIEW");
+
         let (pending, mut answer) = PendingQuestion::mutation(review.clone());
         app.on_question(Some(pending));
+        press(&mut app, KeyCode::Down);
+        let screen = draw(&mut app, 20, 8);
+        assert!(screen.contains("Argument 01"), "{screen}");
+        assert!(!screen.contains("END OF REVIEW"), "{screen}");
+        assert!(screen.contains("› Approve"), "{screen}");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(answer.try_recv(), Ok(Answer::Picked(1)));
+        assert!(app.question.is_none());
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(answer.try_recv(), Err(TryRecvError::Closed));
 
+        let (pending, mut answer) = PendingQuestion::mutation(review.clone());
+        app.on_question(Some(pending));
         let screen = draw(&mut app, 80, 24);
         let top = screen.lines().find(|line| line.contains('┌')).unwrap();
         let left = top.chars().position(|ch| ch == '┌').unwrap();
@@ -7219,8 +7232,6 @@ pub(crate) mod tests {
         assert!(screen.contains("Argument 01"), "{screen}");
         assert!(!screen.contains("END OF REVIEW"), "{screen}");
         press(&mut app, KeyCode::Down);
-        press(&mut app, KeyCode::Enter);
-        assert_eq!(answer.try_recv(), Err(TryRecvError::Empty));
 
         for _ in 0..4 {
             press(&mut app, KeyCode::PageDown);
@@ -7231,15 +7242,16 @@ pub(crate) mod tests {
 
         for expected in ["Argument 17", "END OF REVIEW"] {
             press(&mut app, KeyCode::PageDown);
-            press(&mut app, KeyCode::Enter);
-            assert_eq!(answer.try_recv(), Err(TryRecvError::Empty));
             let screen = draw(&mut app, 80, 24);
             assert!(screen.contains(expected), "{screen}");
             assert!(screen.contains("Cancel"), "{screen}");
             assert!(screen.contains("› Send this operation once"), "{screen}");
         }
-        press(&mut app, KeyCode::Enter);
-        assert_eq!(answer.try_recv(), Ok(Answer::Picked(1)));
+        press(&mut app, KeyCode::PageUp);
+        let screen = draw(&mut app, 80, 24);
+        assert!(!screen.contains("END OF REVIEW"), "{screen}");
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(answer.try_recv(), Err(TryRecvError::Closed));
 
         let (pending, mut answer) = PendingQuestion::mutation(review);
         app.on_question(Some(pending));
