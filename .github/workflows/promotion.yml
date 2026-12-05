@@ -1,15 +1,15 @@
-name: Main CI and releases
+name: Release
 
 on:
   pull_request:
     branches: [main]
-    types: [opened, synchronize, reopened, closed]
+    types: [closed]
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.event.pull_request.merged && 'main-release' || format('pull-request-{0}', github.event.pull_request.number) }}
+  group: ${{ github.event.pull_request.merged && github.event.pull_request.head.repo.full_name == github.repository && 'main-release' || format('skip-release-{0}', github.run_id) }}
   queue: max
 
 env:
@@ -19,71 +19,17 @@ env:
 
 jobs:
   verify:
-    name: ${{ github.event.action == 'closed' && 'verify' || 'test' }} (${{ matrix.os }})
+    name: Verify merge
     if: >-
-      github.event.action != 'closed' ||
-      (github.event.pull_request.merged == true &&
-       github.event.pull_request.head.repo.full_name == github.repository)
-    strategy:
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ github.event.pull_request.merged && env.MERGE_SHA || github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Require a merge commit
-        if: github.event.pull_request.merged == true
-        env:
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
-        run: |
-          if [[ "$(git rev-parse --verify --quiet HEAD^2)" != "$PR_HEAD" ]]; then
-            echo '::error::Merge into main with Create a merge commit, not squash or rebase.'
-            exit 1
-          fi
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Check formatting
-        run: cargo fmt --all --check
-      - name: Run Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Run workspace tests
-        run: cargo test --workspace --locked
-      - name: Build the workspace
-        if: github.event.action != 'closed'
-        run: cargo build --workspace --locked
-      - name: Check new Rust comments and blanket lint suppressions
-        if: runner.os == 'Linux'
-        run: cargo run --locked -p no-new-comments -- --base HEAD^1 --head HEAD --github-actions --deny-blanket-allows
-      - name: Audit dependencies
-        if: runner.os == 'Linux'
-        run: |
-          cargo install cargo-audit --version 0.22.2 --locked
-          cargo audit
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
-        with:
-          python-version: '3.13'
-      - name: Test release scripts and installers
-        run: python3 -m unittest discover -s packaging -p 'test_*.py' -v
-      - name: Test MCP code mode with the pinned worker
-        shell: bash
-        run: |
-          venv="$RUNNER_TEMP/cupel-monty-test"
-          python3 -m venv "$venv"
-          "$venv/bin/python" -m pip --isolated install --require-hashes --only-binary=:all: --no-deps \
-            --index-url https://pypi.org/simple -r .github/requirements/mcp-worker.txt
-          export CUPEL_TEST_MONTY="$venv/bin/monty"
-          test -x "$CUPEL_TEST_MONTY"
-          expected=$(python3 -c 'import tomllib; print(next(p["version"] for p in tomllib.load(open("Cargo.lock", "rb"))["package"] if p["name"] == "monty-types"))')
-          test "$("$CUPEL_TEST_MONTY" --version)" = "monty-runtime $expected"
-          log="$RUNNER_TEMP/mcp-test.log"
-          cargo test --locked -p cupel-coding-agent --lib mcp::tests:: -- --ignored --format pretty --color never | tee "$log"
-          grep -Fxq 'test mcp::tests::code_mode_joins_dependent_reads_and_only_returns_the_selection ... ok' "$log"
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ github.event.pull_request.merge_commit_sha }}
 
   prepare:
+    name: Prepare version bump
     needs: verify
-    if: github.event.pull_request.merged == true && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -96,6 +42,14 @@ jobs:
           ref: ${{ env.MERGE_SHA }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Require a merge commit
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [[ "$(git rev-parse --verify --quiet HEAD^2)" != "$PR_HEAD" ]]; then
+            echo '::error::Merge into main with Create a merge commit, not squash or rebase.'
+            exit 1
+          fi
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.13'
