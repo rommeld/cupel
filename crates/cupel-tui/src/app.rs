@@ -145,6 +145,7 @@ pub struct MutationReview {
 }
 
 impl MutationReview {
+    #[must_use]
     pub fn allows(&self, choice: usize) -> bool {
         match choice {
             0 => true,
