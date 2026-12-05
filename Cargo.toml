@@ -110,11 +110,11 @@ else_if_without_else = "allow"
 
 exit = "allow"
 
+expect_used = "allow"
+
 filetype_is_file = "allow"
 
 format_push_string = "allow"
-
-expect_used = "allow"
 
 field_reassign_with_default = "allow"
 
@@ -158,6 +158,8 @@ module_name_repetitions = "allow"
 needless_pass_by_value = "allow"
 needless_raw_strings = "allow"
 
+panic = "deny"
+
 pattern_type_mismatch = "allow"
 
 print_stdout = "allow"
@@ -197,11 +199,8 @@ str_to_string = "allow"
 
 too_many_lines = "allow"
 
-
-unwrap_used = "allow"
-panic = "allow"
-
 unwrap_in_result = "allow"
+unwrap_used = "allow"
 
 unused_trait_names = "allow"
 

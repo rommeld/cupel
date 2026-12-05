@@ -10,7 +10,7 @@ well-explained improvements are a great starting point.
 
 1. Fork the repository and create a branch for your change.
 2. Install Rust with rustup; the repository pins its toolchain, rustfmt, and Clippy.
-3. Read the [README](README.md) and [coding guidelines](AGENTS.md).
+3. Read the [README](README.md) for setup and usage.
 
 Build and run locally:
 
@@ -20,15 +20,6 @@ cargo run -p cupel-tui
 ```
 
 Running an actual agent requires a configured provider or local model.
-
-## Where things belong
-
-- `cupel-core`: provider integrations, streaming, model types, and usage tracking.
-- `cupel-agent`: the agent loop, tool execution, cancellation, and compaction.
-- `cupel-coding-agent`: coding tools, configuration, sessions, and plain mode.
-- `cupel-tui`: the terminal interface and CLI entry point.
-
-Keep shared behavior outside the TUI so other frontends can reuse it.
 
 ## Making a change
 
@@ -47,27 +38,15 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-### Advisory Rust checks
+### Check a committed Rust diff
 
-On PRs into `main`, `no-new-comments` warns about new or rewritten ordinary
-Rust comments. Rust doc comments are excluded. Keep comments
-that document a verified constraint or satisfy a legal or toolchain requirement.
-
-The same check reports new `allow(warnings)` and `allow(clippy::all)` attributes
-as `no-blanket-lint-allows` warnings. Targeted `allow` and `expect` attributes
-do not trigger this warning. Neither advisory fails CI or changes Clippy checks.
-Use the [no-comments skill](.cupel/skills/no-comments/SKILL.md) as the review guide.
-
-To run the same comparison locally, fetch your target branch and pass it along
-with the committed head you want to check:
+CI reports new ordinary Rust comments and rejects new blanket lint suppressions.
+Run the same check against committed changes:
 
 ```sh
 git fetch origin main
-cargo run --locked -p no-new-comments -- --base origin/main --head HEAD
+cargo run --locked -p no-new-comments -- --base origin/main --head HEAD --deny-blanket-allows
 ```
-
-The tool compares the merge base with the committed head. It ignores staged
-and unstaged edits and reports line numbers from the head commit.
 
 ## Issues and pull requests
 

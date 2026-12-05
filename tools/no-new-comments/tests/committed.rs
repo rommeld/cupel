@@ -145,7 +145,7 @@ fn blanket_lint_warnings_use_committed_head_and_merge_base() {
     );
     repo.write(
         "lib.rs",
-        &format!("{retained}\n#[allow(dead_code,\n    clippy::all, reason = \"pending cleanup\",\n)]\nfn added() {{}}\n"),
+        &format!("{retained}\n#[allow(dead_code,\n    clippy::all, reason = \"pending cleanup\",\n)]\nfn added() {{}}\n// advisory only\n"),
     );
     let head = repo.commit("introduce inner and outer blanket suppressions");
 
@@ -161,6 +161,7 @@ fn blanket_lint_warnings_use_committed_head_and_merge_base() {
         stdout(repo.run(&["--base", &base, "--head", &head, "--github-actions"])),
         concat!(
             "::warning file=lib.rs,line=4,title=no-blanket-lint-allows::new blanket Rust lint suppression\n",
+            "::warning file=lib.rs,line=8,title=no-new-comments::new or rewritten Rust comment\n",
             "::warning file=main.rs,line=1,title=no-blanket-lint-allows::new blanket Rust lint suppression\n",
         )
     );
@@ -168,7 +169,25 @@ fn blanket_lint_warnings_use_committed_head_and_merge_base() {
         stdout(repo.run(&["--base", &base, "--head", &head])),
         concat!(
             "lib.rs:4: warning: no-blanket-lint-allows: new blanket Rust lint suppression\n",
+            "lib.rs:8: warning: no-new-comments: new or rewritten Rust comment\n",
             "main.rs:1: warning: no-blanket-lint-allows: new blanket Rust lint suppression\n",
+        )
+    );
+    let output = repo.run(&[
+        "--base",
+        &base,
+        "--head",
+        &head,
+        "--github-actions",
+        "--deny-blanket-allows",
+    ]);
+    assert!(!output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        concat!(
+            "::error file=lib.rs,line=4,title=no-blanket-lint-allows::new blanket Rust lint suppression\n",
+            "::warning file=lib.rs,line=8,title=no-new-comments::new or rewritten Rust comment\n",
+            "::error file=main.rs,line=1,title=no-blanket-lint-allows::new blanket Rust lint suppression\n",
         )
     );
 }

@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
 import subprocess
 import sys
 import tarfile
@@ -26,7 +27,21 @@ HOME = Path("/var/lib/cupel-control")
 WORK = Path("/var/lib/cupel-workspace")
 PROJECT = Path("/usr/lib/cupel-protected/project")
 LINK = "https://tracker.example/issues/123"
-ARGS = {"team": "Demo", "title": "Reviewed title", "description": "Exact  spacing"}
+ARGS = {"team": "Demo", "title": "Reviewed-issue", "description": "Exact  spacing"}
+
+
+def mutation_review(display):
+    rows = display.display
+    for top, row in enumerate(rows):
+        border = re.search(r"┌ Review one MCP mutation ─*┐", row)
+        if border is None:
+            continue
+        left, end = border.span()
+        right = end - 1
+        for bottom in range(top + 1, len(rows)):
+            if rows[bottom].startswith("└", left) and rows[bottom].startswith("┘", right):
+                return [line[left + 1:right].rstrip() for line in rows[top + 1:bottom]]
+    return []
 
 
 def owned(path, account):
@@ -112,11 +127,15 @@ tls_ca_pem = """
                 server.scripts[prompt] = ([("mcp", {"operation": "describe", "query": "save_issue"}),
                     ("mcp", lambda results: {"operation": "mutate", "server": "tracker", "name": json.loads(results[0])["tools"][0]["name"], "arguments": ARGS})], "finished")
                 send(prompt)
-                wait(lambda: any("Send this operation once" in row for row in display.display), "operation review")
-                review = [row.strip("│ ") for row in display.display]
+                wait(
+                    lambda: any(row.strip() == "Send this operation once" for row in mutation_review(display)),
+                    "operation review",
+                )
+                review = mutation_review(display)
                 for field in ['Registration: "tracker"', f"Endpoint: {endpoint}", 'Tool: "save_issue"']:
                     assert field in review, review
-                assert json.loads(review[review.index("Arguments:") + 1]) == ARGS, review
+                arguments = review[review.index("Arguments:") + 1:-2]
+                assert json.loads("".join(arguments)) == ARGS, review
                 assert not calls, "tools/call before approval"
                 send("\x1b[B" if approve else "")
                 wait(lambda: prompt in server.results, "mutation result")
