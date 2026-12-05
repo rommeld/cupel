@@ -30,7 +30,8 @@ use crate::mcp::catalog::{
     self, CatalogTool, DirectCall, MAX_QUERY_BYTES, PYTHON_HEADER, ToolAccess,
 };
 use crate::mcp::dispatch::{RunBlocks, Selection as RunSelection, WireValidators};
-use crate::mcp::http::{self, Connection, DiscoveredTools};
+use crate::mcp::grants::Store as WriteGrants;
+use crate::mcp::http::{self, Connection, DiscoveredTools, WireTool};
 use crate::mcp::outcomes::CallOutcomes;
 use crate::mcp::skills::{SkillCatalog, SkillPolicy};
 use crate::mcp::worker::{self, MAX_CODE_BYTES, RunError, VerifiedWorker};
@@ -856,28 +857,48 @@ impl McpSession {
         }
     }
 
+    fn write_grant_scope(
+        &self,
+        id: &str,
+        server: &ReadyServer,
+        tool: &WireTool,
+    ) -> Option<(WriteGrants<'_>, String)> {
+        if tool.read_only() || server.registration.auth() == AuthMethod::Broker {
+            return None;
+        }
+        let account = server.connection.write_grant_account()?;
+        let store = WriteGrants::for_project(self.config.as_ref()?).ok()?;
+        let key = store.key(id, &server.registration, account, &tool.definition)?;
+        Some((store, key))
+    }
+
     async fn review_call(
         &self,
         id: &str,
         server: &ReadyServer,
         name: &str,
         args: &Value,
+        remember: bool,
         cancel: &CancellationToken,
-    ) -> Result<(), RunError> {
+    ) -> Result<MutationApproval, RunError> {
         let approval = self
             .skills
             .approval_channel()
             .map_err(|_error| RunError::Denied)?;
         let endpoint = server.connection.endpoint().ok_or(RunError::Denied)?;
-        let (pending, answer) =
-            PendingQuestion::mutation(mutation_review(id, endpoint, name, args));
+        let project = self.config.as_ref().map(|config| config.project.as_path());
+        let review = mutation_review(id, endpoint, name, args, project, remember);
+        let (pending, answer) = PendingQuestion::mutation(review, remember);
         approval.send(pending).map_err(|_closed| RunError::Denied)?;
         tokio::select! {
             biased;
-            () = cancel.cancelled() => return Err(RunError::Cancelled),
-            answer = answer => if !matches!(answer, Ok(Answer::Picked(1))) { return Err(RunError::Denied); },
+            () = cancel.cancelled() => Err(RunError::Cancelled),
+            answer = answer => match answer {
+                Ok(Answer::Picked(1)) => Ok(MutationApproval::Once),
+                Ok(Answer::Picked(2)) if remember => Ok(MutationApproval::Save),
+                _ => Err(RunError::Denied),
+            },
         }
-        Ok(())
     }
 
     async fn invoke(
@@ -948,10 +969,21 @@ impl McpSession {
             validators.arguments(&args)?;
         }
         let tool = tool.wire();
-        if review {
-            self.review_call(id, server, &tool.name, &args, cancel)
-                .await?;
-        }
+        let grant = review
+            .then(|| self.write_grant_scope(id, server, tool))
+            .flatten()
+            .and_then(|(store, key)| {
+                let saved = store.current(&key).ok()?;
+                Some((store, key, saved))
+            });
+        let approval = if let Some((_, _, Some(saved))) = &grant {
+            MutationApproval::Remembered(saved.clone())
+        } else if review {
+            self.review_call(id, server, &tool.name, &args, grant.is_some(), cancel)
+                .await?
+        } else {
+            MutationApproval::Once
+        };
         let _dispatch = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(RunError::Cancelled),
@@ -975,6 +1007,35 @@ impl McpSession {
         if cancel.is_cancelled() || self.skills.policy().active() {
             return Err(RunError::Denied);
         }
+        let grant = match approval {
+            MutationApproval::Once => None,
+            MutationApproval::Save => {
+                let (store, key, _) = grant.ok_or(RunError::Denied)?;
+                let endpoint = server.connection.endpoint().ok_or(RunError::Denied)?;
+                let saved = store
+                    .save(&key, id, endpoint.as_str(), &tool.name)
+                    .map_err(RunError::SaveWriteApproval)?;
+                Some((store, key, saved))
+            }
+            MutationApproval::Remembered(saved) => {
+                let (store, key, _) = grant.ok_or(RunError::Denied)?;
+                Some((store, key, saved))
+            }
+        };
+        let permits = || {
+            grant.as_ref().is_none_or(|(store, key, saved)| {
+                !cancel.is_cancelled()
+                    && !self.skills.policy().active()
+                    && self.skills.approval_channel().is_ok()
+                    && self.live_registry().matching(id, server).is_some()
+                    && store
+                        .current(key)
+                        .is_ok_and(|current| current.as_ref() == Some(saved))
+            })
+        };
+        if !permits() {
+            return Err(RunError::WriteApprovalChanged);
+        }
         let budget = if server.registration.auth() == AuthMethod::Broker {
             BROKER_REPLY_BUDGET
         } else {
@@ -983,7 +1044,7 @@ impl McpSession {
         let reply = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(RunError::Cancelled),
-            result = time::timeout(budget, server.connection.call(&tool.name, args, outcomes)) => result.map_err(|_expired| RunError::RemoteReply)?,
+            result = time::timeout(budget, server.connection.call_if(&tool.name, args, outcomes, permits)) => result.map_err(|_expired| RunError::RemoteReply)?,
         };
         self.check_current_grants(id, server, required)
             .map_err(|_denied| RunError::ResultWithheld)?;
@@ -1031,12 +1092,32 @@ impl McpSession {
     }
 }
 
-fn mutation_review(id: &str, endpoint: &reqwest::Url, name: &str, args: &Value) -> String {
-    let target = format!(
-        "Registration: {}\nEndpoint: {endpoint}\nTool: {}\nArguments:\n{args}",
+enum MutationApproval {
+    Once,
+    Save,
+    Remembered(String),
+}
+
+fn mutation_review(
+    id: &str,
+    endpoint: &reqwest::Url,
+    name: &str,
+    args: &Value,
+    project: Option<&Path>,
+    remember: bool,
+) -> String {
+    let mut target = format!(
+        "Registration: {}\nEndpoint: {endpoint}\nTool: {}\n",
         json!(id),
         json!(name)
     );
+    if let Some(project) = project {
+        let _ = writeln!(target, "Project: {}", json!(project.to_string_lossy()));
+    }
+    if remember {
+        target.push_str("Always allow covers future calls to this tool with different arguments until you revoke it in /plugin.\n");
+    }
+    let _ = write!(target, "Arguments:\n{args}");
     let mut text = String::with_capacity(target.len());
     for ch in target.chars() {
         if ch == '\n' || (ch.is_ascii() && !ch.is_ascii_control()) {

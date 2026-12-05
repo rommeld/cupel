@@ -141,6 +141,18 @@ pub struct MutationReview {
     pub offset: usize,
     pub page_rows: usize,
     pub can_approve: bool,
+    pub can_remember: bool,
+}
+
+impl MutationReview {
+    pub fn allows(&self, choice: usize) -> bool {
+        match choice {
+            0 => true,
+            1 => self.can_approve,
+            2 => self.can_remember,
+            _ => false,
+        }
+    }
 }
 
 /// What a running agent does right now. The input box title shows it.
@@ -749,8 +761,13 @@ impl App {
             {
                 match (key.code, key.modifiers) {
                     (KeyCode::Esc, _) => self.question = None,
-                    (KeyCode::Up, KeyModifiers::NONE) => open.selected = 0,
-                    (KeyCode::Down, KeyModifiers::NONE) => open.selected = 1,
+                    (KeyCode::Up, KeyModifiers::NONE) => {
+                        open.selected = open.selected.saturating_sub(1);
+                    }
+                    (KeyCode::Down, KeyModifiers::NONE) => {
+                        open.selected =
+                            (open.selected + 1).min(open.pending.question().options.len() - 1);
+                    }
                     (KeyCode::PageUp | KeyCode::PageDown, KeyModifiers::NONE) => {
                         let review = &mut open.mutation_review;
                         let page_rows = std::mem::take(&mut review.page_rows);
@@ -759,9 +776,10 @@ impl App {
                         } else {
                             review.offset.saturating_add(page_rows)
                         };
+                        review.can_remember = false;
                     }
                     (KeyCode::Enter, KeyModifiers::NONE)
-                        if open.selected == 0 || open.mutation_review.can_approve =>
+                        if open.mutation_review.allows(open.selected) =>
                     {
                         if let Some(open) = self.question.take() {
                             open.pending.answer(Answer::Picked(open.selected));

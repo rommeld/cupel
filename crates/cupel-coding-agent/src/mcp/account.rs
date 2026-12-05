@@ -101,9 +101,11 @@ impl Account {
     pub(super) async fn send(
         &self,
         mut request: Request,
+        permits: impl Fn() -> bool,
         send: impl AsyncFnOnce(Request) -> Result<Response, AuthError>,
     ) -> Result<Response, AuthError> {
-        let current = || require_binding(&self.home, &self.id, &self.registration).is_ok();
+        let current =
+            || require_binding(&self.home, &self.id, &self.registration).is_ok() && permits();
         match &self.credential {
             Credential::Environment(header) => {
                 if Some(request.url()) != self.registration.url() || !current() {
@@ -122,6 +124,13 @@ impl Account {
                     )
                     .await
             }
+        }
+    }
+
+    pub(super) fn write_grant_generation(&self) -> Option<&str> {
+        match &self.credential {
+            Credential::Environment(_) => None,
+            Credential::Stored(account) => Some(&account.generation),
         }
     }
 }
