@@ -2,15 +2,125 @@
 
 Notable user-facing changes by release.
 
-## [Unreleased]
+## [v0.56.3] - 2026-12-05
+
+- Fix argument parsing in the protected release test
+- Mark the approval decision as must-use
+- Allow one-time MCP approval from any page
+- Remember hosted MCP write approval per tool and project
+- Remove the link to the missing code mode walkthrough
+- describing how to add a MCP to cupel
+- version bump
+
+## [v0.56.2] - 2026-12-05
 
 - The TUI renders complete backtick-fenced code blocks in submitted requests and displays all other request text literally.
+
+- Bump the Cargo workspace to 0.56.2
+- Restore the original project skills except no-comments
+- Separate pull request checks from release automation
+- Read the compact mutation dialog in the release smoke test
+- Shrink the MCP mutation approval dialog
+- Prune agent guidance after the blinded ablation
+- Render only complete code fences in user requests
+- Enforce explicit panic and blanket-lint policies in CI
+- Allow path resolution without reading other trials
+- Isolate trial reads and writes with macOS Seatbelt
+- Fix quoting in the ablation task prompt
+- Preregister the agent context ablation
+
+## [v0.56.1] - 2026-12-04
+
 - Gemini 4 Carbon is now the default for `/provider google`. Gemini 4 Argon stays selectable. Google starts routing direct Argon requests to Carbon on December 15, 2026. Cupel now estimates both models at the standard rate of $4 for input, $20 for output, and $0.20 for cached input per million tokens.
 - OpenRouter adds `minimax/minimax-m4` and restores `particle-ai/particle-1:free`. If you saved `recursive/flint-v1.0:free`, `stepfun/step-5-preview`, or `upstage/solar-mini4`, switch to `recursive/flint-v1.1:free`, `stepfun/step-5`, or `upstage/solar-mini-4-5`, respectively.
 
-## [0.54.0] - 2026-11-26
+- Refresh the Google and OpenRouter model catalog
+
+## [v0.56.0] - 2026-12-03
+
+- Record the 0.54.0 release in the workspace
+- Support local MCP commands and hosted tool approvals
+- Run CI and releases from main pull requests
+
+## [v0.55.1] - 2026-12-03
 
 - Ordinary Cupel sessions can submit MCP writes to a separate broker. The broker holds the upstream credentials and runs unattended under a policy that limits tools and arguments.
+
+- Run required checks before merging pull requests
+- Add an unattended MCP policy broker
+
+## [v0.55.0] - 2026-12-03
+
+- Run CI and releases after merging develop into main
+- Check the protected musl target and preserve the macOS archive layout
+- Check the rendered mutation review instead of terminal escape sequences
+- Update changelogs on develop and release merges
+- Install the protected host under /usr/lib and report failed isolation checks
+- Verify protected writes and workspace isolation on Linux x86_64
+- Return approved MCP writes and show write availability in the TUI
+- Run protected TUI workspace tools under a separate Linux account
+- Fix stdout pipe inheritance in plain shutdown tests
+- feat(mcp): default URL registrations to OAuth
+- Limit push CI to develop
+- Run CI after merges into develop
+- fix(catalog): refresh OpenRouter and GPT-6.2
+- Document MCP registration, credentials, and mutation limits
+- Add the cupel mcp add command
+- Support MCP OAuth and bearer tokens without Apple Keychain
+- Remove the /spinoff command
+- skills: update code review skill derived from Google's code review guide
+- Benchmark MCP code mode against direct tools
+- Ship and verify versioned MCP worker bundles
+- Bump aws-config from 1.13.3 to 1.13.4
+- Bump sha2 from 0.11.1 to 0.11.2
+- Bump ignore from 0.4.34 to 0.4.35
+- Bump agent-client-protocol from 5.4.0 to 5.6.1
+- Bump grep-regex from 0.1.14 to 0.1.15
+- Document MCP plugin management and approval limits
+- Add MCP plugin management to the TUI
+- Load embedded MCP skills with user approval
+- Avoid rescanning partial SSE lines
+- Fix the Linux MCP credential lint
+- Add gated MCP credential backends
+- Fix MCP discovery after merging develop
+- Probe MCP workspace isolation on macOS
+- Report unsupported MCP authentication
+- Require real Monty worker tests in CI
+- Run approved MCP reads through Monty code mode
+- Discover anonymous MCP catalogs at session startup
+- Stop tracking four local design notes
+- Add read-only MCP registry and scoped server selection
+- Plan MCP implementation milestones and acceptance checks
+- Specify the loaded MCP list above skills at startup
+- Design persistent MCP logins and scoped plugin selection
+- Document the MCP code mode design and release criteria
+
+## [v0.54.0] - 2026-11-28
+
+- Restore the Unix foreground Bash handler after the merge
+- Resolve patch paths and render diffs off async workers
+- Check grep ranking against a pinned set of queries
+- Write Bash spill logs off the async worker
+- Stream inline Bash progress and keep UTF-8 tail boundaries
+- Share Unix supervision for foreground Bash and managed jobs
+- Rank grep files across the full search
+- Recognize more definitions and test paths in grep ranking
+- Capture grep context in the search pass
+- Stream text reads with bounded memory
+- Replace patched files atomically and preserve move modes
+- Validate Bash timeouts before spawning commands
+- Preserve source indentation in fuzzy patches
+- Validate Bash timeouts before spawning commands
+- Preserve source indentation in fuzzy patches
+- Reuse source observation IDs for retained revisions
+- Reject unknown arguments to coding tools
+
+## [v0.53.1] - 2026-11-28
+
+- The TUI caches rendered transcript lines and batches terminal events to reduce typing and scrolling lag in long sessions.
+- Markdown, `/usage`, the project trust dialog, and the question pane use more consistent theme colors. The `Answer` label stays bold magenta, and answer text uses the theme's body color.
+- `/hot-reload` applies theme changes from `settings.json`. Resumed sessions show the `Answer` label on completed turns.
+- The OpenRouter catalog adds the Gemini Pro Latest and Gemini Flash Latest aliases. The model picker scrolls past its first eight matches.
 - Model presets still select the provider, model, and thinking level. Cupel ignores legacy preset `prompt` fields and removes them the next time it saves home settings. Put instructions that apply across presets in `AGENTS.md` or `CLAUDE.md`.
 
 ## [v0.53.0] - 2026-11-26
