@@ -130,8 +130,23 @@ impl PendingQuestion {
         self.host_approval
     }
 
-    pub(crate) fn mutation(question: Question) -> (Self, oneshot::Receiver<Answer>) {
-        let (mut pending, reply) = Self::approval(question);
+    #[must_use]
+    pub fn mutation(review: String) -> (Self, oneshot::Receiver<Answer>) {
+        let (mut pending, reply) = Self::approval(Question {
+            question: review,
+            options: vec![
+                Choice {
+                    label: "Cancel".into(),
+                    description: String::new(),
+                    recommended: true,
+                },
+                Choice {
+                    label: "Send this operation once".into(),
+                    description: String::new(),
+                    recommended: false,
+                },
+            ],
+        });
         pending.mutation_approval = true;
         (pending, reply)
     }

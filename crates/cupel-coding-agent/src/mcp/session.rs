@@ -38,7 +38,7 @@ use crate::mcp::{
     AuthMethod, ConfigError, LoadError, PluginConfig, Registry, Selection, Server, Transport,
 };
 use crate::skills::Skill;
-use crate::tools::ask_user::{Answer, Choice, PendingQuestion, Question};
+use crate::tools::ask_user::{Answer, PendingQuestion};
 use crate::workspace_execution::WorkspaceExecution;
 
 mod skill_read;
@@ -868,27 +868,9 @@ impl McpSession {
             .skills
             .approval_channel()
             .map_err(|_error| RunError::Denied)?;
-        let question = Question {
-            question: mutation_review(
-                id,
-                server.connection.endpoint().ok_or(RunError::Denied)?,
-                name,
-                args,
-            ),
-            options: vec![
-                Choice {
-                    label: "Cancel".into(),
-                    description: String::new(),
-                    recommended: true,
-                },
-                Choice {
-                    label: "Send this operation once".into(),
-                    description: String::new(),
-                    recommended: false,
-                },
-            ],
-        };
-        let (pending, answer) = PendingQuestion::mutation(question);
+        let endpoint = server.connection.endpoint().ok_or(RunError::Denied)?;
+        let (pending, answer) =
+            PendingQuestion::mutation(mutation_review(id, endpoint, name, args));
         approval.send(pending).map_err(|_closed| RunError::Denied)?;
         tokio::select! {
             biased;
