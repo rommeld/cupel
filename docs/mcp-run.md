@@ -186,10 +186,18 @@ Only the broker administrator should be able to edit the policy. When the policy
 1. Start the [protected Linux coding TUI](../packaging/protected/README.md).
 2. Register the server in `/plugin`. For Linear, use `https://mcp.linear.app/mcp` and choose OAuth. Select **Sign in** and open the displayed URL in a browser on the same machine. Enable the registration.
 3. Open the registration's actions. Check for **Writes available with approval**. You do not need an `allow_read` grant for a write.
-4. Ask Cupel to create an issue. In **Review one MCP mutation**, check the registration, endpoint, wire tool name, and JSON arguments. For Linear, check the team, title, and description. Press **Page Down** or **Page Up** to read details that don't fit on one page.
+4. Ask Cupel to create an issue. In **Review one MCP mutation**, check the registration, endpoint, wire tool name, project, and JSON arguments. For Linear, check the team, title, and description. Press **Page Down** or **Page Up** to read details that don't fit on one page.
 5. On the final page, use the arrow keys to select **Send this operation once** and press **Enter**. The option is labeled **Approve** in narrow terminals. To cancel without sending, press **Esc** at any point.
 
 Cupel returns the server's result, including the issue link if the server provided one. If the connection drops after dispatch, check the server before asking again. Cupel does not retry the write.
+
+### Remember or revoke approval for a hosted write
+
+Choose **Always allow this tool in this project** on the final page of the review. The option is available for eligible hosted writes in the TUI with a private Cupel home outside the project. It is not available for environment tokens, whose account Cupel cannot verify.
+
+The approval covers future calls to that tool with different arguments, even after Cupel restarts. For example, Linear's `save_issue` can both create and update issues. A different project, registration, endpoint, sign-in, or tool definition needs fresh approval. Remembered approvals do not enable writes in `mcp.run`, in plain mode, in ACP, or after remote skill activation. They do not change broker policy.
+
+To revoke a grant, open `/plugin` and press **Ctrl+G**. Select the grant and press **Delete**. Open sessions check the updated grants before sending their next write.
 
 ## Run the preview
 

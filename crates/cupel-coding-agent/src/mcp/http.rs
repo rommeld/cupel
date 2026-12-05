@@ -15,6 +15,7 @@ use cupel_core::sse::{ServerSentEvent, SseDecoder};
 
 use crate::auth::mcp::AuthError;
 use crate::mcp::account::Account;
+use crate::mcp::grants::{GrantAccount, fingerprint};
 use crate::mcp::outcomes::CallOutcomes;
 use crate::mcp::stdio::StdioConnection;
 use crate::mcp::worker::RunError;
@@ -84,6 +85,8 @@ pub(super) struct WireTool {
     pub output_schema: Option<Value>,
     #[serde(default)]
     pub annotations: Value,
+    #[serde(skip)]
+    pub definition: String,
 }
 
 impl WireTool {
@@ -102,7 +105,8 @@ impl WireTool {
         {
             return None;
         }
-        let tool: Self = serde_json::from_value(definition).ok()?;
+        let mut tool = Self::deserialize(&definition).ok()?;
+        tool.definition = fingerprint(definition);
         (!tool.name.is_empty() && tool.name.len() <= 128).then_some(tool)
     }
 }
@@ -176,6 +180,16 @@ impl Connection {
         match self {
             Self::Http(http) => http.account.as_ref().is_none_or(Account::current),
             Self::Stdio { .. } => true,
+        }
+    }
+
+    pub(super) fn write_grant_account(&self) -> Option<GrantAccount<'_>> {
+        let Self::Http(http) = self else { return None };
+        match &http.account {
+            None => Some(GrantAccount::Anonymous),
+            Some(account) => account
+                .write_grant_generation()
+                .map(GrantAccount::Authenticated),
         }
     }
 
@@ -343,10 +357,23 @@ impl Connection {
         args: Value,
         outcomes: &CallOutcomes,
     ) -> Result<Value, RunError> {
+        self.call_if(name, args, outcomes, || true).await
+    }
+
+    pub(super) async fn call_if(
+        &self,
+        name: &str,
+        args: Value,
+        outcomes: &CallOutcomes,
+        permits: impl Fn() -> bool,
+    ) -> Result<Value, RunError> {
         let params = json!({"name": name, "arguments": args});
         let http = match self {
             Self::Http(http) => http,
             Self::Stdio { transport, .. } => {
+                if !permits() {
+                    return Err(RunError::RequestNotSent);
+                }
                 return outcomes
                     .dispatch(async {
                         transport
@@ -366,10 +393,13 @@ impl Connection {
             .map_err(|_error| RunError::RequestNotSent)?;
         outcomes
             .dispatch(async {
-                let response = http.send(request).await.map_err(|error| match error {
-                    DiscoveryError::AuthenticationRequired => RunError::RequestNotSent,
-                    _ => RunError::RemoteReply,
-                })?;
+                let response = http
+                    .send(request, permits)
+                    .await
+                    .map_err(|error| match error {
+                        DiscoveryError::AuthenticationRequired => RunError::RequestNotSent,
+                        _ => RunError::RemoteReply,
+                    })?;
                 let status = response.status();
                 if !(status.is_success() || status.is_client_error() || status.is_server_error()) {
                     return Err(RunError::RemoteReply);
@@ -491,17 +521,21 @@ impl HttpConnection {
         params: Value,
     ) -> Result<Response, DiscoveryError> {
         let request = self.prepare_post(method, id, params)?;
-        let response = self.send(request).await?;
+        let response = self.send(request, || true).await?;
         if response.status() == StatusCode::UNAUTHORIZED {
             return Err(DiscoveryError::AuthenticationRequired);
         }
         Ok(response)
     }
 
-    async fn send(&self, request: Request) -> Result<Response, DiscoveryError> {
+    async fn send(
+        &self,
+        request: Request,
+        permits: impl Fn() -> bool,
+    ) -> Result<Response, DiscoveryError> {
         if let Some(account) = &self.account {
             return account
-                .send(request, async |request| {
+                .send(request, permits, async |request| {
                     self.client
                         .execute(request)
                         .await
@@ -514,6 +548,9 @@ impl HttpConnection {
                     }
                     other => DiscoveryError::Account(other),
                 });
+        }
+        if !permits() {
+            return Err(DiscoveryError::AuthenticationRequired);
         }
         self.client.execute(request).await.map_err(transport_error)
     }

@@ -41,19 +41,25 @@ async fn environment_token_is_bound_to_its_registration_and_not_saved() {
         .unwrap();
     let request = || reqwest::Request::new(reqwest::Method::POST, server.url().unwrap().clone());
     let result = account
-        .send(request(), async |request| {
-            let header = &request.headers()[reqwest::header::AUTHORIZATION];
-            assert!(header.is_sensitive());
-            assert_eq!(header, "Bearer synthetic-test-bearer");
-            Err(AuthError::ResponseLost)
-        })
+        .send(
+            request(),
+            || true,
+            async |request| {
+                let header = &request.headers()[reqwest::header::AUTHORIZATION];
+                assert!(header.is_sensitive());
+                assert_eq!(header, "Bearer synthetic-test-bearer");
+                Err(AuthError::ResponseLost)
+            },
+        )
         .await;
     assert!(matches!(result, Err(AuthError::ResponseLost)));
     fs::write(path, config.replace(TOKEN, "OTHER_TOKEN")).unwrap();
     let result = account
-        .send(request(), async |_| {
-            panic!("sent after the credential source changed")
-        })
+        .send(
+            request(),
+            || true,
+            async |_| panic!("sent after the credential source changed"),
+        )
         .await;
     assert!(matches!(result, Err(AuthError::Changed)));
     assert!(!home.path().join("auth.json").exists());

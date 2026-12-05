@@ -21,6 +21,7 @@ use crate::workspace_execution::WorkspaceExecution;
 
 mod skills;
 mod stdio;
+mod write_grants;
 
 pub(super) struct Request {
     path: String,
