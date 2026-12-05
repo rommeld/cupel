@@ -1,5 +1,0 @@
-# Project specific bash deny rules. One regex per line, # comments and blank lines are ignored.
-# These rules extend the built in defaults for recursive forced deletion.
-
-# Example blocking forced pushes of git refs
-# git\s+push\s+\x2d\x2dforce

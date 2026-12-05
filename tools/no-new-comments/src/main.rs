@@ -7,16 +7,18 @@ use std::io;
 use std::io::Write as _;
 use std::process::ExitCode;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 
 use crate::compare::{Finding, Kind};
 
-const USAGE: &str = "Usage: no-new-comments --base <ref> --head <ref> [--github-actions]";
+const USAGE: &str =
+    "Usage: no-new-comments --base <ref> --head <ref> [--github-actions] [--deny-blanket-allows]";
 
 struct Args {
     base: String,
     head: String,
     format: Format,
+    deny_blanket_allows: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -53,8 +55,14 @@ fn run() -> Result<()> {
         return Ok(());
     }
 
-    let Args { base, head, format } = Args::parse(args)?;
+    let Args {
+        base,
+        head,
+        format,
+        deny_blanket_allows,
+    } = Args::parse(args)?;
     let mut output = io::stdout().lock();
+    let mut denied = false;
     for change in git::changes(&base, &head)? {
         let old = change
             .old_blob
@@ -66,11 +74,22 @@ fn run() -> Result<()> {
             .with_context(|| format!("read head file {:?}", change.path))?;
 
         for finding in compare::added_findings(old.as_deref().unwrap_or_default(), &new) {
-            writeln!(output, "{}", format.warning(&change.path, finding))
-                .context("write Rust advisory")?;
+            let error = deny_blanket_allows && finding.kind == Kind::BlanketAllow;
+            denied |= error;
+            writeln!(
+                output,
+                "{}",
+                format.diagnostic(&change.path, finding, error)
+            )
+            .context("write Rust advisory")?;
         }
     }
-    output.flush().context("flush Rust advisories")
+    output.flush().context("flush Rust advisories")?;
+    ensure!(
+        !denied,
+        "new blanket Rust lint suppressions are not allowed"
+    );
+    Ok(())
 }
 
 impl Args {
@@ -78,12 +97,17 @@ impl Args {
         let mut base = None;
         let mut head = None;
         let mut format = Format::Plain;
+        let mut deny_blanket_allows = false;
         while let Some(arg) = args.next() {
             let slot = match arg.as_str() {
                 "--base" => &mut base,
                 "--head" => &mut head,
                 "--github-actions" => {
                     format = Format::GitHubActions;
+                    continue;
+                }
+                "--deny-blanket-allows" => {
+                    deny_blanket_allows = true;
                     continue;
                 }
                 _ => anyhow::bail!("unexpected argument {arg:?}\n{USAGE}"),
@@ -99,12 +123,14 @@ impl Args {
             base: base.context(USAGE)?,
             head: head.context(USAGE)?,
             format,
+            deny_blanket_allows,
         })
     }
 }
 
 impl Format {
-    fn warning(self, path: &str, Finding { line, kind }: Finding) -> String {
+    fn diagnostic(self, path: &str, Finding { line, kind }: Finding, error: bool) -> String {
+        let level = if error { "error" } else { "warning" };
         let (title, message) = match kind {
             Kind::Comment => ("no-new-comments", "new or rewritten Rust comment"),
             Kind::BlanketAllow => (
@@ -114,7 +140,7 @@ impl Format {
         };
         match self {
             Self::Plain => format!(
-                "{}:{line}: warning: {title}: {message}",
+                "{}:{line}: {level}: {title}: {message}",
                 path.escape_debug()
             ),
             Self::GitHubActions => {
@@ -124,7 +150,7 @@ impl Format {
                     .replace('\n', "%0A")
                     .replace(':', "%3A")
                     .replace(',', "%2C");
-                format!("::warning file={path},line={line},title={title}::{message}")
+                format!("::{level} file={path},line={line},title={title}::{message}")
             }
         }
     }

@@ -55,7 +55,7 @@ jobs:
         run: cargo build --workspace --locked
       - name: Check new Rust comments and blanket lint suppressions
         if: runner.os == 'Linux'
-        run: cargo run --locked -p no-new-comments -- --base HEAD^1 --head HEAD --github-actions
+        run: cargo run --locked -p no-new-comments -- --base HEAD^1 --head HEAD --github-actions --deny-blanket-allows
       - name: Audit dependencies
         if: runner.os == 'Linux'
         run: |
