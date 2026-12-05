@@ -140,7 +140,20 @@ pub struct MutationReview {
     pub viewport: Rect,
     pub offset: usize,
     pub page_rows: usize,
-    pub complete: bool,
+    pub can_approve: bool,
+    pub can_remember: bool,
+}
+
+impl MutationReview {
+    #[must_use]
+    pub fn allows(&self, choice: usize) -> bool {
+        match choice {
+            0 => true,
+            1 => self.can_approve,
+            2 => self.can_remember,
+            _ => false,
+        }
+    }
 }
 
 /// What a running agent does right now. The input box title shows it.
@@ -764,10 +777,10 @@ impl App {
                         } else {
                             review.offset.saturating_add(page_rows)
                         };
-                        review.complete = false;
+                        review.can_remember = false;
                     }
                     (KeyCode::Enter, KeyModifiers::NONE)
-                        if open.selected == 0 || open.mutation_review.complete =>
+                        if open.mutation_review.allows(open.selected) =>
                     {
                         if let Some(open) = self.question.take() {
                             open.pending.answer(Answer::Picked(open.selected));

@@ -37,9 +37,10 @@ cupel mcp add linear --url https://mcp.linear.app/mcp --all-tools
 
 In the ordinary macOS or Linux TUI, open `/plugin`, select `linear`, choose **Sign in**, and
 enable it. Ask the agent to create an issue. Cupel connects directly to Linear and shows you
-the endpoint, tool, and exact arguments. Choose **Send this operation once** to proceed or
-press **Esc** to cancel. Cupel handles the call on your machine, so you only need the
-provider's endpoint and your account.
+the endpoint, tool, and exact arguments. Use **Page Up** and **Page Down** to inspect details
+that don't fit on one page. From any page, select **Send this operation once** and press
+**Enter** to proceed, or press **Esc** to cancel. Cupel handles the call on your machine,
+so you only need the provider's endpoint and your account.
 
 For an existing registration, set `all_tools = true` in its `[mcp.servers.<id>]` table in
 the home `config.toml` and run `/hot-reload`. By default the TUI asks before every hosted
@@ -187,7 +188,7 @@ Only the broker administrator should be able to edit the policy. When the policy
 2. Register the server in `/plugin`. For Linear, use `https://mcp.linear.app/mcp` and choose OAuth. Select **Sign in** and open the displayed URL in a browser on the same machine. Enable the registration.
 3. Open the registration's actions. Check for **Writes available with approval**. You do not need an `allow_read` grant for a write.
 4. Ask Cupel to create an issue. In **Review one MCP mutation**, check the registration, endpoint, wire tool name, project, and JSON arguments. For Linear, check the team, title, and description. Press **Page Down** or **Page Up** to read details that don't fit on one page.
-5. On the final page, use the arrow keys to select **Send this operation once** and press **Enter**. The option is labeled **Approve** in narrow terminals. To cancel without sending, press **Esc** at any point.
+5. From any page, use the arrow keys to select **Send this operation once** and press **Enter**. The option is labeled **Approve** in narrow terminals. To cancel without sending, press **Enter** on the default **Cancel** option or press **Esc**.
 
 Cupel returns the server's result, including the issue link if the server provided one. If the connection drops after dispatch, check the server before asking again. Cupel does not retry the write.
 
