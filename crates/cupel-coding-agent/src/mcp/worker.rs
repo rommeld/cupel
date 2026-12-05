@@ -68,6 +68,10 @@ pub(super) enum RunError {
     RemoteRejected(i64),
     #[error("MCP tool request could not be prepared and was not sent")]
     RequestNotSent,
+    #[error("MCP write approval changed; no request was sent. Request approval again.")]
+    WriteApprovalChanged,
+    #[error("could not save MCP write approval; no request was sent: {0}")]
+    SaveWriteApproval(#[source] crate::mcp::WriteGrantError),
     #[error("MCP tool reply was not confirmed")]
     RemoteReply,
     #[error("MCP server returned a malformed tool result")]

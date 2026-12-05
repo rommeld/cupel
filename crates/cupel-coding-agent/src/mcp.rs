@@ -12,6 +12,7 @@ mod artifacts;
 mod broker;
 mod catalog;
 mod dispatch;
+mod grants;
 mod http;
 mod outcomes;
 mod plugins;
@@ -27,6 +28,7 @@ pub use account::{AccountAction, AccountError};
 pub use artifacts::ArtifactExportError;
 pub(crate) use artifacts::ArtifactStore;
 pub use broker::{BrokerError, serve_broker};
+pub use grants::{WriteGrant, WriteGrantError};
 pub use plugins::{
     AccountStatus, PluginChange, PluginEdit, PluginEditError, PluginRow, PluginView, Plugins,
     SessionOverrides, register_server,

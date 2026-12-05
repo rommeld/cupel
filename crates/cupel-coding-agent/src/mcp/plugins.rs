@@ -9,10 +9,11 @@ use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value};
 
 use cupel_agent::types::AgentTool;
 
+use crate::mcp::grants::Store as WriteGrants;
 use crate::mcp::{AccountAction, AccountError, SkillPolicy, account};
 use crate::mcp::{
     AuthMethod, LoadError, McpSession, PluginConfig, Registry, SelectionSource, Server,
-    ServerStatus, SessionOverride,
+    ServerStatus, SessionOverride, WriteGrant, WriteGrantError,
 };
 use crate::session::SessionRecorder;
 use crate::skills::Skill;
@@ -132,6 +133,14 @@ impl Plugins {
     #[must_use]
     pub fn project(&self) -> Option<&Path> {
         self.config().map(|config| config.project.as_path())
+    }
+
+    pub fn write_grants(&self) -> Result<Vec<WriteGrant>, WriteGrantError> {
+        WriteGrants::for_project(self.config().ok_or(WriteGrantError::Unavailable)?)?.list()
+    }
+
+    pub fn revoke_write_grant(&self, grant: &WriteGrant) -> Result<(), WriteGrantError> {
+        WriteGrants::for_project(self.config().ok_or(WriteGrantError::Unavailable)?)?.revoke(grant)
     }
 
     #[must_use]

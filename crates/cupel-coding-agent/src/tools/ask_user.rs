@@ -131,7 +131,7 @@ impl PendingQuestion {
     }
 
     #[must_use]
-    pub fn mutation(review: String) -> (Self, oneshot::Receiver<Answer>) {
+    pub fn mutation(review: String, remember: bool) -> (Self, oneshot::Receiver<Answer>) {
         let (mut pending, reply) = Self::approval(Question {
             question: review,
             options: vec![
@@ -148,6 +148,13 @@ impl PendingQuestion {
             ],
         });
         pending.mutation_approval = true;
+        if remember {
+            pending.question.options.push(Choice {
+                label: "Always allow this tool in this project".into(),
+                description: String::new(),
+                recommended: false,
+            });
+        }
         (pending, reply)
     }
 

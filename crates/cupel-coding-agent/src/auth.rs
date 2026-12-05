@@ -15,7 +15,7 @@ use crate::auth::document::{Document, StoredCredential};
 use crate::auth::file::{Create, Directory, ReadMode};
 
 mod document;
-mod file;
+pub(crate) mod file;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod mcp;

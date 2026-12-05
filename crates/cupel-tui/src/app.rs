@@ -749,8 +749,13 @@ impl App {
             {
                 match (key.code, key.modifiers) {
                     (KeyCode::Esc, _) => self.question = None,
-                    (KeyCode::Up, KeyModifiers::NONE) => open.selected = 0,
-                    (KeyCode::Down, KeyModifiers::NONE) => open.selected = 1,
+                    (KeyCode::Up, KeyModifiers::NONE) => {
+                        open.selected = open.selected.saturating_sub(1);
+                    }
+                    (KeyCode::Down, KeyModifiers::NONE) => {
+                        open.selected =
+                            (open.selected + 1).min(open.pending.question().options.len() - 1);
+                    }
                     (KeyCode::PageUp | KeyCode::PageDown, KeyModifiers::NONE) => {
                         let review = &mut open.mutation_review;
                         let page_rows = std::mem::take(&mut review.page_rows);

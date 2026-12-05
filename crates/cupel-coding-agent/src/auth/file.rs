@@ -15,7 +15,7 @@ const FILE: &str = "auth.json";
 const PRIVATE: Mode = Mode::RUSR.union(Mode::WUSR);
 const LIMIT: u64 = 4 * 1024 * 1024;
 
-pub(super) enum Create {
+pub(crate) enum Create {
     Never,
     IfMissing,
 }
@@ -25,7 +25,7 @@ pub(super) enum ReadMode {
     Mcp,
 }
 
-pub(super) struct Directory<'home> {
+pub(crate) struct Directory<'home> {
     home: &'home Path,
     fd: File,
 }
@@ -37,12 +37,12 @@ pub(super) struct Update<'directory, 'home> {
 
 impl Update<'_, '_> {
     pub(super) fn commit(&self, document: &Document) -> Result<(), SaveError> {
-        self.directory.replace(document)
+        self.directory.replace_json(FILE, document)
     }
 }
 
 impl<'home> Directory<'home> {
-    pub(super) fn open(home: &'home Path, create: Create) -> Result<Option<Self>, SaveError> {
+    pub(crate) fn open(home: &'home Path, create: Create) -> Result<Option<Self>, SaveError> {
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let fd = match fs::open(home, flags, Mode::empty()) {
             Ok(fd) => fd,
@@ -63,10 +63,7 @@ impl<'home> Directory<'home> {
         if fd.metadata().map_err(|e| io_error(home, e))?.uid()
             != rustix::process::geteuid().as_raw()
         {
-            return Err(io_error(
-                home,
-                "credential directory belongs to a different user",
-            ));
+            return Err(io_error(home, "directory belongs to a different user"));
         }
         Ok(Some(Self { home, fd }))
     }
@@ -78,7 +75,7 @@ impl<'home> Directory<'home> {
         if !info.is_file() || info.nlink() != 1 || info.uid() != rustix::process::geteuid().as_raw()
         {
             return Err(io::Error::other(
-                "credential file is not a private regular file owned by this user",
+                "file is not a private regular file owned by this user",
             ));
         }
         Ok(fd)
@@ -91,7 +88,7 @@ impl<'home> Directory<'home> {
         Ok(file)
     }
 
-    pub(super) fn lock_file(&self, name: &str) -> Result<File, SaveError> {
+    pub(crate) fn lock_file(&self, name: &str) -> Result<File, SaveError> {
         let path = self.home.join(name);
         let file = self
             .open_file(name, OFlags::RDWR | OFlags::CREATE)
@@ -117,13 +114,41 @@ impl<'home> Directory<'home> {
             ReadMode::Provider => false,
             ReadMode::Mcp => true,
         };
+        let path = auth_path(self.home);
+        let doc: Document =
+            self.read_json(FILE, strict, |doc| matches!(doc, Document::Versioned(_)))?;
+        if let Some(version) = doc.unsupported_version() {
+            return Err(SaveError::Malformed {
+                path,
+                reason: format!("unsupported credential document version {version}"),
+            });
+        }
+        Ok(doc)
+    }
+
+    pub(crate) fn read_private_json<T>(&self, name: &str) -> Result<T, SaveError>
+    where
+        T: serde::de::DeserializeOwned + Default,
+    {
+        self.read_json(name, true, |_| false)
+    }
+
+    fn read_json<T>(
+        &self,
+        name: &str,
+        strict: bool,
+        require_private: impl FnOnce(&T) -> bool,
+    ) -> Result<T, SaveError>
+    where
+        T: serde::de::DeserializeOwned + Default,
+    {
         if strict {
             self.require_private_home()?;
         }
-        let path = auth_path(self.home);
-        let fd = match self.open_file(FILE, OFlags::RDONLY) {
+        let path = self.home.join(name);
+        let fd = match self.open_file(name, OFlags::RDONLY) {
             Ok(fd) => fd,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Document::default()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(T::default()),
             Err(error) => return Err(io_error(&path, error)),
         };
         if strict {
@@ -137,45 +162,42 @@ impl<'home> Directory<'home> {
         if bytes.len() as u64 > LIMIT {
             return Err(SaveError::Malformed {
                 path,
-                reason: "credential file is too large".to_owned(),
+                reason: "file is too large".to_owned(),
             });
         }
-        let doc: Document =
-            serde_json::from_slice(&bytes).map_err(|error| SaveError::Malformed {
-                path: path.clone(),
-                reason: format!(
-                    "invalid credential format at line {}, column {}",
-                    error.line(),
-                    error.column()
-                ),
-            })?;
-        if let Some(version) = doc.unsupported_version() {
-            return Err(SaveError::Malformed {
-                path,
-                reason: format!("unsupported credential document version {version}"),
-            });
-        }
-        if !strict && matches!(doc, Document::Versioned(_)) {
+        let document = serde_json::from_slice(&bytes).map_err(|error| SaveError::Malformed {
+            path: path.clone(),
+            reason: format!(
+                "invalid JSON at line {}, column {}",
+                error.line(),
+                error.column()
+            ),
+        })?;
+        if !strict && require_private(&document) {
             self.require_private_home()?;
             check_mode(&fd, &path, 0o600)?;
         }
-        Ok(doc)
+        Ok(document)
     }
 
-    pub(super) fn require_private_home(&self) -> Result<(), SaveError> {
+    pub(crate) fn require_private_home(&self) -> Result<(), SaveError> {
         check_mode(&self.fd, self.home, 0o700)
     }
 
-    fn replace(&self, document: &Document) -> Result<(), SaveError> {
-        let path = auth_path(self.home);
+    pub(crate) fn replace_json(
+        &self,
+        dest: &str,
+        document: &impl serde::Serialize,
+    ) -> Result<(), SaveError> {
+        let path = self.home.join(dest);
         let mut body = serde_json::to_vec_pretty(document)
-            .map_err(|_encode_error| io_error(&path, "cannot encode credentials"))?;
+            .map_err(|_encode_error| io_error(&path, "cannot encode JSON"))?;
         body.push(b'\n');
         if body.len() as u64 > LIMIT {
-            return Err(io_error(&path, "credential file is too large"));
+            return Err(io_error(&path, "file is too large"));
         }
         let suffix = nonce().map_err(|error| io_error(&path, error))?;
-        let name = format!(".auth-{suffix}.tmp");
+        let name = format!(".{dest}-{suffix}.tmp");
         let mut fd = self
             .open_file(&name, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL)
             .map_err(|error| io_error(&path, error))?;
@@ -183,7 +205,7 @@ impl<'home> Directory<'home> {
             .write_all(&body)
             .and_then(|()| fd.sync_all())
             .and_then(|()| {
-                fs::renameat(&self.fd, name.as_str(), &self.fd, FILE).map_err(Into::into)
+                fs::renameat(&self.fd, name.as_str(), &self.fd, dest).map_err(Into::into)
             });
         if let Err(error) = stored {
             let _ = fs::unlinkat(&self.fd, name.as_str(), AtFlags::empty());
@@ -204,7 +226,7 @@ fn check_mode(file: &File, path: &Path, mode: u32) -> Result<(), SaveError> {
     Ok(())
 }
 
-pub(super) fn nonce() -> Result<String, getrandom::Error> {
+pub(crate) fn nonce() -> Result<String, getrandom::Error> {
     let mut bytes = [0; 16];
     getrandom::fill(&mut bytes)?;
     Ok(URL_SAFE_NO_PAD.encode(bytes))

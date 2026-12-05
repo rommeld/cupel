@@ -2,7 +2,7 @@ use cupel_coding_agent::mcp::{
     AccountAction, AccountStatus, AuthMethod, PluginChange, PluginEdit, PluginRow, PluginView,
     Plugins, SelectionSource,
 };
-use cupel_coding_agent::mcp::{ServerStatus, SessionOverride};
+use cupel_coding_agent::mcp::{ServerStatus, SessionOverride, WriteGrant};
 use ratatui::Frame;
 use ratatui::crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::Rect;
@@ -49,7 +49,13 @@ pub(crate) struct Popup {
     choice: Option<(String, usize)>,
     registration: Option<RegistrationFlow>,
     account: Option<AccountForm>,
+    grants: Option<GrantList>,
     error: Option<String>,
+}
+
+struct GrantList {
+    entries: Vec<WriteGrant>,
+    selected: usize,
 }
 
 pub(crate) enum Action {
@@ -118,6 +124,35 @@ impl Popup {
     }
 
     pub(crate) fn on_event(&mut self, event: &Event, plugins: &Plugins) -> Action {
+        if let Some(grants) = &mut self.grants {
+            if let Event::Key(key) = event
+                && key.kind == KeyEventKind::Press
+            {
+                self.error = None;
+                match key.code {
+                    KeyCode::Esc => self.grants = None,
+                    KeyCode::Up => grants.selected = grants.selected.saturating_sub(1),
+                    KeyCode::Down => {
+                        grants.selected =
+                            (grants.selected + 1).min(grants.entries.len().saturating_sub(1));
+                    }
+                    KeyCode::Delete => {
+                        if let Some(grant) = grants.entries.get(grants.selected) {
+                            match plugins.revoke_write_grant(grant) {
+                                Ok(()) => {
+                                    grants.entries.remove(grants.selected);
+                                    grants.selected =
+                                        grants.selected.min(grants.entries.len().saturating_sub(1));
+                                }
+                                Err(error) => self.error = Some(error.to_string()),
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return Action::KeepOpen;
+        }
         if let Some(account) = &mut self.account {
             if matches!(event, Event::Key(key) if key.kind == KeyEventKind::Press && key.code == KeyCode::Esc)
             {
@@ -206,6 +241,17 @@ impl Popup {
                 KeyCode::Char('r') if key.modifiers == KeyModifiers::CONTROL => {
                     self.registration = Some(RegistrationFlow::register());
                 }
+                KeyCode::Char('g') if key.modifiers == KeyModifiers::CONTROL => {
+                    match plugins.write_grants() {
+                        Ok(entries) => {
+                            self.grants = Some(GrantList {
+                                entries,
+                                selected: 0,
+                            });
+                        }
+                        Err(error) => self.error = Some(error.to_string()),
+                    }
+                }
                 KeyCode::Up => self.selected = self.selected.saturating_sub(1),
                 KeyCode::Down => {
                     let count = self.matching(plugins.rows()).len();
@@ -259,6 +305,27 @@ impl Popup {
             account.render(&mut lines, theme);
         } else if let Some(registration) = &self.registration {
             registration.render(&mut lines, theme);
+        } else if let Some(grants) = &self.grants {
+            lines.push(Line::from("Remembered write approvals"));
+            lines.push(Line::from("↑/↓ select · Delete revoke · Esc back"));
+            if grants.entries.is_empty() {
+                lines.push(Line::from("No remembered write approvals in this project."));
+            }
+            let window = usize::from(inner.height.saturating_sub(4) / 2).max(1);
+            let start = grants.selected.saturating_sub(window - 1);
+            for (index, grant) in grants.entries.iter().enumerate().skip(start).take(window) {
+                let style = if index == grants.selected {
+                    theme.popup_selected
+                } else {
+                    theme.popup_row
+                };
+                let (registration, endpoint, tool) = grant.target();
+                lines.push(Line::styled(
+                    format!("{} · {}", label(registration), label(tool)),
+                    style,
+                ));
+                lines.push(Line::styled(format!("  {}", label(endpoint)), style));
+            }
         } else if let Some((id, choice)) = &self.choice {
             if let Some(row) = rows.iter().find(|row| row.id == id) {
                 render_change(&mut lines, row, *choice, plugins, inner, theme);
@@ -270,11 +337,11 @@ impl Popup {
         } else {
             lines.push(Line::from(format!("Search: {}", self.query)));
             lines.push(Line::from(
-                "↑/↓ select · Enter actions · Ctrl+R register · Esc close",
+                "↑/↓ select · Enter actions · Ctrl+R register · Ctrl+G write approvals · Esc close",
             ));
             if !rows.is_empty() {
                 let selected = self.selected.min(rows.len() - 1);
-                let window = usize::from(inner.height.saturating_sub(4) / 2).max(1);
+                let window = usize::from(inner.height.saturating_sub(5) / 2).max(1);
                 let start = selected.saturating_sub(window - 1);
                 for (index, item) in rows.iter().enumerate().skip(start).take(window) {
                     let style = if index == selected {

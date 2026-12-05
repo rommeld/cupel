@@ -367,8 +367,14 @@ fn render_mutation(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &The
     let Some(open) = &mut app.question else {
         return;
     };
+    let question = open.pending.question();
+    let choice_count = u16::try_from(question.options.len()).unwrap_or_default();
     let width = area.width.div_ceil(2).max(28).min(area.width);
-    let height = area.height.div_ceil(2).max(5).min(area.height);
+    let height = area
+        .height
+        .div_ceil(2)
+        .max(choice_count + 3)
+        .min(area.height);
     let area = area.centered(Constraint::Length(width), Constraint::Length(height));
     let framed = width >= 11 && height >= 5;
     let mut block = if framed {
@@ -382,7 +388,12 @@ fn render_mutation(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &The
     }
     .style(theme.popup);
     let inner = block.inner(area);
-    let controls_height = inner.height.min(2);
+    let controls_height = inner
+        .height
+        .saturating_sub(1)
+        .max(1)
+        .min(inner.height)
+        .min(choice_count);
     let viewport = Rect {
         height: inner.height - controls_height,
         ..inner
@@ -393,7 +404,6 @@ fn render_mutation(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &The
         ..inner
     };
 
-    let question = open.pending.question();
     let lines: Vec<_> = sanitize(&question.question)
         .split('\n')
         .flat_map(|line| transcript::wrap_line(line, usize::from(viewport.width.max(1))))
@@ -427,21 +437,27 @@ fn render_mutation(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &The
         .options
         .iter()
         .enumerate()
+        .skip(
+            open.selected
+                .saturating_sub(usize::from(controls_height.saturating_sub(1))),
+        )
         .take(usize::from(controls_height))
         .map(|(index, option)| {
             let selected = index == open.selected;
             let prefix = if selected { "› " } else { "  " };
-            let label = if index == 1 && controls.width < 26 {
-                "Approve"
-            } else {
-                &option.label
+            let label = match (index, controls.width) {
+                (1, 0..26) => "Approve",
+                (2, 0..15) => "Remember",
+                (2, 15..30) => "Always allow",
+                (2, 30..40) => "Always allow in this project",
+                _ => &option.label,
             };
             let mut style = if selected {
                 theme.popup_selected
             } else {
                 theme.popup_row
             };
-            if index == 1 && !review.complete {
+            if index > 0 && !review.complete {
                 style = style.add_modifier(Modifier::DIM);
             }
             Line::styled(format!("{prefix}{label}"), style)
@@ -7199,7 +7215,7 @@ pub(crate) mod tests {
             writeln!(review, "Argument {number:02}").unwrap();
         }
         review.push_str("END OF REVIEW");
-        let (pending, mut answer) = PendingQuestion::mutation(review.clone());
+        let (pending, mut answer) = PendingQuestion::mutation(review.clone(), false);
         app.on_question(Some(pending));
 
         let screen = draw(&mut app, 80, 24);
@@ -7241,11 +7257,12 @@ pub(crate) mod tests {
         press(&mut app, KeyCode::Enter);
         assert_eq!(answer.try_recv(), Ok(Answer::Picked(1)));
 
-        let (pending, mut answer) = PendingQuestion::mutation(review);
+        let (pending, mut answer) = PendingQuestion::mutation(review, true);
         app.on_question(Some(pending));
         let screen = draw(&mut app, 20, 8);
         assert!(screen.contains("› Cancel"), "{screen}");
         assert!(screen.contains("Approve"), "{screen}");
+        assert!(screen.contains("Always allow"), "{screen}");
         press(&mut app, KeyCode::Enter);
         assert_eq!(answer.try_recv(), Ok(Answer::Picked(0)));
     }
