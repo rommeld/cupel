@@ -1,0 +1,71 @@
+name: Rust checks
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: Format and audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Audit dependencies
+        run: |
+          cargo install cargo-audit --version 0.22.2 --locked
+          cargo audit
+
+  test:
+    name: Clippy, tests, and integration (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+      - name: Build the workspace
+        if: github.event.action != 'closed'
+        run: cargo build --workspace --locked
+      - name: Check new Rust comments and blanket lint suppressions
+        if: runner.os == 'Linux'
+        run: cargo run --locked -p no-new-comments -- --base HEAD^1 --head HEAD --github-actions
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+      - name: Test release scripts and installers
+        run: python3 -m unittest discover -s packaging -p '${{ runner.os == 'macOS' && 'test_release.py' || 'test_*.py' }}' -v
+      - name: Test MCP code mode with the pinned worker
+        shell: bash
+        run: |
+          venv="$RUNNER_TEMP/cupel-monty-test"
+          python3 -m venv "$venv"
+          "$venv/bin/python" -m pip --isolated install --require-hashes --only-binary=:all: --no-deps \
+            --index-url https://pypi.org/simple -r .github/requirements/mcp-worker.txt
+          export CUPEL_TEST_MONTY="$venv/bin/monty"
+          test -x "$CUPEL_TEST_MONTY"
+          expected=$(python3 -c 'import tomllib; print(next(p["version"] for p in tomllib.load(open("Cargo.lock", "rb"))["package"] if p["name"] == "monty-types"))')
+          test "$("$CUPEL_TEST_MONTY" --version)" = "monty-runtime $expected"
+          log="$RUNNER_TEMP/mcp-test.log"
+          cargo test --locked -p cupel-coding-agent --lib mcp::tests:: -- --ignored --format pretty --color never | tee "$log"
+          grep -Fxq 'test mcp::tests::code_mode_joins_dependent_reads_and_only_returns_the_selection ... ok' "$log"

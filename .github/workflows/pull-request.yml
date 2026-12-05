@@ -1,0 +1,19 @@
+name: Pull request
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pull-request-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Check PR
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ github.sha }}

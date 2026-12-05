@@ -39,13 +39,42 @@ Keep shared behavior outside the TUI so other frontends can reuse it.
 - Preserve provider-neutral interfaces, predictable tooling, and existing safety boundaries.
 - Update documentation when commands, settings, or user-visible behavior change.
 
-Before submitting, run:
+### Required CI checks
+
+Use the toolchain pinned in `rust-toolchain.toml` and run:
 
 ```sh
 cargo fmt --all --check
+cargo install cargo-audit --version 0.22.2 --locked
+cargo audit
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
+cargo build --workspace --locked
 ```
+
+Run the packaging suite with Python 3.13:
+
+```sh
+python3 -m unittest discover -s packaging -p 'test_*.py' -v
+```
+
+CI runs the full packaging suite on Linux and repeats the installer tests
+(`test_release.py`) on macOS, where the installer uses `lockf` instead of `flock`.
+Clippy, workspace tests, and the pinned MCP worker tests run on both platforms.
+To reproduce the worker tests, create a temporary virtual environment:
+
+```sh
+venv=$(mktemp -d)
+python3 -m venv "$venv"
+"$venv/bin/python" -m pip --isolated install --require-hashes --only-binary=:all: --no-deps \
+	--index-url https://pypi.org/simple -r .github/requirements/mcp-worker.txt
+CUPEL_TEST_MONTY="$venv/bin/monty" cargo test --locked -p cupel-coding-agent --lib mcp::tests:: -- --ignored
+rm -rf "$venv"
+```
+
+Check that `code_mode_joins_dependent_reads_and_only_returns_the_selection`
+passes rather than skips. CI checks the worker version against `Cargo.lock`
+before it runs the tests.
 
 ### Advisory Rust checks
 
