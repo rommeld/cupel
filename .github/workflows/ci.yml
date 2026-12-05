@@ -49,7 +49,7 @@ jobs:
         run: cargo build --workspace --locked
       - name: Check new Rust comments and blanket lint suppressions
         if: runner.os == 'Linux'
-        run: cargo run --locked -p no-new-comments -- --base HEAD^1 --head HEAD --github-actions
+        run: cargo run --locked -p no-new-comments -- --base HEAD^1 --head HEAD --github-actions --deny-blanket-allows
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.13'

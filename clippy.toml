@@ -1,3 +1,4 @@
 cognitive-complexity-threshold = 20
 too-many-arguments-threshold = 8
 type-complexity-threshold = 300
+allow-panic-in-tests = true
