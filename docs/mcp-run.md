@@ -56,8 +56,6 @@ as images.
 
 `mcp.run` executes a short Python script in a fresh Monty subprocess. Each run can call approved read tools on one selected MCP server. Cupel validates arguments and structured results against the server's schemas. It rechecks the current home configuration and tool definition before each remote call.
 
-Open the [interactive code mode walkthrough](code-mode.html) from a local checkout to trace a run and see the Rust code behind each step. The page does not execute Python or contact an MCP server.
-
 ### Authorize read tools
 
 Add exact MCP wire tool names to `allow_read` in the Cupel home `config.toml`:
