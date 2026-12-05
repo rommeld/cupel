@@ -1055,6 +1055,7 @@ dependencies = [
 [[package]]
 name = "cupel-acp"
 version = "0.56.2"
+
 dependencies = [
  "agent-client-protocol",
  "cupel-agent",
