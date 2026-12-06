@@ -37,6 +37,11 @@ pub struct ProcessIdentity {
 
 impl ProcessIdentity {
     /// Read the current process version for a positive PID.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `pid` is not positive, macOS cannot read the process
+    /// information, or the kernel reports an unexpected structure size.
     pub fn read(pid: pid_t) -> io::Result<Self> {
         if pid <= 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid PID"));
@@ -66,6 +71,12 @@ impl ProcessIdentity {
     }
 
     /// Send SIGKILL only if the kernel still recognizes this process identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if identity-aware signaling is unavailable or the kernel
+    /// rejects the signal, for example because the process no longer matches
+    /// this identity or the caller lacks permission.
     pub fn kill(&self) -> io::Result<()> {
         // SAFETY: RTLD_DEFAULT is a valid lookup scope and the symbol name is NUL-terminated.
         let symbol =

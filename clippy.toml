@@ -2,3 +2,8 @@ cognitive-complexity-threshold = 20
 too-many-arguments-threshold = 8
 type-complexity-threshold = 300
 allow-panic-in-tests = true
+disallowed-methods = [
+    { path = "std::sync::PoisonError::into_inner", reason = "propagate or handle the lock failure without accessing possibly inconsistent state" },
+    { path = "std::sync::PoisonError::get_ref", reason = "propagate or handle the lock failure without accessing possibly inconsistent state" },
+    { path = "std::sync::PoisonError::get_mut", reason = "propagate or handle the lock failure without accessing possibly inconsistent state" },
+]
