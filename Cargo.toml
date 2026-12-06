@@ -107,6 +107,8 @@ doc_markdown = "allow"
 doc_paragraphs_missing_punctuation = "allow"
 missing_panics_doc = "allow"
 
+disallowed_methods = "deny"
+
 else_if_without_else = "allow"
 
 exit = "allow"
