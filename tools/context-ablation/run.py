@@ -118,6 +118,11 @@ def seatbelt(run_home, pool):
          " (require-not (literal \"/dev/null\"))))")
 
 
+def shell_environment(home, tmp):
+    (home / ".zshenv").write_text('TMPPREFIX="$TMPDIR/zsh"\nexport XCRUN_NO_CACHE=1\n')
+    return {"HOME": str(home), "ZDOTDIR": str(home), "TMPDIR": str(tmp)}
+
+
 def check_sandbox(pool):
     with tempfile.TemporaryDirectory(dir=pool) as directory:
         scratch = Path(directory) / "scratch"
@@ -125,9 +130,11 @@ def check_sandbox(pool):
         blocked = Path(directory) / "other-trial"
         blocked.write_text("private")
         sandbox = ["sandbox-exec", "-p", seatbelt(scratch, pool)]
-        env = dict(os.environ, TMPDIR=str(scratch))
-        command([*sandbox, "/bin/sh", "-c", 'touch "$TMPDIR/sse-tests"'], scratch, env=env)
-        assert (scratch / "sse-tests").is_file()
+        env = dict(git_environment(), **shell_environment(scratch, scratch))
+        shell = shutil.which("zsh")
+        command([*sandbox, shell, "-lc", 'cat > "$TMPDIR/sse-tests" <<EOF\nscratch heredoc\nEOF'],
+                scratch, env=env)
+        assert (scratch / "sse-tests").read_text() == "scratch heredoc\n"
         assert command([*sandbox, "/bin/cat", str(blocked)], scratch, check=False).returncode
         assert command([*sandbox, "/usr/bin/touch", str(blocked)], scratch, check=False).returncode
 
@@ -141,13 +148,15 @@ def model(base, pool, cwd, name, prompt, instructions=None):
     auth = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")) / "auth.json"
     shutil.copyfile(auth, codex / "auth.json")
     (codex / "auth.json").chmod(0o600)
-    env = dict(git_environment(), HOME=str(home), CODEX_HOME=str(codex), TMPDIR=str(tmp),
+    scratch_env = shell_environment(home, tmp)
+    env = dict(git_environment(), **scratch_env, CODEX_HOME=str(codex),
                RUSTUP_HOME=str(Path.home() / ".rustup"), SHELL="/bin/zsh")
     executable = str(Path(shutil.which("codex")).resolve())
     args = ["sandbox-exec", "-p", seatbelt(base, pool), executable, "-a", "never", "exec", "--ignore-user-config",
             "--ignore-rules", "--json", "--color", "never", "-s", "danger-full-access", "-m", name,
-            "-c", 'model_reasoning_effort="medium"',
-            "-c", f"shell_environment_policy.set.TMPDIR={json.dumps(str(tmp))}"]
+            "-c", 'model_reasoning_effort="medium"']
+    for key in ("ZDOTDIR", "TMPDIR"):
+        args += ["-c", f"shell_environment_policy.set.{key}={json.dumps(scratch_env[key])}"]
     if instructions:
         args += ["-c", f"developer_instructions={json.dumps(instructions)}"]
     if instructions is None:

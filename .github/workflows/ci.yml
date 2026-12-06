@@ -42,6 +42,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Reject unwrap in production targets
+        run: cargo clippy --workspace --lib --bins --locked -- -D clippy::unwrap_used
       - name: Run workspace tests
         run: cargo test --workspace --locked
       - name: Build the workspace
