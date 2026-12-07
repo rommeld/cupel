@@ -8,6 +8,7 @@ Notable user-facing changes by release.
 - Gemini 4 Carbon is now the default for `/provider google`. Gemini 4 Argon stays selectable. Google starts routing direct Argon requests to Carbon on December 15, 2026. Cupel now estimates both models at the standard rate of $4 for input, $20 for output, and $0.20 for cached input per million tokens.
 - OpenRouter adds `minimax/minimax-m4` and restores `particle-ai/particle-1:free`. If you saved `recursive/flint-v1.0:free`, `stepfun/step-5-preview`, or `upstage/solar-mini4`, switch to `recursive/flint-v1.1:free`, `stepfun/step-5`, or `upstage/solar-mini-4-5`, respectively.
 - OpenRouter adds `qwen/qwen4-35b-a3b` and refreshes prices and token limits for existing models. The free `baidu/ernie-5.5-flash-preview:free` route no longer has a serving endpoint. If you saved it, choose another model or switch to the paid `baidu/ernie-5.5-flash-preview` route.
+- Update `serde_json` to 1.0.157 to resolve RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
 
 ## [0.54.0] - 2026-11-26
 
