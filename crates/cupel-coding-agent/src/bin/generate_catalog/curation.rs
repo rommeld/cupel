@@ -496,6 +496,7 @@ pub const PROVIDERS: &[CuratedProvider] = &[
             openrouter_tiered("qwen/qwen3.7-plus"),
             openrouter("qwen/qwen3-coder-next", Thinking::FromEffort),
             openrouter("qwen/qwen4-max", Thinking::FromEffort),
+            openrouter("qwen/qwen4-35b-a3b", Thinking::FromEffort),
             openrouter(
                 "moonshotai/kimi-k2.7-code",
                 Thinking::Explicit(KIMI_K27_CODE_OPENROUTER_THINKING),
@@ -616,7 +617,7 @@ pub const PROVIDERS: &[CuratedProvider] = &[
             openrouter("particle-ai/particle-1", Thinking::FromEffort),
             openrouter("particle-ai/particle-1:free", Thinking::FromEffort),
             openrouter("baidu/ernie-light-dt-1.0-intl", Thinking::FromEffort),
-            openrouter("baidu/ernie-5.5-flash-preview:free", Thinking::FromEffort),
+            openrouter("baidu/ernie-5.5-flash-preview", Thinking::FromEffort),
             openrouter("meta/muse-ember", Thinking::FromEffort),
             openrouter("liquid/lfm-3-1.7b", Thinking::FromEffort),
             openrouter("liquid/lfm-3-1.7b:free", Thinking::FromEffort),
