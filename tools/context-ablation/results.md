@@ -1,5 +1,7 @@
 # Agent context ablation results
 
+This report covers the historical run. See the [restored-guidance results](refresh-results.md) for the new run.
+
 **Decision: keep C.** All nine fresh sessions scored 10/10. Neither larger set met the [registered](protocol.md) two-point median threshold. The entire agent policy set fell from 74,651 to 76 bytes. The 17 project skills, Rust guide, and inactive Bash rule template were removed. User, operator, and release docs were not candidates for deletion.
 
 ## Scorecard
@@ -45,6 +47,6 @@ Local verification: formatting, workspace Clippy with `-D warnings`, and the wor
 
 ## Reproduce and interpret
 
-The measured run used Codex CLI 0.172.0 on macOS, a `gpt-6.2-astra` worker and a `gpt-6.1-terra` judge. Run `python3 tools/context-ablation/run.py` with authenticated Codex, Git, and the pinned Rust toolchain installed. Pass `--preflight-only` to run the local checks without inference. The runner prints the private temp directory containing judge packets, scorecard, and worker rollouts. The original packets and rollouts are local under `$TMPDIR/cupel-context-ablation-u6idto95`, not in Git. The measured runner is at `7fe22d9`; the scratch preflight was added afterward. The [inventory](inventory.md) lists sizes, claim classes, and unimplemented mechanical alternatives.
+The measured run used Codex CLI 0.172.0 on macOS, a `gpt-6.2-astra` worker and a `gpt-6.1-terra` judge. Use `tools/context-ablation/run.py` at `7fe22d9` to repeat the historical run. The current runner uses the restored-guidance protocol. The original packets and rollouts are local under `$TMPDIR/cupel-context-ablation-u6idto95`, not in Git. The [inventory](inventory.md) lists sizes, claim classes, and unimplemented mechanical alternatives.
 
 This is one high-scoring implementation task. It does not show that catalog, release, packaging, security, or review guidance never helps on other tasks, nor does it test removing the last line of root instructions. Codex loads the project root and a mirrored skill index for this experiment; the result is not a measurement of every frontend or model. The observed ceiling limits how much a second instruction set could improve this rubric.
