@@ -1222,9 +1222,9 @@ mod tests {
         let mut output = new_output_message(&model);
         finalize_response(
             &json!({"usage": {
-                "input_tokens": 200000, "input_tokens_details": {"cached_tokens": 8},
+                "input_tokens": 200_000, "input_tokens_details": {"cached_tokens": 8},
                 "output_tokens": 9, "output_tokens_details": {"reasoning_tokens": 110},
-                "total_tokens": 200119
+                "total_tokens": 200_119
             }}),
             &model,
             &mut output,
