@@ -6,7 +6,7 @@
 //! one update can be lost. This is the same accepted caveat as concurrent
 //! the resume option in session.rs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use cupel_core::types::{Model, ThinkingLevel};
@@ -122,6 +122,14 @@ impl Settings {
     #[must_use]
     pub fn api_key(&self, provider: &str) -> Option<&str> {
         self.providers.get(provider).map(String::as_str)
+    }
+
+    pub(crate) fn project_mcp_defaults(&self) -> Result<Option<BTreeSet<String>>, &'static str> {
+        self.extra
+            .get("mcp")
+            .map(BTreeSet::deserialize)
+            .transpose()
+            .map_err(|_invalid_list| "expected an array of MCP registration IDs")
     }
 
     /// Whether the TUI asks GitHub for a newer release at startup, yes, unless the

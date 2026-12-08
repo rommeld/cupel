@@ -215,6 +215,7 @@ impl McpSession {
         cwd: &Path,
         overrides: &mut SessionOverrides,
         workspace: WorkspaceExecution,
+        project_settings: Option<BTreeSet<String>>,
     ) -> Result<Self, StartupError> {
         let registry = Registry::load(home)?;
         overrides.retain_matching_bindings(&registry);
@@ -228,6 +229,7 @@ impl McpSession {
             PluginConfig {
                 registry,
                 project: canonical,
+                project_settings,
                 home: home.map(Path::to_owned),
                 overrides: overrides.clone(),
             },
@@ -240,8 +242,7 @@ impl McpSession {
         config: PluginConfig,
         workspace: WorkspaceExecution,
     ) -> Result<Self, StartupError> {
-        let selection = config.overrides.for_registry(&config.registry);
-        let selections = config.registry.resolve(&config.project, &selection)?;
+        let selections = config.resolve()?;
         let mut session = Self::discover_selected(
             selections,
             BTreeMap::new(),
@@ -308,8 +309,7 @@ impl McpSession {
         rows: &mut Vec<Skill>,
         reconnect_account: Option<&str>,
     ) -> Result<Self, StartupError> {
-        let overrides = config.overrides.for_registry(&config.registry);
-        let selections = config.registry.resolve(&config.project, &overrides)?;
+        let selections = config.resolve()?;
         let retained: BTreeMap<_, _> = selections
             .iter()
             .filter_map(|selection| {
@@ -597,6 +597,14 @@ impl McpSession {
                     .skill_warning
                     .as_ref()
                     .map(|warning| format!("MCP server {id:?}: {warning}"))
+            }))
+            .chain(self.config.iter().flat_map(|config| {
+                config
+                    .project_settings
+                    .iter()
+                    .flatten()
+                    .filter(|&id| !config.registry.servers.contains_key(id))
+                    .map(|id| format!("unknown MCP registration {id:?} in .cupel/settings.json"))
             }))
     }
 

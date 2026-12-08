@@ -480,7 +480,7 @@ async fn registration_changes_while_skill_replies_are_in_flight() {
                     None,
                     &ProviderRegistry::new(),
                     Frontend::Tui,
-                    async |workspace| {
+                    async |workspace, _defaults| {
                         let mut session =
                             McpSession::discover(&registry, &root.0, &BTreeMap::new(), workspace)
                                 .await?;
@@ -616,8 +616,8 @@ async fn selection_edits_preserve_the_other_connections_and_skill_consent() {
         reply(request, result)
     }, async |mut registry| {
         registry.servers.get_mut("docs").unwrap().allow_read.insert("lookup".into());
-        let mut config = PluginConfig { registry, project: root.0.clone(), home: None, overrides: SessionOverrides::default() };
-        let mut ingredients = bootstrap::load_with_mcp(&root.0, None, &ProviderRegistry::new(), Frontend::Tui, async |workspace| {
+        let mut config = PluginConfig { registry, project: root.0.clone(), project_settings: None, home: None, overrides: SessionOverrides::default() };
+        let mut ingredients = bootstrap::load_with_mcp(&root.0, None, &ProviderRegistry::new(), Frontend::Tui, async |workspace, _defaults| {
             let mut session = McpSession::connect(config.clone(), workspace).await?;
             session.set_worker_path(Some(std::env::var_os("CUPEL_TEST_MONTY").expect("set the Monty 1.7.0 binary path").into())).await;
             Ok(session)
@@ -759,7 +759,7 @@ async fn noninteractive_sessions_only_advertise_skill_metadata() {
                 None,
                 &ProviderRegistry::new(),
                 Frontend::Plain,
-                async |workspace| {
+                async |workspace, _defaults| {
                     McpSession::discover(&registry, &root.0, &BTreeMap::new(), workspace).await
                 },
             )
@@ -860,9 +860,15 @@ async fn ingredients(
     providers: &ProviderRegistry,
     registry: Registry,
 ) -> Ingredients {
-    bootstrap::load_with_mcp(&root.0, None, providers, Frontend::Tui, async |workspace| {
-        McpSession::discover(&registry, &root.0, &BTreeMap::new(), workspace).await
-    })
+    bootstrap::load_with_mcp(
+        &root.0,
+        None,
+        providers,
+        Frontend::Tui,
+        async |workspace, _defaults| {
+            McpSession::discover(&registry, &root.0, &BTreeMap::new(), workspace).await
+        },
+    )
     .await
 }
 
