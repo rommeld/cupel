@@ -2574,12 +2574,12 @@
         ],
         "temperature": false
       },
-      "baidu/ernie-5.5-flash-preview:free": {
+      "baidu/ernie-5.5-flash-preview": {
         "cost": {
-          "cache_read": 0.0,
+          "cache_read": 0.028,
           "cache_write": 0.0,
-          "input": 0.0,
-          "output": 0.0,
+          "input": 0.28,
+          "output": 1.13,
           "tiers": []
         },
         "limit": {
@@ -2592,12 +2592,15 @@
             "text"
           ]
         },
-        "name": "ERNIE-5.5-Flash-Preview (free)",
+        "name": "ERNIE-5.5-Flash-Preview",
         "reasoning": true,
         "reasoning_options": [
           {
             "type": "effort",
             "values": [
+              "none",
+              "low",
+              "medium",
               "high"
             ]
           }
@@ -2788,10 +2791,10 @@
       },
       "deepseek/deepseek-v4-flash-0731": {
         "cost": {
-          "cache_read": 0.035,
+          "cache_read": 0.015,
           "cache_write": 0.0,
-          "input": 0.0456,
-          "output": 0.3,
+          "input": 0.06,
+          "output": 0.18,
           "tiers": []
         },
         "limit": {
@@ -2853,16 +2856,16 @@
       },
       "deepseek/deepseek-v4-pro-0813": {
         "cost": {
-          "cache_read": 0.097,
+          "cache_read": 0.13,
           "cache_write": 0.0,
-          "input": 0.111,
-          "output": 4.44,
+          "input": 0.1259,
+          "output": 4.4,
           "tiers": []
         },
         "limit": {
           "context": 1048576,
           "input": null,
-          "output": 384000
+          "output": 393216
         },
         "modalities": {
           "input": [
@@ -3415,10 +3418,10 @@
       },
       "inclusionai/ling-3.1-flash": {
         "cost": {
-          "cache_read": 0.015,
+          "cache_read": 0.06,
           "cache_write": 0.0,
-          "input": 0.075,
-          "output": 0.225,
+          "input": 0.3,
+          "output": 0.9,
           "tiers": []
         },
         "limit": {
@@ -3470,10 +3473,10 @@
       },
       "inclusionai/lingsante-3.1-air-vl": {
         "cost": {
-          "cache_read": 0.012,
+          "cache_read": 0.024,
           "cache_write": 0.0,
-          "input": 0.06,
-          "output": 0.18,
+          "input": 0.12,
+          "output": 0.36,
           "tiers": []
         },
         "limit": {
@@ -3635,14 +3638,14 @@
         "cost": {
           "cache_read": 0.04,
           "cache_write": 0.0,
-          "input": 0.35,
-          "output": 1.5,
+          "input": 0.3,
+          "output": 1.2,
           "tiers": []
         },
         "limit": {
           "context": 131072,
           "input": null,
-          "output": 131072
+          "output": 16384
         },
         "modalities": {
           "input": [
@@ -3819,16 +3822,16 @@
       },
       "minimax/minimax-m3": {
         "cost": {
-          "cache_read": 0.05,
+          "cache_read": 0.06,
           "cache_write": 0.0,
-          "input": 0.23,
-          "output": 0.96,
+          "input": 0.3,
+          "output": 1.2,
           "tiers": []
         },
         "limit": {
           "context": 1048576,
           "input": null,
-          "output": 262144
+          "output": 512000
         },
         "modalities": {
           "input": [
@@ -3857,7 +3860,7 @@
         "limit": {
           "context": 1048576,
           "input": null,
-          "output": 131072
+          "output": 524288
         },
         "modalities": {
           "input": [
@@ -4018,10 +4021,10 @@
       },
       "moonshotai/kimi-k2.7-code": {
         "cost": {
-          "cache_read": 0.12,
+          "cache_read": 0.15,
           "cache_write": 0.0,
-          "input": 0.6,
-          "output": 3.0,
+          "input": 0.63,
+          "output": 3.5,
           "tiers": []
         },
         "limit": {
@@ -4045,7 +4048,7 @@
           "cache_read": 0.182,
           "cache_write": 0.0,
           "input": 0.192,
-          "output": 16.0,
+          "output": 15.9,
           "tiers": []
         },
         "limit": {
@@ -4077,10 +4080,10 @@
       },
       "moonshotai/kimi-k3.1-pro": {
         "cost": {
-          "cache_read": 0.2,
+          "cache_read": 0.18,
           "cache_write": 0.0,
-          "input": 0.2403,
-          "output": 8.4023,
+          "input": 0.253,
+          "output": 8.1,
           "tiers": []
         },
         "limit": {
@@ -4242,16 +4245,16 @@
       },
       "nvidia/nemotron-3.5-lightning": {
         "cost": {
-          "cache_read": 0.04,
+          "cache_read": 0.03,
           "cache_write": 0.0,
-          "input": 0.07,
-          "output": 0.2,
+          "input": 0.06,
+          "output": 0.16,
           "tiers": []
         },
         "limit": {
-          "context": 1048576,
+          "context": 262144,
           "input": null,
-          "output": 262144
+          "output": 32768
         },
         "modalities": {
           "input": [
@@ -5438,6 +5441,41 @@
         ],
         "temperature": true
       },
+      "qwen/qwen4-35b-a3b": {
+        "cost": {
+          "cache_read": 0.003,
+          "cache_write": 0.0,
+          "input": 0.06,
+          "output": 0.36,
+          "tiers": []
+        },
+        "limit": {
+          "context": 1048576,
+          "input": null,
+          "output": 65536
+        },
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "video"
+          ]
+        },
+        "name": "Qwen4 35B-A3B",
+        "reasoning": true,
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "none",
+              "low",
+              "high",
+              "xhigh"
+            ]
+          }
+        ],
+        "temperature": true
+      },
       "qwen/qwen4-max": {
         "cost": {
           "cache_read": 0.07125,
@@ -5566,14 +5604,14 @@
       },
       "ricursiveai/ripple-65b-preview": {
         "cost": {
-          "cache_read": 0.025,
+          "cache_read": 0.02,
           "cache_write": 0.0,
-          "input": 0.1,
-          "output": 0.3,
+          "input": 0.2,
+          "output": 0.6,
           "tiers": []
         },
         "limit": {
-          "context": 1048576,
+          "context": 131072,
           "input": null,
           "output": 131072
         },
@@ -5671,10 +5709,10 @@
       },
       "sakana/sakana-namazu": {
         "cost": {
-          "cache_read": 0.15,
+          "cache_read": 0.3,
           "cache_write": 0.0,
-          "input": 0.95,
-          "output": 4.0,
+          "input": 1.9,
+          "output": 6.0,
           "tiers": []
         },
         "limit": {
@@ -5774,10 +5812,10 @@
       },
       "tencent/hy4": {
         "cost": {
-          "cache_read": 0.021,
+          "cache_read": 0.042,
           "cache_write": 0.0,
-          "input": 0.417,
-          "output": 1.2505,
+          "input": 0.834,
+          "output": 2.501,
           "tiers": []
         },
         "limit": {
@@ -5807,10 +5845,10 @@
       },
       "tencent/hy4-flash": {
         "cost": {
-          "cache_read": 0.0015,
+          "cache_read": 0.003,
           "cache_write": 0.0,
-          "input": 0.035,
-          "output": 0.1405,
+          "input": 0.07,
+          "output": 0.281,
           "tiers": []
         },
         "limit": {
@@ -5844,7 +5882,7 @@
         "limit": {
           "context": 1048576,
           "input": 983040,
-          "output": 64000
+          "output": 262144
         },
         "modalities": {
           "input": [
@@ -6028,7 +6066,7 @@
             "text"
           ]
         },
-        "name": "Solar Mini 4.5 (Preview)",
+        "name": "Solar Mini 4.5",
         "reasoning": true,
         "reasoning_options": [
           {
@@ -6266,7 +6304,7 @@
         "cost": {
           "cache_read": 0.0689,
           "cache_write": 0.0,
-          "input": 0.0699,
+          "input": 0.0697,
           "output": 1.4,
           "tiers": []
         },
