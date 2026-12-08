@@ -980,7 +980,7 @@ async fn plugin_views_reconcile_live_bindings_and_grants_without_reselecting() {
         async |mut registry| {
             registry.servers.get_mut("tracker").unwrap().allow_read.insert("lookup".into());
             let mut session = McpSession::connect(PluginConfig {
-                registry: registry.clone(), project: "/project".into(), home: None, overrides: SessionOverrides::default(),
+                registry: registry.clone(), project: "/project".into(), project_settings: None, home: None, overrides: SessionOverrides::default(),
             }, WorkspaceExecution::open()).await.unwrap();
             let live = Arc::new(Mutex::new(registry));
             let source = Arc::clone(&live);
@@ -1228,7 +1228,7 @@ async fn bootstrap_retains_server_status_without_advertising_an_empty_tool() {
             let registry = cupel_core::provider::Registry::new();
             let overrides = BTreeMap::new();
             let ingredients = bootstrap::load_with_mcp(
-                &cwd, None, &registry, Frontend::Plain, async |workspace| {
+                &cwd, None, &registry, Frontend::Plain, async |workspace, _defaults| {
                     McpSession::discover(&mcp, &cwd, &overrides, workspace).await
                 },
             ).await;

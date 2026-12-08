@@ -73,6 +73,7 @@ async fn account_actions_are_gated_and_sign_out_invalidates_two_sessions() {
     let config = PluginConfig {
         registry: Registry::parse(original).unwrap(),
         project: root.path().to_owned(),
+        project_settings: None,
         home: Some(home.clone()),
         overrides: SessionOverrides::default(),
     };

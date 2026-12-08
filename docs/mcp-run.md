@@ -106,17 +106,31 @@ For an anonymous server, pass `--anonymous`. To read a bearer token from the env
 
 ## Manage plugins in the TUI
 
-Open `/plugin` and press **Ctrl+R** to register an endpoint. Enter an ID and an HTTPS URL. Use **Tab** to move between fields and the arrow keys to choose an authentication method. Press **Enter** to review the registration, then **Enter** to save it. New registrations start off and Cupel does not contact them until you enable them.
+Open `/plugin` and press **Ctrl+R** to register an endpoint. Enter an ID and an HTTPS URL. Use **Tab** to move between fields and the arrow keys to choose an authentication method. Press **Enter** to review the registration, then **Enter** to save it. A new registration starts off unless the project settings select its ID.
 
 Search by ID or endpoint, select a row, and press **Enter** to open its actions. Choose **Edit registration** to review the current and proposed endpoint and authentication method. A binding change clears read grants and the session override for that ID. Choose **Remove registration** to delete the registration and its defaults after confirmation. Removal stops use in other live sessions without affecting other IDs at the same endpoint.
 
 Choose a scope to change selection without editing the registration. Check the effective selection before applying the change.
 
 - **Session** changes the open session. In-place hot reload keeps the override. A new or resumed session uses saved defaults.
-- **Default → This project** saves a choice for the exact project directory shown in the popup. **Inherit** removes the project choice.
+- **Default → This project** saves a choice in your home `config.toml` for the exact directory shown in the popup. **Inherit** removes that choice.
 - **Default → All projects** changes the global default. Project defaults and session overrides still take precedence.
 
 If a default edit conflicts with a change from another session, reload and review it again. Plain mode and ACP use saved defaults without opening the popup.
+
+### Set shared project defaults
+
+If your home `config.toml` lists `default = ["mcp1", "mcp2", "mcp3"]` under `[mcp]`, add this to the project's `.cupel/settings.json` to select only `mcp1` and `mcp2`:
+
+```json
+{
+	"mcp": ["mcp1", "mcp2"]
+}
+```
+
+The list replaces the global list for this project in the TUI, plain mode, and ACP. Omit `mcp` to inherit the global defaults, or use `"mcp": []` to select no servers by default. Session overrides and choices saved with **Default → This project** take precedence over the shared list.
+
+Use IDs already registered under `[mcp.servers]` in the home `config.toml`. Cupel warns about unknown IDs and ignores them without falling back to the global list. The project file cannot register servers or grant permissions. Existing trust and approval checks still apply.
 
 ## Authenticate to a server
 
