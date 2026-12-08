@@ -49,6 +49,7 @@ pub enum Compat {
     AdaptiveAnthropic,
     PreservedThinkingAnthropic,
     OpenrouterCompletions,
+    XaiResponses,
     Google,
 }
 
@@ -78,6 +79,10 @@ impl Compat {
             Self::OpenrouterCompletions => Some(serde_json::json!({
                 "thinkingFormat": "openrouter",
                 "supportsDeveloperRole": false,
+            })),
+            Self::XaiResponses => Some(serde_json::json!({
+                "supportsDeveloperRole": false,
+                "supportsLongCacheRetention": false,
             })),
             Self::Google => Some(serde_json::json!({
                 "supportsTemperature": false,
@@ -166,6 +171,18 @@ const fn openai(id: &'static str, rename: Option<&'static str>) -> Curated {
         base_url: OPENAI_BASE_URL,
         thinking: Thinking::FromEffort,
         compat: Compat::None,
+        window: Window::PriceTier,
+    }
+}
+
+const fn xai(id: &'static str, thinking: Thinking) -> Curated {
+    Curated {
+        id,
+        rename: None,
+        api: Api::OPENAI_RESPONSES,
+        base_url: "https://api.x.ai/v1",
+        thinking,
+        compat: Compat::XaiResponses,
         window: Window::PriceTier,
     }
 }
@@ -627,6 +644,49 @@ pub const PROVIDERS: &[CuratedProvider] = &[
             openrouter("radixark/daisyrose-27b", Thinking::FromEffort),
             openrouter("thinkingmachines/inkling-2-mini", Thinking::FromEffort),
             openrouter("amazon/ergo-1.0", Thinking::FromEffort),
+        ],
+    },
+    CuratedProvider {
+        models_dev_id: "xai",
+        cupel_id: Provider::XAI,
+        models: &[
+            xai("grok-4.7", Thinking::FromEffort),
+            xai("grok-4.6", Thinking::FromEffort),
+            // xAI's reasoning guide caps 4.5 at high and 4.3 at medium.
+            // https://docs.grok.com/developers/model-capabilities/text/reasoning
+            xai(
+                "grok-4.5",
+                Thinking::Explicit(&[
+                    ("off", None),
+                    ("minimal", None),
+                    ("xhigh", None),
+                    ("max", None),
+                ]),
+            ),
+            xai(
+                "grok-4.3",
+                Thinking::Explicit(&[
+                    ("off", Some("none")),
+                    ("minimal", None),
+                    ("high", None),
+                    ("xhigh", None),
+                    ("max", None),
+                ]),
+            ),
+            // Reasoning is always on. Neither an effort nor an off switch is valid.
+            xai(
+                "grok-4.20-0309-reasoning",
+                Thinking::Explicit(&[
+                    ("off", None),
+                    ("minimal", None),
+                    ("low", None),
+                    ("medium", None),
+                    ("high", None),
+                    ("xhigh", None),
+                    ("max", None),
+                ]),
+            ),
+            xai("grok-4.20-0309-non-reasoning", Thinking::FromEffort),
         ],
     },
 ];

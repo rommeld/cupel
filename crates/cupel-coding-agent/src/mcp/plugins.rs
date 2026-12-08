@@ -12,8 +12,8 @@ use cupel_agent::types::AgentTool;
 use crate::mcp::grants::Store as WriteGrants;
 use crate::mcp::{AccountAction, AccountError, SkillPolicy, account};
 use crate::mcp::{
-    AuthMethod, LoadError, McpSession, PluginConfig, Registry, SelectionSource, Server,
-    ServerStatus, SessionOverride, WriteGrant, WriteGrantError,
+    AuthMethod, ConfigError, LoadError, McpSession, PluginConfig, Registry, Selection,
+    SelectionSource, Server, ServerStatus, SessionOverride, WriteGrant, WriteGrantError,
 };
 use crate::session::SessionRecorder;
 use crate::skills::Skill;
@@ -302,9 +302,7 @@ fn plugin_rows<'a>(
     statuses.filter_map(move |(id, connection)| {
         let config = config?;
         let server = config.registry.servers.get(id)?;
-        let (enabled, source) = config
-            .registry
-            .selection(id, &config.project, overrides.as_ref()?);
+        let (enabled, source) = config.selection_with_overrides(id, overrides.as_ref()?);
         let account = match (server.auth(), connection) {
             _ if server.bearer_token_env_var().is_some() => AccountStatus::Environment,
             (AuthMethod::Broker, _) => AccountStatus::Broker,
@@ -325,9 +323,26 @@ fn plugin_rows<'a>(
 }
 
 impl PluginConfig {
+    pub(super) fn resolve(&self) -> Result<Vec<Selection<'_>>, ConfigError> {
+        self.registry.resolve_with_project_settings(
+            &self.project,
+            &self.overrides.for_registry(&self.registry),
+            self.project_settings.as_ref(),
+        )
+    }
+
     fn selection(&self, id: &str) -> (bool, SelectionSource) {
         let overrides = self.overrides.for_registry(&self.registry);
-        self.registry.selection(id, &self.project, &overrides)
+        self.selection_with_overrides(id, &overrides)
+    }
+
+    fn selection_with_overrides(
+        &self,
+        id: &str,
+        overrides: &BTreeMap<String, SessionOverride>,
+    ) -> (bool, SelectionSource) {
+        self.registry
+            .selection(id, &self.project, overrides, self.project_settings.as_ref())
     }
 
     pub(super) fn changed(&self, id: &str, change: PluginChange) -> Result<Self, PluginEditError> {

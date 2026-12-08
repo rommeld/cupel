@@ -4,6 +4,7 @@ Notable user-facing changes by release.
 
 ## [Unreleased]
 
+- Use `/provider xai` with `XAI_API_KEY` to select Grok 4.7. Grok 4.6, 4.5, 4.3, and both single-agent Grok 4.20 snapshots are also available through `/model`.
 - The TUI renders complete backtick-fenced code blocks in submitted requests and displays all other request text literally.
 - Gemini 4 Carbon is now the default for `/provider google`. Gemini 4 Argon stays selectable. Google starts routing direct Argon requests to Carbon on December 15, 2026. Cupel now estimates both models at the standard rate of $4 for input, $20 for output, and $0.20 for cached input per million tokens.
 - OpenRouter adds `minimax/minimax-m4` and restores `particle-ai/particle-1:free`. If you saved `recursive/flint-v1.0:free`, `stepfun/step-5-preview`, or `upstage/solar-mini4`, switch to `recursive/flint-v1.1:free`, `stepfun/step-5`, or `upstage/solar-mini-4-5`, respectively.

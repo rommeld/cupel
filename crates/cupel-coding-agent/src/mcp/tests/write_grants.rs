@@ -20,6 +20,7 @@ async fn start(
         PluginConfig {
             registry: registry.clone(),
             project: project.canonicalize().unwrap(),
+            project_settings: None,
             home: Some(home.to_owned()),
             overrides: SessionOverrides::default(),
         },

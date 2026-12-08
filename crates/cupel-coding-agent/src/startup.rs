@@ -133,7 +133,7 @@ pub fn select_model(
     }
     Err(
         "no credentials found: set ANTHROPIC_API_KEY, OPENAI_API_KEY, FIREWORKS_API_KEY, \
-        OPENROUTER_API_KEY, GEMINI_API_KEY (or GOOGLE_API_KEY), or AWS credentials, \
+        OPENROUTER_API_KEY, XAI_API_KEY, GEMINI_API_KEY (or GOOGLE_API_KEY), or AWS credentials, \
         add a key to ~/.cupel/settings.json, log in \
         with a ChatGPT subscription (/login openai-codex in the TUI), start a local server \
         (ollama / llama-server - see README 'Local models'), or start with an explicit \

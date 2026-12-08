@@ -7,7 +7,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::ExportDir;
 use crate::bootstrap::{self, Frontend};
+use crate::mcp::{PluginChange, PluginEdit, SelectionSource, SessionOverride};
 use crate::project_trust::{self, ProjectTrust};
+use crate::session::SessionRecorder;
 
 const SERVER: &str = r#"
 import json, sys
@@ -60,20 +62,128 @@ Path("exited").touch()
 "#;
 
 #[tokio::test]
+async fn project_settings_replace_inherited_mcp_defaults_without_granting_trust() {
+    let root = ExportDir::new();
+    let home = root.path().join("home");
+    let project = root.path().join("project");
+    let settings = crate::settings::project_settings_path(&project);
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    fs::write(home.join("settings.json"), r#"{"mcp": ["project"]}"#).unwrap();
+    fs::write(
+        home.join("config.toml"),
+        r#"
+[mcp]
+default = ["global"]
+[mcp.servers.global]
+command = "fixture-not-to-be-started"
+[mcp.servers.project]
+command = "fixture-not-to-be-started"
+"#,
+    )
+    .unwrap();
+
+    let providers = Registry::new();
+    for (content, expected, warns_about_unknown) in [
+        (None, &["global"][..], false),
+        (Some("{}"), &["global"], false),
+        (
+            Some(r#"{"mcp": ["project", "unknown"]}"#),
+            &["project"],
+            true,
+        ),
+        (Some(r#"{"mcp": ["unknown"]}"#), &[], true),
+        (Some(r#"{"mcp": []}"#), &[], false),
+    ] {
+        if let Some(content) = content {
+            fs::write(&settings, content).unwrap();
+        }
+        for frontend in [Frontend::Plain, Frontend::Tui] {
+            let session = bootstrap::load(&project, Some(home.clone()), &providers, frontend).await;
+            let enabled: Vec<_> = session
+                .plugins
+                .rows()
+                .filter(|row| row.enabled)
+                .map(|row| row.id)
+                .collect();
+            assert_eq!(enabled, expected, "{frontend:?} with {content:?}");
+            assert_eq!(
+                session.warnings.iter().any(|w| w.contains("\"unknown\"")),
+                warns_about_unknown,
+                "{frontend:?} with {content:?}: {:?}",
+                session.warnings
+            );
+            assert!(session.plugins.tool().is_none());
+            if !expected.is_empty() {
+                assert!(
+                    session
+                        .warnings
+                        .iter()
+                        .any(|w| w.contains("require a trusted project"))
+                );
+            }
+        }
+    }
+
+    let project_defaults = r#"{"mcp": ["project"]}"#;
+    fs::write(&settings, project_defaults).unwrap();
+    let mut session =
+        bootstrap::load(&project, Some(home.clone()), &providers, Frontend::Tui).await;
+    let recorder = SessionRecorder::new(Some(home), &project, "project-defaults", "test");
+    let mut plugins = session.plugins;
+    for (change, expected) in [
+        (
+            PluginChange::Project(Some(SessionOverride::Off)),
+            (false, SelectionSource::Project),
+        ),
+        (
+            PluginChange::Session(Some(SessionOverride::On)),
+            (true, SelectionSource::Session),
+        ),
+        (
+            PluginChange::Session(None),
+            (false, SelectionSource::Project),
+        ),
+        (
+            PluginChange::Project(None),
+            (true, SelectionSource::ProjectSettings),
+        ),
+    ] {
+        assert_eq!(plugins.preview("project", change), Some(expected));
+        (plugins, _, _) = plugins
+            .apply(
+                "project".into(),
+                PluginEdit::Selection(change),
+                &mut session.skills,
+                &recorder,
+            )
+            .await
+            .unwrap();
+        let row = plugins.rows().find(|row| row.id == "project").unwrap();
+        assert_eq!((row.enabled, row.source), expected);
+        assert!(plugins.tool().is_none());
+    }
+    assert_eq!(fs::read_to_string(settings).unwrap(), project_defaults);
+}
+
+#[tokio::test]
 async fn trusted_local_command_exposes_and_calls_its_tools_in_plain_mode() {
     for version in ["modern", "legacy"] {
         let root = ExportDir::new();
         let home = root.path().join("home");
         let project = root.path().join("project");
         fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(project.join(".cupel")).unwrap();
+        fs::write(
+            project.join(".cupel/settings.json"),
+            r#"{"mcp": ["example"]}"#,
+        )
+        .unwrap();
         fs::write(project.join("example server.py"), SERVER).unwrap();
         fs::write(
             home.join("config.toml"),
             format!(
                 r#"
-[mcp]
-default = ["example"]
 [mcp.servers.example]
 command = "python3"
 args = ["example server.py", "{version}"]
