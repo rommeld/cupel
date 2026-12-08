@@ -26,8 +26,26 @@ jobs:
           cargo install cargo-audit --version 0.22.2 --locked
           cargo audit
 
+  lint:
+    name: Clippy (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Reject unwrap in production targets
+        run: cargo clippy --workspace --lib --bins --locked -- -D clippy::unwrap_used
+
   test:
-    name: Clippy, tests, and integration (${{ matrix.os }})
+    name: Tests and integration (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -40,10 +58,6 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Run Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Reject unwrap in production targets
-        run: cargo clippy --workspace --lib --bins --locked -- -D clippy::unwrap_used
       - name: Run workspace tests
         run: cargo test --workspace --locked
       - name: Build the workspace
@@ -71,3 +85,30 @@ jobs:
           log="$RUNNER_TEMP/mcp-test.log"
           cargo test --locked -p cupel-coding-agent --lib mcp::tests:: -- --ignored --format pretty --color never | tee "$log"
           grep -Fxq 'test mcp::tests::code_mode_joins_dependent_reads_and_only_returns_the_selection ... ok' "$log"
+
+  conclusion:
+    name: CI passed
+    needs: [audit, lint, test]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require all checks to succeed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: jq -e 'all(.[]; .result == "success")' <<< "$RESULTS"
+
+  # Keep the existing required contexts until the main ruleset requires Check PR / CI passed instead.
+  legacy_test_checks:
+    name: Clippy, tests, and integration (${{ matrix.os }})
+    needs: [lint, test]
+    if: ${{ !cancelled() && github.event.action != 'closed' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require lint and tests to succeed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: jq -e 'all(.[]; .result == "success")' <<< "$RESULTS"
