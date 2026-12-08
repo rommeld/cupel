@@ -2,6 +2,7 @@
 #[cfg(unix)]
 mod tests {
     use std::fs::File;
+    use std::num::NonZeroU32;
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::Path;
     use std::process::{Command, Stdio};
@@ -58,7 +59,7 @@ mod tests {
                     id: "sleep".into(),
                     name: "bash".into(),
                     arguments: serde_json::json!({
-                        "command": "echo $$ > \"$CUPEL_PID_FILE\"; exec sleep 90"
+                        "command": "echo $$ > \"$CUPEL_PID_FILE.tmp\" && mv \"$CUPEL_PID_FILE.tmp\" \"$CUPEL_PID_FILE\" && exec sleep 90"
                     }),
                 })],
                 api: model.api.clone(),
@@ -269,6 +270,8 @@ mod tests {
             std::fs::read_to_string(&pid_file)
                 .unwrap()
                 .trim()
+                .parse::<NonZeroU32>()
+                .expect("ready PID file must contain a positive PID")
                 .to_string()
         });
         if let Some(pid) = &pid {

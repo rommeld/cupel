@@ -32,16 +32,21 @@ Running an actual agent requires a configured provider or local model.
 
 ### Required CI checks
 
-Use the toolchain pinned in `rust-toolchain.toml` and run:
+Use the toolchain pinned in `rust-toolchain.toml`. Install the
+[cargo-nextest](https://nexte.st/docs/installation/pre-built-binaries/) version
+pinned in [CI](.github/workflows/ci.yml), then run:
 
 ```sh
 cargo fmt --all --check
 cargo install cargo-audit --version 0.22.2 --locked
 cargo audit
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
+cargo nextest run --workspace --locked
+cargo test --workspace --locked --doc
 cargo build --workspace --locked
 ```
+
+Run the doctest command separately because nextest does not run doctests.
 
 Run the packaging suite with Python 3.13:
 

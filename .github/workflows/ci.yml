@@ -58,8 +58,15 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Run workspace tests
-        run: cargo test --workspace --locked
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
+        with:
+          tool: cargo-nextest@0.9.152
+          fallback: none
+      - name: Run workspace tests with nextest
+        run: cargo nextest run --workspace --locked
+      - name: Run workspace doctests
+        run: cargo test --workspace --locked --doc
       - name: Build the workspace
         if: github.event.action != 'closed'
         run: cargo build --workspace --locked

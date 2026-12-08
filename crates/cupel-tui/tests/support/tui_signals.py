@@ -70,7 +70,7 @@ try:
     if mode == "running":
         os.write(master, b"run\r")
         pid_file = root / "shell.pid"
-        wait_for(lambda: pid_file.exists() and pid_file.stat().st_size > 0, "bash tool")
+        wait_for(pid_file.exists, "bash tool")
         tool_pid = int(pid_file.read_text().strip())
         os.kill(tool_pid, 0)
 

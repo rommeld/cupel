@@ -72,7 +72,7 @@ mod tests {
                         id: "sleep".into(),
                         name: "bash".into(),
                         arguments: serde_json::json!({
-                            "command": "echo $$ > shell.pid; exec sleep 90"
+                            "command": "echo $$ > shell.pid.tmp && mv shell.pid.tmp shell.pid && exec sleep 90"
                         }),
                     })],
                 ),
