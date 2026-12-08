@@ -612,6 +612,14 @@ fn finalize_response(response: &Value, model: &Model, output: &mut AssistantMess
             .get("total_tokens")
             .and_then(Value::as_u64)
             .unwrap_or(0);
+        // xAI counts reasoning in total_tokens but separately from visible output.
+        if model.provider.as_str() == crate::types::Provider::XAI
+            && let Some(reasoning) = output.usage.reasoning
+            && let Some(billed_output) = output.usage.output.checked_add(reasoning)
+            && output.usage.total_tokens.checked_sub(input) == Some(billed_output)
+        {
+            output.usage.output = billed_output;
+        }
         calculate_cost(model, &mut output.usage);
     }
     output.stop_reason = match response.get("status").and_then(Value::as_str) {
@@ -1201,6 +1209,51 @@ mod tests {
             assert_eq!(
                 message.content,
                 vec![AssistantContent::Text(TextContent::plain("partial output"))]
+            );
+        }
+    }
+
+    #[test]
+    fn xai_bills_reasoning_as_output_at_the_inclusive_long_context_threshold() {
+        let model = crate::catalog::builtin_models()
+            .into_iter()
+            .find(|model| model.provider.as_str() == ProviderName::XAI)
+            .expect("built-in xAI model");
+        let mut output = new_output_message(&model);
+        finalize_response(
+            &json!({"usage": {
+                "input_tokens": 200000, "input_tokens_details": {"cached_tokens": 8},
+                "output_tokens": 9, "output_tokens_details": {"reasoning_tokens": 110},
+                "total_tokens": 200119
+            }}),
+            &model,
+            &mut output,
+        );
+        assert_eq!(output.usage.output, 119);
+        assert!((output.usage.cost.output - 119.0 * 12.0 / 1e6).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn grok_requests_use_only_model_supported_efforts() {
+        let models = crate::catalog::builtin_models();
+        for (id, level, effort) in [
+            ("grok-4.3", None, Some("none")),
+            ("grok-4.3", Some(ThinkingLevel::XHigh), Some("medium")),
+            ("grok-4.5", Some(ThinkingLevel::XHigh), Some("high")),
+            ("grok-4.6", Some(ThinkingLevel::XHigh), Some("xhigh")),
+            ("grok-4.20-0309-reasoning", Some(ThinkingLevel::High), None),
+            (
+                "grok-4.20-0309-non-reasoning",
+                Some(ThinkingLevel::High),
+                None,
+            ),
+        ] {
+            let model = models.iter().find(|m| m.id == id).expect("direct Grok row");
+            let body = build_request_body(model, &context(), &with_reasoning(level));
+            assert_eq!(
+                body.pointer("/reasoning/effort").and_then(Value::as_str),
+                effort,
+                "{id}"
             );
         }
     }
