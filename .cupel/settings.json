@@ -18,5 +18,6 @@
       "model": "codex/gpt-6.2-astra",
       "thinkingLevel": "medium"
     }
-  }
+  },
+  "mcp": ["linear"]
 }
