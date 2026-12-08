@@ -44,8 +44,15 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Reject unwrap in production targets
         run: cargo clippy --workspace --lib --bins --locked -- -D clippy::unwrap_used
-      - name: Run workspace tests
-        run: cargo test --workspace --locked
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
+        with:
+          tool: cargo-nextest@0.9.152
+          fallback: none
+      - name: Run workspace tests with nextest
+        run: cargo nextest run --workspace --locked
+      - name: Run workspace doctests
+        run: cargo test --workspace --locked --doc
       - name: Build the workspace
         if: github.event.action != 'closed'
         run: cargo build --workspace --locked

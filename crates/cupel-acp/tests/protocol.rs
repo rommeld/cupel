@@ -250,11 +250,11 @@ mod tests {
             )),
             "sleep" => Some((
                 "bash",
-                json!({"command":"sleep 30 & child=$!; echo $child > child.pid; wait"}),
+                json!({"command":"sleep 30 & child=$!; echo $child > child.pid.tmp && mv child.pid.tmp child.pid && wait"}),
             )),
             "start-managed" => Some((
                 "bash",
-                json!({"command":"echo $$ > job.pid; exec sleep 30", "background":true}),
+                json!({"command":"echo $$ > job.pid.tmp && mv job.pid.tmp job.pid && exec sleep 30", "background":true}),
             )),
             task => task.split_once(' ').and_then(|(action, id)| {
                 matches!(action, "status" | "stop")
