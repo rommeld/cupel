@@ -74,19 +74,46 @@ jobs:
           gh auth setup-git
           git push origin "refs/tags/$TAG"
 
-  build:
+  build_macos:
+    name: Build macOS (${{ matrix.target }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+          persist-credentials: false
+      - name: Build the frontends
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          rustup target add "$TARGET"
+          cargo build --locked --release -p cupel-tui -p cupel-acp --target "$TARGET"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: macos-frontends-${{ matrix.target }}
+          path: |
+            target/${{ matrix.target }}/release/cupel
+            target/${{ matrix.target }}/release/cupel-acp
+          if-no-files-found: error
+          overwrite: true
+
+  build_linux:
+    name: Build Linux (${{ matrix.target }})
     needs: prepare
     strategy:
       matrix:
         include:
-          - os: macos-latest
-            targets: aarch64-apple-darwin x86_64-apple-darwin
-            asset: cupel-macos-universal
           - os: ubuntu-latest
-            targets: x86_64-unknown-linux-musl
+            target: x86_64-unknown-linux-musl
             asset: cupel-linux-x86_64
           - os: ubuntu-24.04-arm
-            targets: aarch64-unknown-linux-musl
+            target: aarch64-unknown-linux-musl
             asset: cupel-linux-aarch64
     runs-on: ${{ matrix.os }}
     env:
@@ -100,27 +127,19 @@ jobs:
         with:
           python-version: '3.13'
       - name: Install Linux build tools
-        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - name: Build and package the frontends
+      - name: Build the frontends
         shell: bash
         env:
-          TARGETS: ${{ matrix.targets }}
+          TARGET: ${{ matrix.target }}
         run: |
-          read -r -a targets <<< "$TARGETS"
-          rustup target add "${targets[@]}"
-          for target in "${targets[@]}"; do
-            cargo build --locked --release -p cupel-tui -p cupel-acp --target "$target"
-          done
-          for binary in cupel cupel-acp; do
-            if [[ "$RUNNER_OS" == macOS ]]; then
-              lipo -create "target/${targets[0]}/release/$binary" "target/${targets[1]}/release/$binary" -output "$binary"
-              lipo "$binary" -verify_arch arm64
-              lipo "$binary" -verify_arch x86_64
-            else
-              cp "target/${targets[0]}/release/$binary" .
-            fi
-          done
+          rustup target add "$TARGET"
+          cargo build --locked --release -p cupel-tui -p cupel-acp --target "$TARGET"
+          cp "target/$TARGET/release/cupel" "target/$TARGET/release/cupel-acp" .
+      - &package_release
+        name: Package the frontends
+        shell: bash
+        run: |
           worker=$(python3 packaging/mcp_worker.py "$ASSET")
           set -- cupel-bundle cupel cupel-acp "$worker" LICENSE-monty LICENSE README.md
           if [[ "$RUNNER_OS" == Linux ]]; then
@@ -131,7 +150,8 @@ jobs:
           fi
           tar -czf "$ASSET.tar.gz" "$@" -C crates/cupel-acp examples
           shasum -a 256 "$ASSET.tar.gz" > sha256sums.txt
-      - name: Verify the release archive and upgrades
+      - &verify_release
+        name: Verify the release archive and upgrades
         shell: bash
         run: |
           previous="$RUNNER_TEMP/$ASSET.tar.gz"
@@ -143,17 +163,51 @@ jobs:
             tar -xzf "$ASSET.tar.gz" -C "$bundle"
             sh packaging/check-protected.sh "$bundle" "$previous"
           fi
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      - &upload_release
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: ${{ matrix.asset }}
+          name: ${{ env.ASSET }}
           path: |
-            ${{ matrix.asset }}.tar.gz
+            ${{ env.ASSET }}.tar.gz
             sha256sums.txt
           if-no-files-found: error
           overwrite: true
 
+  package_macos:
+    name: Package macOS universal
+    needs: [prepare, build_macos]
+    runs-on: macos-latest
+    env:
+      ASSET: cupel-macos-universal
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: macos-frontends-*
+          path: ${{ runner.temp }}/macos-frontends
+      - name: Create and verify universal binaries
+        shell: bash
+        run: |
+          builds="$RUNNER_TEMP/macos-frontends"
+          for binary in cupel cupel-acp; do
+            lipo -create "$builds/macos-frontends-aarch64-apple-darwin/$binary" \
+              "$builds/macos-frontends-x86_64-apple-darwin/$binary" -output "$binary"
+            lipo "$binary" -verify_arch arm64
+            lipo "$binary" -verify_arch x86_64
+            chmod +x "$binary"
+          done
+      - *package_release
+      - *verify_release
+      - *upload_release
+
   publish:
-    needs: [prepare, build]
+    needs: [prepare, build_linux, package_macos]
     if: needs.prepare.outputs.tag != ''
     runs-on: ubuntu-latest
     permissions:
