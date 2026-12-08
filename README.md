@@ -160,6 +160,10 @@ skills when it loads the file that links to them.
 | `fireworks` | `FIREWORKS_API_KEY` |
 | `openrouter` | `OPENROUTER_API_KEY` |
 | `google` | `GOOGLE_API_KEY` or `GEMINI_API_KEY` |
+| `xai` | `XAI_API_KEY` |
+
+To use Grok directly, export `XAI_API_KEY` as shown in the [xAI quickstart](https://docs.grok.com/developers/quickstart).
+Start Cupel with `cupel --model grok-4.7` or switch with `/provider xai`.
 
 Run `/provider` to list providers or `/provider <name>` to switch. Cupel saves keys you enter with
 `/provider <name> <api-key>` in your home settings. It checks for a key in this order: the current

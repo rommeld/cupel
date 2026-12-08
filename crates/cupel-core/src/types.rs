@@ -54,6 +54,7 @@ impl Provider {
     pub const FIREWORKS: &'static str = "fireworks";
     pub const OPENROUTER: &'static str = "openrouter";
     pub const GOOGLE: &'static str = "google";
+    pub const XAI: &'static str = "xai";
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0

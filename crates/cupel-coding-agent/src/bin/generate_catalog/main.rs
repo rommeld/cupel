@@ -396,6 +396,11 @@ fn to_model(
             provider.cupel_id, row.id
         ));
     }
+    let context_over = |size: u64| match provider.cupel_id {
+        // Direct xAI routes charge the higher rate starting at (not above) 200k.
+        Provider::XAI => size.saturating_sub(1),
+        _ => size,
+    };
     let (context_window, max_context_window) = match row.window {
         Window::ModelsDev => (entry.limit.context, None),
         Window::PriceTier => {
@@ -405,7 +410,7 @@ fn to_model(
             let threshold = cost
                 .tiers
                 .iter()
-                .map(|tier| tier.tier.size)
+                .map(|tier| context_over(tier.tier.size))
                 .min()
                 .ok_or_else(|| {
                     format!(
@@ -437,7 +442,7 @@ fn to_model(
                 cost.tiers
                     .iter()
                     .map(|tier| CostTier {
-                        context_over: tier.tier.size,
+                        context_over: context_over(tier.tier.size),
                         input: tier.input,
                         output: tier.output,
                         cached_read: tier.cache_read,

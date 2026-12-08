@@ -6613,5 +6613,260 @@
         "temperature": true
       }
     }
+  },
+  "xai": {
+    "models": {
+      "grok-4.20-0309-non-reasoning": {
+        "cost": {
+          "cache_read": 0.2,
+          "cache_write": 0.0,
+          "input": 1.25,
+          "output": 2.5,
+          "tiers": [
+            {
+              "cache_read": 0.4,
+              "cache_write": 0.0,
+              "input": 2.5,
+              "output": 5.0,
+              "tier": {
+                "size": 200000
+              }
+            }
+          ]
+        },
+        "limit": {
+          "context": 1000000,
+          "input": null,
+          "output": 30000
+        },
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "pdf"
+          ]
+        },
+        "name": "Grok 4.20 (Non-Reasoning)",
+        "reasoning": false,
+        "reasoning_options": [],
+        "temperature": true
+      },
+      "grok-4.20-0309-reasoning": {
+        "cost": {
+          "cache_read": 0.2,
+          "cache_write": 0.0,
+          "input": 1.25,
+          "output": 2.5,
+          "tiers": [
+            {
+              "cache_read": 0.4,
+              "cache_write": 0.0,
+              "input": 2.5,
+              "output": 5.0,
+              "tier": {
+                "size": 200000
+              }
+            }
+          ]
+        },
+        "limit": {
+          "context": 1000000,
+          "input": null,
+          "output": 30000
+        },
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "pdf"
+          ]
+        },
+        "name": "Grok 4.20 (Reasoning)",
+        "reasoning": true,
+        "reasoning_options": [],
+        "temperature": true
+      },
+      "grok-4.3": {
+        "cost": {
+          "cache_read": 0.2,
+          "cache_write": 0.0,
+          "input": 1.25,
+          "output": 2.5,
+          "tiers": [
+            {
+              "cache_read": 0.4,
+              "cache_write": 0.0,
+              "input": 2.5,
+              "output": 5.0,
+              "tier": {
+                "size": 200000
+              }
+            }
+          ]
+        },
+        "limit": {
+          "context": 1000000,
+          "input": null,
+          "output": 30000
+        },
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "pdf"
+          ]
+        },
+        "name": "Grok 4.3",
+        "reasoning": true,
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "none",
+              "low",
+              "medium",
+              "high",
+              "xhigh"
+            ]
+          }
+        ],
+        "temperature": true
+      },
+      "grok-4.5": {
+        "cost": {
+          "cache_read": 0.3,
+          "cache_write": 0.0,
+          "input": 2.0,
+          "output": 6.0,
+          "tiers": [
+            {
+              "cache_read": 0.6,
+              "cache_write": 0.0,
+              "input": 4.0,
+              "output": 12.0,
+              "tier": {
+                "size": 200000
+              }
+            }
+          ]
+        },
+        "limit": {
+          "context": 500000,
+          "input": null,
+          "output": 500000
+        },
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "pdf"
+          ]
+        },
+        "name": "Grok 4.5",
+        "reasoning": true,
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "low",
+              "medium",
+              "high",
+              "xhigh"
+            ]
+          }
+        ],
+        "temperature": true
+      },
+      "grok-4.6": {
+        "cost": {
+          "cache_read": 0.5,
+          "cache_write": 0.0,
+          "input": 2.0,
+          "output": 6.0,
+          "tiers": [
+            {
+              "cache_read": 1.0,
+              "cache_write": 0.0,
+              "input": 4.0,
+              "output": 12.0,
+              "tier": {
+                "size": 200000
+              }
+            }
+          ]
+        },
+        "limit": {
+          "context": 500000,
+          "input": null,
+          "output": 500000
+        },
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "pdf"
+          ]
+        },
+        "name": "Grok 4.6",
+        "reasoning": true,
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "low",
+              "medium",
+              "high",
+              "xhigh"
+            ]
+          }
+        ],
+        "temperature": true
+      },
+      "grok-4.7": {
+        "cost": {
+          "cache_read": 0.5,
+          "cache_write": 0.0,
+          "input": 2.0,
+          "output": 6.0,
+          "tiers": [
+            {
+              "cache_read": 1.0,
+              "cache_write": 0.0,
+              "input": 4.0,
+              "output": 12.0,
+              "tier": {
+                "size": 200000
+              }
+            }
+          ]
+        },
+        "limit": {
+          "context": 500000,
+          "input": null,
+          "output": 500000
+        },
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "pdf"
+          ]
+        },
+        "name": "Grok 4.7",
+        "reasoning": true,
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "low",
+              "medium",
+              "high",
+              "xhigh"
+            ]
+          }
+        ],
+        "temperature": true
+      }
+    }
   }
 }

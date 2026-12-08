@@ -452,6 +452,7 @@ fn selection_label(enabled: bool, source: SelectionSource) -> String {
     let source = match source {
         SelectionSource::Session => "Session",
         SelectionSource::Project => "Project default",
+        SelectionSource::ProjectSettings => "Project settings",
         SelectionSource::Global => "Global default",
         SelectionSource::DefaultOff => "No default",
     };

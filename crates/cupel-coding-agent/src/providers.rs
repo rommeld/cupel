@@ -23,6 +23,7 @@ pub fn env_var_name(provider: &str) -> Option<&'static str> {
         "fireworks" => Some("FIREWORKS_API_KEY"),
         "openrouter" => Some("OPENROUTER_API_KEY"),
         "google" => Some("GEMINI_API_KEY"),
+        "xai" => Some("XAI_API_KEY"),
         _ => None,
     }
 }
@@ -165,6 +166,7 @@ mod tests {
         assert_eq!(env_var_name("fireworks"), Some("FIREWORKS_API_KEY"));
         assert_eq!(env_var_name("openrouter"), Some("OPENROUTER_API_KEY"));
         assert_eq!(env_var_name("google"), Some("GEMINI_API_KEY"));
+        assert_eq!(env_var_name("xai"), Some("XAI_API_KEY"));
         // Bedrock has no key variable because the AWS chain handles it.
         assert_eq!(env_var_name("amazon-bedrock"), None);
         assert_eq!(env_var_name("unknown"), None);

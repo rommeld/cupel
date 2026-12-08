@@ -223,6 +223,7 @@ pub enum SessionOverride {
 pub enum SelectionSource {
     Session,
     Project,
+    ProjectSettings,
     Global,
     DefaultOff,
 }
@@ -298,6 +299,7 @@ pub struct Registry {
 struct PluginConfig {
     registry: Registry,
     project: PathBuf,
+    project_settings: Option<BTreeSet<String>>,
     home: Option<PathBuf>,
     overrides: SessionOverrides,
 }
@@ -428,10 +430,20 @@ impl Registry {
         canonical_project: &Path,
         session: &BTreeMap<String, SessionOverride>,
     ) -> Result<Vec<Selection<'registry>>, ConfigError> {
+        self.resolve_with_project_settings(canonical_project, session, None)
+    }
+
+    fn resolve_with_project_settings<'registry>(
+        &'registry self,
+        canonical_project: &Path,
+        session: &BTreeMap<String, SessionOverride>,
+        project_settings: Option<&BTreeSet<String>>,
+    ) -> Result<Vec<Selection<'registry>>, ConfigError> {
         self.validate_ids(session.keys(), "session overrides")?;
         let mut selections = Vec::with_capacity(self.servers.len());
         for (id, server) in &self.servers {
-            let (enabled, source) = self.selection(id, canonical_project, session);
+            let (enabled, source) =
+                self.selection(id, canonical_project, session, project_settings);
             selections.push(Selection {
                 id,
                 server,
@@ -447,6 +459,7 @@ impl Registry {
         id: &str,
         project: &Path,
         session: &BTreeMap<String, SessionOverride>,
+        project_settings: Option<&BTreeSet<String>>,
     ) -> (bool, SelectionSource) {
         let project_choice = project
             .to_str()
@@ -456,6 +469,8 @@ impl Registry {
             (*choice == SessionOverride::On, SelectionSource::Session)
         } else if let Some(choice) = project_choice {
             (choice == SessionOverride::On, SelectionSource::Project)
+        } else if let Some(defaults) = project_settings {
+            (defaults.contains(id), SelectionSource::ProjectSettings)
         } else if self.global_defaults.contains(id) {
             (true, SelectionSource::Global)
         } else {

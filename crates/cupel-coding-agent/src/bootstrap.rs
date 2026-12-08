@@ -4,10 +4,11 @@
 //! assembly lived inline in main.rs. Hot reload would have had to copy
 //! it, and the two paths would drift.
 
-use async_trait::async_trait;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use tokio::sync::Mutex;
 
 use cupel_agent::AgentHooks;
@@ -125,9 +126,15 @@ pub async fn load_with_plugin_overrides(
     overrides: &mut SessionOverrides,
 ) -> Ingredients {
     let home = home.as_deref();
-    load_with_mcp(cwd, home, registry, frontend, async |workspace| {
-        McpSession::load(home, cwd, overrides, workspace).await
-    })
+    load_with_mcp(
+        cwd,
+        home,
+        registry,
+        frontend,
+        async |workspace, defaults| {
+            McpSession::load(home, cwd, overrides, workspace, defaults).await
+        },
+    )
     .await
 }
 
@@ -136,7 +143,10 @@ pub(crate) async fn load_with_mcp(
     home: Option<&Path>,
     registry: &cupel_core::provider::Registry,
     frontend: Frontend,
-    load_mcp: impl AsyncFnOnce(WorkspaceExecution) -> Result<McpSession, StartupError>,
+    load_mcp: impl AsyncFnOnce(
+        WorkspaceExecution,
+        Option<BTreeSet<String>>,
+    ) -> Result<McpSession, StartupError>,
 ) -> Ingredients {
     let workspace_execution = WorkspaceExecution::open();
     let roots = crate::resources::roots_for(home.map(Path::to_path_buf), cwd);
@@ -151,9 +161,20 @@ pub(crate) async fn load_with_mcp(
     let (project_settings, project_warnings) = crate::settings::load_project_settings(cwd);
     warnings.extend(project_warnings);
     warnings.extend(crate::settings::project_settings_warning(cwd));
+    let mcp_defaults = match project_settings.project_mcp_defaults() {
+        Ok(defaults) => defaults,
+        Err(reason) => {
+            let path = crate::settings::project_settings_path(cwd);
+            warnings.push(format!(
+                "warning: ignoring mcp in {}: {reason}",
+                path.display()
+            ));
+            None
+        }
+    };
     let ((models, model_warnings), mcp) = tokio::join!(
         crate::models::build_catalog(registry, home, cwd, &home_settings),
-        load_mcp(workspace_execution),
+        load_mcp(workspace_execution, mcp_defaults),
     );
     warnings.extend(model_warnings);
     let (guard, guard_warnings) = BashGuard::from_config(home, cwd);

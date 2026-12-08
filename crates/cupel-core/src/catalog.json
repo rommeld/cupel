@@ -5544,6 +5544,242 @@
     }
   },
   {
+    "id": "grok-4.7",
+    "name": "Grok 4.7",
+    "api": "openai-responses",
+    "provider": "xai",
+    "baseUrl": "https://api.x.ai/v1",
+    "reasoning": true,
+    "thinkingLevelMap": {
+      "max": null,
+      "minimal": null,
+      "off": null
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "cost": {
+      "input": 2.0,
+      "output": 6.0,
+      "cachedRead": 0.5,
+      "cachedWrite": 0.0,
+      "tiers": [
+        {
+          "contextOver": 199999,
+          "input": 4.0,
+          "output": 12.0,
+          "cachedRead": 1.0,
+          "cachedWrite": 0.0
+        }
+      ]
+    },
+    "contextWindow": 199999,
+    "maxContextWindow": 500000,
+    "maxTokens": 500000,
+    "compat": {
+      "supportsDeveloperRole": false,
+      "supportsLongCacheRetention": false
+    }
+  },
+  {
+    "id": "grok-4.6",
+    "name": "Grok 4.6",
+    "api": "openai-responses",
+    "provider": "xai",
+    "baseUrl": "https://api.x.ai/v1",
+    "reasoning": true,
+    "thinkingLevelMap": {
+      "max": null,
+      "minimal": null,
+      "off": null
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "cost": {
+      "input": 2.0,
+      "output": 6.0,
+      "cachedRead": 0.5,
+      "cachedWrite": 0.0,
+      "tiers": [
+        {
+          "contextOver": 199999,
+          "input": 4.0,
+          "output": 12.0,
+          "cachedRead": 1.0,
+          "cachedWrite": 0.0
+        }
+      ]
+    },
+    "contextWindow": 199999,
+    "maxContextWindow": 500000,
+    "maxTokens": 500000,
+    "compat": {
+      "supportsDeveloperRole": false,
+      "supportsLongCacheRetention": false
+    }
+  },
+  {
+    "id": "grok-4.5",
+    "name": "Grok 4.5",
+    "api": "openai-responses",
+    "provider": "xai",
+    "baseUrl": "https://api.x.ai/v1",
+    "reasoning": true,
+    "thinkingLevelMap": {
+      "max": null,
+      "minimal": null,
+      "off": null,
+      "xhigh": null
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "cost": {
+      "input": 2.0,
+      "output": 6.0,
+      "cachedRead": 0.3,
+      "cachedWrite": 0.0,
+      "tiers": [
+        {
+          "contextOver": 199999,
+          "input": 4.0,
+          "output": 12.0,
+          "cachedRead": 0.6,
+          "cachedWrite": 0.0
+        }
+      ]
+    },
+    "contextWindow": 199999,
+    "maxContextWindow": 500000,
+    "maxTokens": 500000,
+    "compat": {
+      "supportsDeveloperRole": false,
+      "supportsLongCacheRetention": false
+    }
+  },
+  {
+    "id": "grok-4.3",
+    "name": "Grok 4.3",
+    "api": "openai-responses",
+    "provider": "xai",
+    "baseUrl": "https://api.x.ai/v1",
+    "reasoning": true,
+    "thinkingLevelMap": {
+      "high": null,
+      "max": null,
+      "minimal": null,
+      "off": "none",
+      "xhigh": null
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "cost": {
+      "input": 1.25,
+      "output": 2.5,
+      "cachedRead": 0.2,
+      "cachedWrite": 0.0,
+      "tiers": [
+        {
+          "contextOver": 199999,
+          "input": 2.5,
+          "output": 5.0,
+          "cachedRead": 0.4,
+          "cachedWrite": 0.0
+        }
+      ]
+    },
+    "contextWindow": 199999,
+    "maxContextWindow": 1000000,
+    "maxTokens": 30000,
+    "compat": {
+      "supportsDeveloperRole": false,
+      "supportsLongCacheRetention": false
+    }
+  },
+  {
+    "id": "grok-4.20-0309-reasoning",
+    "name": "Grok 4.20 (Reasoning)",
+    "api": "openai-responses",
+    "provider": "xai",
+    "baseUrl": "https://api.x.ai/v1",
+    "reasoning": true,
+    "thinkingLevelMap": {
+      "high": null,
+      "low": null,
+      "max": null,
+      "medium": null,
+      "minimal": null,
+      "off": null,
+      "xhigh": null
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "cost": {
+      "input": 1.25,
+      "output": 2.5,
+      "cachedRead": 0.2,
+      "cachedWrite": 0.0,
+      "tiers": [
+        {
+          "contextOver": 199999,
+          "input": 2.5,
+          "output": 5.0,
+          "cachedRead": 0.4,
+          "cachedWrite": 0.0
+        }
+      ]
+    },
+    "contextWindow": 199999,
+    "maxContextWindow": 1000000,
+    "maxTokens": 30000,
+    "compat": {
+      "supportsDeveloperRole": false,
+      "supportsLongCacheRetention": false
+    }
+  },
+  {
+    "id": "grok-4.20-0309-non-reasoning",
+    "name": "Grok 4.20 (Non-Reasoning)",
+    "api": "openai-responses",
+    "provider": "xai",
+    "baseUrl": "https://api.x.ai/v1",
+    "reasoning": false,
+    "input": [
+      "text",
+      "image"
+    ],
+    "cost": {
+      "input": 1.25,
+      "output": 2.5,
+      "cachedRead": 0.2,
+      "cachedWrite": 0.0,
+      "tiers": [
+        {
+          "contextOver": 199999,
+          "input": 2.5,
+          "output": 5.0,
+          "cachedRead": 0.4,
+          "cachedWrite": 0.0
+        }
+      ]
+    },
+    "contextWindow": 199999,
+    "maxContextWindow": 1000000,
+    "maxTokens": 30000,
+    "compat": {
+      "supportsDeveloperRole": false,
+      "supportsLongCacheRetention": false
+    }
+  },
+  {
     "id": "codex/gpt-6.1-sol",
     "name": "GPT-6.1 Sol",
     "api": "openai-codex-responses",
