@@ -26,8 +26,26 @@ jobs:
           cargo install cargo-audit --version 0.22.2 --locked
           cargo audit
 
+  lint:
+    name: Clippy (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Reject unwrap in production targets
+        run: cargo clippy --workspace --lib --bins --locked -- -D clippy::unwrap_used
+
   test:
-    name: Clippy, tests, and integration (${{ matrix.os }})
+    name: Tests and integration (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -40,10 +58,6 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Run Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Reject unwrap in production targets
-        run: cargo clippy --workspace --lib --bins --locked -- -D clippy::unwrap_used
       - name: Run workspace tests
         run: cargo test --workspace --locked
       - name: Build the workspace
@@ -55,8 +69,6 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.13'
-      - name: Test release scripts and installers
-        run: python3 -m unittest discover -s packaging -p '${{ runner.os == 'macOS' && 'test_release.py' || 'test_*.py' }}' -v
       - name: Test MCP code mode with the pinned worker
         shell: bash
         run: |
@@ -71,3 +83,52 @@ jobs:
           log="$RUNNER_TEMP/mcp-test.log"
           cargo test --locked -p cupel-coding-agent --lib mcp::tests:: -- --ignored --format pretty --color never | tee "$log"
           grep -Fxq 'test mcp::tests::code_mode_joins_dependent_reads_and_only_returns_the_selection ... ok' "$log"
+
+  packaging:
+    name: Packaging tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            pattern: 'test_*.py'
+          - os: macos-latest
+            pattern: 'test_release.py'
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+      - name: Test release scripts and installers
+        run: python3 -m unittest discover -s packaging -p '${{ matrix.pattern }}' -v
+
+  conclusion:
+    name: CI passed
+    needs: [audit, lint, test, packaging]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require all checks to succeed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: jq -e 'all(.[]; .result == "success")' <<< "$RESULTS"
+
+  # Keep the existing required contexts until the main ruleset requires Check PR / CI passed instead.
+  legacy_test_checks:
+    name: Clippy, tests, and integration (${{ matrix.os }})
+    needs: [lint, test, packaging]
+    if: ${{ !cancelled() && github.event.action != 'closed' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require lint, tests, and packaging to succeed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: jq -e 'all(.[]; .result == "success")' <<< "$RESULTS"
