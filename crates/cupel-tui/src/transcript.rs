@@ -93,6 +93,7 @@ pub enum Cell {
 pub struct ToolOutcome {
     pub text: String,
     pub is_error: bool,
+    pub failure_reason: Option<String>,
     pub diff: Option<String>,
     pub skill: Option<String>,
     pub took: Option<Duration>,
@@ -907,7 +908,12 @@ fn cell_lines(cell: &Cell, width: usize, theme: &Theme) -> Vec<Line<'static>> {
             out.extend(crate::markdown::render(text, width, theme.assistant, theme));
         }
         Cell::Answer { text } => {
-            out.push(Line::from(Span::styled("Answer", theme.answer_label)));
+            let label = if width >= 16 {
+                " Answer / Cupel "
+            } else {
+                "Answer"
+            };
+            out.push(plain_header(label, width, theme.answer_label));
             out.extend(crate::markdown::render(text, width, theme.answer, theme));
         }
         Cell::Thinking { text, collapsed } => {
@@ -1064,11 +1070,40 @@ fn tool_lines(cell: &Cell, width: usize, theme: &Theme) -> Vec<Line<'static>> {
         out.push(plain_header(skill, width, theme.reasoning_header));
     }
     let has_diff = matches!(result, Some(ToolOutcome { diff: Some(_), .. }));
-    if *display == ToolDisplay::Collapsed && !has_diff {
-        out.push(plain_header(call, width, theme.tool_header));
+    let collapsed = *display == ToolDisplay::Collapsed && !has_diff;
+    let header_start = out.len();
+    let gutter = if width >= 4 { 2 } else { 0 };
+    let body_width = width - gutter;
+    let reason = result
+        .as_ref()
+        .and_then(|r| r.failure_reason.as_deref())
+        .and_then(|reason| failure_suffix(reason, body_width, theme));
+    let call_width = body_width - reason.as_ref().map_or(0, Line::width);
+    if collapsed {
+        out.push(plain_header(call, call_width, theme.tool_header));
+    } else {
+        push_wrapped(&mut out, call, call_width, theme.tool_header);
+    }
+    if let Some(reason) = reason
+        && let Some(first) = out.get_mut(header_start)
+    {
+        first.spans.extend(reason.spans);
+    }
+    if gutter > 0 {
+        let (mark, accent) = match result {
+            Some(outcome) if outcome.is_error => ("× ", theme.error),
+            Some(_) => ("✓ ", theme.diff_add),
+            None if started_at.is_some() => ("◌ ", theme.notice),
+            None => ("· ", theme.chrome),
+        };
+        for (index, line) in out[header_start..].iter_mut().enumerate() {
+            let prefix = if index == 0 { mark } else { "  " };
+            line.spans.insert(0, Span::styled(prefix, accent));
+        }
+    }
+    if collapsed {
         return out;
     }
-    push_wrapped(&mut out, call, width, theme.tool_header);
     match result {
         None => {
             if let Some(live) = live {
@@ -1143,6 +1178,24 @@ fn tool_lines(cell: &Cell, width: usize, theme: &Theme) -> Vec<Line<'static>> {
     out
 }
 
+/// Leave at least half the row for the call. Mark a clipped reason explicitly:
+/// a truncated exit code must not look like a different exit code.
+fn failure_suffix(reason: &str, width: usize, theme: &Theme) -> Option<Line<'static>> {
+    let reason = sanitize(reason);
+    let reason = reason.lines().next()?.trim();
+    let budget = (width / 2).saturating_sub(3).min(48);
+    if reason.is_empty() || budget < 2 {
+        return None;
+    }
+    let clipped = Line::raw(reason).width() > budget;
+    let mut suffix = plain_header(reason, budget - usize::from(clipped), theme.error);
+    suffix.spans.insert(0, Span::styled(" · ", theme.chrome));
+    if clipped {
+        suffix.spans.push(Span::styled("…", theme.error));
+    }
+    Some(suffix)
+}
+
 /// Keep a header on one row. Sanitize before taking the first line (OSC can span rows).
 fn plain_header(text: &str, width: usize, style: Style) -> Line<'static> {
     let text = sanitize(text);
@@ -1185,12 +1238,13 @@ fn push_diff(out: &mut Vec<Line<'static>>, diff: &str, width: usize, theme: &The
     }
 }
 
-/// Wrap tool details before adding a two-space indent to every physical row.
+/// Tie every physical output row to its call without spending another line.
 fn push_tool_detail(out: &mut Vec<Line<'static>>, text: &str, width: usize, style: Style) {
     let text = sanitize(text);
+    let rail = if width >= 4 { "│ " } else { "" };
     for logical in text.split('\n') {
-        for chunk in wrap_line(logical, width.saturating_sub(2)) {
-            out.push(Line::from(Span::styled(format!("  {chunk}"), style)));
+        for chunk in wrap_line(logical, width - rail.chars().count()) {
+            out.push(Line::from(Span::styled(format!("{rail}{chunk}"), style)));
         }
     }
 }
@@ -1384,18 +1438,20 @@ mod tests {
         let prose = &rendered.lines[1];
         assert_eq!(
             line_text(prose).trim_end(),
-            " >> plain **bold** and *italic* with `code`"
+            " >> plain **bold** and *italic* with code"
         );
         assert_eq!(
             prose.spans[0].content, " >> ",
             "the marker has one column of left padding"
         );
-        assert!(
-            prose
-                .spans
-                .iter()
-                .all(|span| prose.style.patch(span.style) == CUPEL.task)
-        );
+        for span in &prose.spans {
+            let expected = if span.content == "code" {
+                CUPEL.task.patch(CUPEL.md_code)
+            } else {
+                CUPEL.task
+            };
+            assert_eq!(prose.style.patch(span.style), expected);
+        }
         let fenced = &rendered.lines[2];
         assert_eq!(line_text(fenced).trim(), "fn main() {}");
         let code = fenced
@@ -1419,7 +1475,7 @@ mod tests {
             "    let x = 1;\n    let y = 2;\n```",
             "````rust\n    let x = 1;\n```",
             "```rust\n    let x = 1;\n```not a closer",
-            "# Task\nKeep **this** and `that`\n- item",
+            "# Task\nKeep **this** and `unclosed\n- item",
         ] {
             let transcript = Transcript {
                 cells: vec![Cell::User {
@@ -1670,6 +1726,7 @@ mod tests {
             ToolOutcome {
                 text: "hit".into(),
                 is_error: false,
+                failure_reason: None,
                 diff: None,
                 skill: None,
                 took: None,
@@ -1700,6 +1757,7 @@ mod tests {
                     .collect::<Vec<_>>()
                     .join("\n"),
                 is_error: false,
+                failure_reason: None,
                 diff: None,
                 skill: None,
                 took: None,
@@ -1713,10 +1771,10 @@ mod tests {
             .iter()
             .map(line_text)
             .collect();
-        assert_eq!(texts[0], "$ cargo test");
-        assert_eq!(texts[1], "  ... (4 earlier lines, click to expand)");
-        assert_eq!(texts[2], "  line 5");
-        assert_eq!(texts.last().unwrap(), "  line 10");
+        assert_eq!(texts[0], "✓ $ cargo test");
+        assert_eq!(texts[1], "│ ... (4 earlier lines, click to expand)");
+        assert_eq!(texts[2], "│ line 5");
+        assert_eq!(texts.last().unwrap(), "│ line 10");
 
         let mut read = bash_cell(ToolDisplay::Preview);
         if let Cell::Tool { name, .. } = &mut read {
@@ -1726,13 +1784,13 @@ mod tests {
             .iter()
             .map(line_text)
             .collect();
-        assert_eq!(texts[1], "  line 1");
-        assert_eq!(texts[6], "  line 6");
-        assert_eq!(texts[7], "  ... (4 more lines, click to expand)");
+        assert_eq!(texts[1], "│ line 1");
+        assert_eq!(texts[6], "│ line 6");
+        assert_eq!(texts[7], "│ ... (4 more lines, click to expand)");
     }
 
     #[test]
-    fn tool_details_keep_two_space_indentation_on_every_wrapped_line() {
+    fn tool_details_keep_the_output_rail_on_every_wrapped_line() {
         for display in [ToolDisplay::Preview, ToolDisplay::Full] {
             for output in [
                 "ok",
@@ -1744,6 +1802,7 @@ mod tests {
                         Some(ToolOutcome {
                             text: output.into(),
                             is_error: false,
+                            failure_reason: None,
                             diff: None,
                             skill: None,
                             took: Some(Duration::from_secs(1)),
@@ -1755,12 +1814,14 @@ mod tests {
                         Some(ToolOutcome {
                             text: String::new(),
                             is_error: false,
+                            failure_reason: None,
                             diff: Some(format!("+1 {output}")),
                             skill: None,
                             took: None,
                         }),
                     ),
                 ] {
+                    let mark = if result.is_some() { '✓' } else { '◌' };
                     let cell = Cell::Tool {
                         id: "1".into(),
                         name: "bash".into(),
@@ -1773,9 +1834,9 @@ mod tests {
                     for width in [10, 60] {
                         let lines = tool_lines(&cell, width, &CUPEL);
                         let texts: Vec<String> = lines.iter().map(line_text).collect();
-                        assert_eq!(texts[0], "$ true");
+                        assert_eq!(texts[0], format!("{mark} $ true"));
                         assert!(
-                            texts[1..].iter().all(|text| text.starts_with("  ")),
+                            texts[1..].iter().all(|text| text.starts_with("│ ")),
                             "{display:?} at {width}: {texts:?}"
                         );
                         assert!(
@@ -1783,7 +1844,7 @@ mod tests {
                             "{display:?} at {width}: {texts:?}"
                         );
                         if output == "ok" {
-                            assert!(texts[1] == "  ok" || texts[1] == "  +1 ok", "{texts:?}");
+                            assert!(texts[1] == "│ ok" || texts[1] == "│ +1 ok", "{texts:?}");
                         }
                     }
                 }
@@ -1806,15 +1867,16 @@ mod tests {
             .iter()
             .map(line_text)
             .collect();
-        assert_eq!(texts[1], "  b", "the snapshot's tail, six lines");
-        assert_eq!(texts[6], "  g");
-        assert!(texts[7].starts_with("  ... running "), "{texts:?}");
+        assert_eq!(texts[1], "│ b", "the snapshot's tail, six lines");
+        assert_eq!(texts[6], "│ g");
+        assert!(texts[7].starts_with("│ ... running "), "{texts:?}");
 
         t.attach_tool_result(
             "1",
             ToolOutcome {
                 text: "g".into(),
                 is_error: false,
+                failure_reason: None,
                 diff: None,
                 skill: None,
                 took: None,
@@ -1824,7 +1886,7 @@ mod tests {
             .iter()
             .map(line_text)
             .collect();
-        assert_eq!(texts, vec!["$ cargo test", "  g", "  took 0.0s"]);
+        assert_eq!(texts, vec!["✓ $ cargo test", "│ g", "│ took 0.0s"]);
         assert!(matches!(&t.cells[0], Cell::Tool { live: None, .. }));
     }
 
@@ -1885,6 +1947,7 @@ mod tests {
             result: Some(ToolOutcome {
                 text: "Success. Updated the following files:\nM a.rs".into(),
                 is_error: false,
+                failure_reason: None,
                 diff: Some(" 1 fn main() {\n-2     old();\n+2     new();\n 3 }".into()),
                 skill: None,
                 took: None,
@@ -1892,11 +1955,11 @@ mod tests {
         };
         let lines = tool_lines(&cell, 40, &CUPEL);
         let texts: Vec<String> = lines.iter().map(line_text).collect();
-        assert_eq!(texts[0], "{}");
-        assert_eq!(texts[1], "   1 fn main() {");
-        assert_eq!(texts[2], "  -2     old();");
-        assert_eq!(texts[3], "  +2     new();");
-        assert_eq!(texts[4], "   3 }");
+        assert_eq!(texts[0], "✓ {}");
+        assert_eq!(texts[1], "│  1 fn main() {");
+        assert_eq!(texts[2], "│ -2     old();");
+        assert_eq!(texts[3], "│ +2     new();");
+        assert_eq!(texts[4], "│  3 }");
         assert_eq!(lines[1].spans[0].style, CUPEL.diff_ctx);
         assert_eq!(lines[2].spans[0].style, CUPEL.diff_del);
         assert_eq!(lines[3].spans[0].style, CUPEL.diff_add);
@@ -1933,22 +1996,24 @@ mod tests {
         if let Cell::Tool { call, .. } = &mut cell {
             *call = "\x1b]52;c;hidden\npayload\x07日本語 long command\nsecond line".into();
         }
-        for (width, expected) in [(0, ""), (1, ""), (4, "日本"), (7, "日本語 ")] {
+        for (width, expected) in [(0, ""), (1, ""), (4, "✓ 日"), (7, "✓ 日本")] {
             let lines = tool_lines(&cell, width, &CUPEL);
             assert_eq!(lines.len(), 1);
             assert_eq!(line_text(&lines[0]), expected);
-            assert_eq!(lines[0].spans[0].style, CUPEL.tool_header);
+            assert_eq!(lines[0].spans.last().unwrap().style, CUPEL.tool_header);
         }
         for result in [
             None,
             Some(ToolOutcome {
                 text: "failure output".into(),
                 is_error: true,
+                failure_reason: None,
                 diff: None,
                 skill: None,
                 took: Some(Duration::from_secs(1)),
             }),
         ] {
+            let mark = if result.is_some() { '×' } else { '◌' };
             if let Cell::Tool {
                 result: outcome,
                 live,
@@ -1962,7 +2027,21 @@ mod tests {
             }
             let lines = tool_lines(&cell, 80, &CUPEL);
             assert_eq!(lines.len(), 1);
-            assert_eq!(line_text(&lines[0]), "日本語 long command");
+            assert_eq!(line_text(&lines[0]), format!("{mark} 日本語 long command"));
+        }
+        if let Cell::Tool {
+            result: Some(outcome),
+            ..
+        } = &mut cell
+        {
+            outcome.failure_reason = Some("\x1b]52;c;hidden\npayload\x07exit 101".into());
+        }
+        for (width, suffix) in [(22, " · exit 1…"), (80, " · exit 101")] {
+            let lines = tool_lines(&cell, width, &CUPEL);
+            assert_safe(&lines);
+            assert_eq!(lines.len(), 1);
+            assert!(lines[0].width() <= width);
+            assert!(line_text(&lines[0]).ends_with(suffix));
         }
     }
 
@@ -1983,7 +2062,7 @@ mod tests {
             9,
             "header + seven live rows + running indicator"
         );
-        assert_eq!(line_text(&lines[1]), "  a");
+        assert_eq!(line_text(&lines[1]), "│ a");
         t.toggle_tool(0);
         assert!(matches!(
             t.cells[0],
@@ -2089,8 +2168,8 @@ mod tests {
                 "▾ Reasoning",
                 "  let me look",
                 "",
-                "{}",
-                "  ...",
+                "· {}",
+                "│ ...",
                 "",
                 "found it"
             ]
@@ -2163,6 +2242,7 @@ mod tests {
                     result: Some(ToolOutcome {
                         text: raw.into(),
                         is_error: false,
+                        failure_reason: None,
                         diff: None,
                         skill: None,
                         took: None,
@@ -2171,9 +2251,9 @@ mod tests {
                 let lines = tool_lines(&cell, 80, &CUPEL);
                 assert_safe(&lines);
                 let texts: Vec<String> = lines.iter().map(line_text).collect();
-                assert_eq!(texts[0], "read    Makefile");
-                assert_eq!(texts[1], "      go build ./...");
-                assert_eq!(texts[2], "  red");
+                assert_eq!(texts[0], "✓ read    Makefile");
+                assert_eq!(texts[1], "│     go build ./...");
+                assert_eq!(texts[2], "│ red");
                 assert!(
                     matches!(&cell, Cell::Tool { result: Some(outcome), .. } if outcome.text == raw)
                 );
@@ -2228,7 +2308,7 @@ mod tests {
         t.attach_tool_progress("1", raw.into());
         let lines = tool_lines(&t.cells[0], 80, &CUPEL);
         assert_safe(&lines);
-        assert_eq!(line_text(&lines[1]), "      visible");
+        assert_eq!(line_text(&lines[1]), "│     visible");
         assert!(
             !lines
                 .iter()
@@ -2242,6 +2322,7 @@ mod tests {
             ToolOutcome {
                 text: raw.into(),
                 is_error: true,
+                failure_reason: None,
                 diff: None,
                 skill: None,
                 took: None,
@@ -2249,7 +2330,7 @@ mod tests {
         );
         let lines = tool_lines(&t.cells[0], 80, &CUPEL);
         assert_safe(&lines);
-        assert_eq!(line_text(&lines[1]), "      visible");
+        assert_eq!(line_text(&lines[1]), "│     visible");
 
         let mut lines = Vec::new();
         push_diff(
@@ -2259,9 +2340,9 @@ mod tests {
             &CUPEL,
         );
         assert_safe(&lines);
-        assert_eq!(line_text(&lines[0]), "  +1  new");
+        assert_eq!(line_text(&lines[0]), "│ +1  new");
         assert_eq!(lines[0].spans[0].style, CUPEL.diff_add);
-        assert_eq!(line_text(&lines[1]), "  -2 old");
+        assert_eq!(line_text(&lines[1]), "│ -2 old");
         assert_eq!(lines[1].spans[0].style, CUPEL.diff_del);
     }
 
@@ -2319,6 +2400,7 @@ mod tests {
         t.attach_tool_result("1", ToolOutcome {
             text: "\tgo build ./...\n\x1b[31mred\x1b[0m\x1b]52;c;c3RvbGVu\x07\u{009d}52;c;c3RvbGVu\u{009c}".into(),
             is_error: false,
+            failure_reason: None,
             diff: None,
             skill: None,
             took: None,
@@ -2428,6 +2510,7 @@ mod tests {
             ToolOutcome {
                 text: "done\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7".into(),
                 is_error: false,
+                failure_reason: None,
                 diff: None,
                 skill: None,
                 took: None,

@@ -46,7 +46,7 @@ mod tests {
                     .any(|message| matches!(message, Message::ToolResult(_)));
             let (reason, content) = match self.scenario.as_str() {
                 "error" => (StopReason::Error, Vec::new()),
-                "done" | "question" if !question => (
+                "done" | "question" | "editor" if !question => (
                     StopReason::Stop,
                     vec![AssistantContent::Text(TextContent::plain("finished"))],
                 ),
@@ -183,6 +183,15 @@ mod tests {
             "tests::tui_status_question_resumes_and_done_survives_exit",
             "tui",
             "question",
+        );
+    }
+
+    #[test]
+    fn editor_returns_the_draft_to_the_composer() {
+        check_status(
+            "tests::editor_returns_the_draft_to_the_composer",
+            "tui",
+            "editor",
         );
     }
 

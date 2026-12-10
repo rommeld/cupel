@@ -368,7 +368,10 @@ async fn usage_scrollbar_is_hidden_when_all_rows_fit() {
     finish_loading(&mut app).await;
     let screen = draw(&mut app, 120, 30);
     assert!(app.usage_popup.as_ref().unwrap().scrollbar_area.is_empty());
-    assert!(!screen.contains('█'), "{screen}");
+    let mut popup_rows = screen
+        .lines()
+        .filter(|row| row.trim_start().starts_with('│'));
+    assert!(!popup_rows.any(|row| row.contains('█')), "{screen}");
 }
 
 #[tokio::test]

@@ -25,7 +25,7 @@ use crate::transcript;
 
 enum RenderMode {
     Markdown,
-    FencedCodeOnly,
+    UserPrompt,
 }
 
 /// Render markdown into wrapped, styled lines for one transcript cell. `base` is the
@@ -37,7 +37,7 @@ pub fn render(text: &str, width: usize, base: Style, theme: &Theme) -> Vec<Line<
 }
 
 pub(crate) fn render_user_request(text: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
-    render_with_mode(text, width, theme.task, theme, RenderMode::FencedCodeOnly)
+    render_with_mode(text, width, theme.task, theme, RenderMode::UserPrompt)
 }
 
 fn render_with_mode(
@@ -76,8 +76,8 @@ fn render_with_mode(
             i += 1;
             continue;
         }
-        if matches!(mode, RenderMode::FencedCodeOnly) {
-            push_plain_line(&mut out, lines[i], width, base);
+        if matches!(mode, RenderMode::UserPrompt) {
+            push_prompt_line(&mut out, lines[i], width, theme);
             i += 1;
             continue;
         }
@@ -100,7 +100,7 @@ fn render_with_mode(
                     push_code_line(&mut out, line, width, theme);
                 }
             }
-            RenderMode::FencedCodeOnly => {
+            RenderMode::UserPrompt => {
                 for line in &lines[opening_index..] {
                     push_plain_line(&mut out, line, width, base);
                 }
@@ -116,6 +116,41 @@ fn render_with_mode(
 fn push_plain_line(out: &mut Vec<Line<'static>>, line: &str, width: usize, style: Style) {
     let chunks = transcript::wrap_line(line, width);
     out.extend(chunks.into_iter().map(|chunk| Line::styled(chunk, style)));
+}
+
+/// Submitted prose stays literal except for complete single-backtick code spans.
+fn push_prompt_line(out: &mut Vec<Line<'static>>, line: &str, width: usize, theme: &Theme) {
+    let mut segments = Vec::new();
+    let mut plain_start = 0;
+    let mut opener = None;
+    for (tick, _) in line.match_indices('`') {
+        let before = &line[..tick];
+        if before.ends_with('`') || line[tick + 1..].starts_with('`') {
+            continue;
+        }
+        if let Some(start) = opener.take() {
+            segments.push((line[plain_start..start].to_owned(), theme.task));
+            segments.push((
+                line[start + 1..tick].to_owned(),
+                theme.task.patch(theme.md_code),
+            ));
+            plain_start = tick + 1;
+        } else if before
+            .bytes()
+            .rev()
+            .take_while(|&b| b == b'\\')
+            .count()
+            .is_multiple_of(2)
+        {
+            opener = Some(tick);
+        }
+    }
+    if segments.is_empty() {
+        push_plain_line(out, line, width, theme.task);
+    } else {
+        segments.push((line[plain_start..].to_owned(), theme.task));
+        push_wrapped_spans(out, segments, width, None, 0);
+    }
 }
 
 /// Split a backtick fence into its length and optional trailing text.

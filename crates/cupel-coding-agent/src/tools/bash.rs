@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use cupel_agent::types::{AgentTool, AgentToolResult, ToolError, ToolUpdateFn};
+use cupel_agent::types::{AgentTool, AgentToolResult, ToolError, ToolFailure, ToolUpdateFn};
 
 use crate::jobs::Jobs;
 #[cfg(unix)]
@@ -688,21 +688,35 @@ async fn finish_output(
     if let Some(error) = cleanup_error {
         text = append_status(&text, &format!("[Job cleanup was incomplete: {error}]"));
     }
+    let failure = |reason: String, status: &str| {
+        ToolFailure {
+            reason,
+            message: append_status(&text, status),
+        }
+        .into()
+    };
     match outcome {
-        RunOutcome::Aborted => Err(append_status(&text, "Command aborted").into()),
-        RunOutcome::TimedOut => Err(append_status(
-            &text,
+        RunOutcome::Aborted => Err(failure("aborted".into(), "Command aborted")),
+        RunOutcome::TimedOut => Err(failure(
+            "timed out".into(),
             &format!(
                 "Command timed out after {} seconds",
                 timeout_seconds.unwrap_or(0.0)
             ),
-        )
-        .into()),
+        )),
         #[cfg(unix)]
-        RunOutcome::Failed => Err(append_status(&text, "Failed to supervise shell").into()),
+        RunOutcome::Failed => Err(failure(
+            "shell supervision failed".into(),
+            "Failed to supervise shell",
+        )),
         RunOutcome::Exited(code) if code != Some(0) => {
             let code_text = code.map_or_else(|| "killed by signal".to_string(), |c| c.to_string());
-            Err(append_status(&text, &format!("Command exited with code {code_text}")).into())
+            let reason =
+                code.map_or_else(|| "killed by signal".into(), |code| format!("exit {code}"));
+            Err(failure(
+                reason,
+                &format!("Command exited with code {code_text}"),
+            ))
         }
         _ => Ok(AgentToolResult {
             content: vec![cupel_core::types::ToolResultContent::Text(

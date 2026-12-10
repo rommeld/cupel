@@ -85,6 +85,10 @@ impl InputState {
         self.buffer.is_empty()
     }
 
+    pub(crate) fn is_browsing_history(&self) -> bool {
+        self.history_index.is_some()
+    }
+
     /// Cursor position as a character index (see module doc for why chars).
     #[must_use]
     pub fn cursor(&self) -> usize {
@@ -135,6 +139,7 @@ impl InputState {
         self.cursor -= 1;
         let at = self.byte_index(self.cursor);
         self.buffer.remove(at);
+        self.history_index = None;
     }
 
     /// Delete, remove the char at the cursor.
@@ -145,20 +150,24 @@ impl InputState {
         }
         let at = self.byte_index(self.cursor);
         self.buffer.remove(at);
+        self.history_index = None;
     }
 
     pub fn move_left(&mut self) {
+        self.history_index = None;
         self.cursor = self.cursor.saturating_sub(1);
         self.preferred_column = None;
     }
 
     pub fn move_right(&mut self) {
+        self.history_index = None;
         self.cursor = (self.cursor + 1).min(self.buffer.chars().count());
         self.preferred_column = None;
     }
 
     /// Jump over whitespace and then the preceding whitespace-delimited word.
     pub fn move_word_left(&mut self) {
+        self.history_index = None;
         let before = &self.buffer[..self.byte_index(self.cursor)];
         let mut chars = before.chars().rev().peekable();
         while chars.peek().is_some_and(|c| c.is_whitespace()) {
@@ -174,6 +183,7 @@ impl InputState {
 
     /// Jump over the current word and following whitespace to the next word.
     pub fn move_word_right(&mut self) {
+        self.history_index = None;
         let after = &self.buffer[self.byte_index(self.cursor)..];
         let mut chars = after.chars().peekable();
         while chars.peek().is_some_and(|c| !c.is_whitespace()) {
@@ -203,12 +213,14 @@ impl InputState {
 
     /// Place the cursor at a visual row and display column within the input.
     pub fn move_to_position(&mut self, row: usize, column: usize, width: usize) {
+        self.history_index = None;
         self.cursor = InputLayout::new(&self.buffer, width).cursor_at(row, column);
         self.preferred_column = None;
     }
 
     /// Home, start of the current line (not the whole buffer).
     pub fn move_home(&mut self) {
+        self.history_index = None;
         self.preferred_column = None;
         while self.cursor > 0 && self.buffer.chars().nth(self.cursor - 1) != Some('\n') {
             self.cursor -= 1;
@@ -217,6 +229,7 @@ impl InputState {
 
     /// End, end of the current line.
     pub fn move_end(&mut self) {
+        self.history_index = None;
         self.preferred_column = None;
         let total = self.buffer.chars().count();
         while self.cursor < total && self.buffer.chars().nth(self.cursor) != Some('\n') {

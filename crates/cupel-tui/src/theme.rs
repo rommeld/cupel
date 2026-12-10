@@ -96,6 +96,9 @@ impl core::fmt::Display for Appearance {
 }
 
 const NEON_GREEN: Color = Color::Rgb(0x39, 0xff, 0x14);
+const CUPEL_ANSWER: Style = Style::new()
+    .fg(Color::Rgb(0xff, 0xbc, 0x85))
+    .bg(Color::Rgb(0x30, 0x21, 0x25));
 
 /// Cupel's own look: terminal colors, gray surfaces, and a neon reasoning accent.
 pub const CUPEL: Theme = Theme {
@@ -108,8 +111,8 @@ pub const CUPEL: Theme = Theme {
     task: Style::new().fg(Color::White).bg(Color::Indexed(235)),
     question: Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
     assistant: Style::new(),
-    answer: Style::new(),
-    answer_label: Style::new().fg(Color::Magenta).add_modifier(Modifier::BOLD),
+    answer: CUPEL_ANSWER,
+    answer_label: CUPEL_ANSWER.add_modifier(Modifier::BOLD),
     // Give neon text a dark surface even on light terminal backgrounds.
     reasoning_header: Style::new()
         .fg(NEON_GREEN)
@@ -208,6 +211,7 @@ impl Theme {
             link,
         } = palette;
         let popup_accent = readable_on(readable_on(cyan, raised), bg);
+        let answer = Style::new().fg(readable_on(magenta, bg));
         Self {
             id: Cow::Borrowed(id),
             name: Cow::Borrowed(name),
@@ -217,10 +221,8 @@ impl Theme {
             task: Style::new().fg(fg).bg(surface),
             question: Style::new().fg(yellow).add_modifier(Modifier::BOLD),
             assistant: Style::new().fg(fg),
-            answer: Style::new().fg(fg),
-            answer_label: Style::new()
-                .fg(readable_on(magenta, bg))
-                .add_modifier(Modifier::BOLD),
+            answer,
+            answer_label: answer.add_modifier(Modifier::BOLD),
             reasoning_header: Style::new()
                 .fg(readable_on(green, bg))
                 .add_modifier(Modifier::BOLD),

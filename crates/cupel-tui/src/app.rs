@@ -41,6 +41,7 @@ use crate::plugins::{Action, Popup};
 use crate::text_selection::{Point, TextSelection};
 use crate::theme::Theme;
 use crate::transcript::{Cell, ToolDisplay, ToolOutcome, Transcript, TranscriptCache};
+use crate::transcript_search::TranscriptSearch;
 
 use crate::usage::UsagePopup;
 
@@ -68,6 +69,9 @@ pub struct App {
     pub usage_popup: Option<UsagePopup>,
     pub run_events: Option<AgentEventStream>,
     pub scroll_from_bottom: usize,
+    pub search: Option<TranscriptSearch>,
+    /// Hit target of the last rendered jump-to-latest indicator.
+    pub more_area: Rect,
     pub last_transcript_height: u16,
     pub last_total_lines: usize,
     pub transcript_anchor: Option<TranscriptAnchor>,
@@ -78,6 +82,7 @@ pub struct App {
     pub steering: Vec<String>,
     pub mouse_captured: bool,
     pub mouse_toggle_requested: bool,
+    pub edit_draft_requested: bool,
     pub session_keys: std::collections::HashMap<String, String>,
     pub pending_reload: Option<ReloadTarget>,
     pub login: Option<login::LoginFlow>,
@@ -383,6 +388,8 @@ impl App {
             usage_popup: None,
             run_events: None,
             scroll_from_bottom: 0,
+            search: None,
+            more_area: Rect::ZERO,
             last_transcript_height: 0,
             last_total_lines: 0,
             transcript_anchor: None,
@@ -399,6 +406,7 @@ impl App {
             steering: Vec::new(),
             mouse_captured: true,
             mouse_toggle_requested: false,
+            edit_draft_requested: false,
             session_keys: std::collections::HashMap::new(),
             pending_reload: None,
             login: None,
@@ -497,6 +505,17 @@ impl App {
 
     pub(crate) fn plugin_popup(&self) -> Option<&Popup> {
         self.plugin_popup.as_ref()
+    }
+
+    /// Modal views handle events before the prompt and show their own controls.
+    pub(crate) fn prompt_keys_active(&self) -> bool {
+        self.usage_popup.is_none()
+            && self.plugin_popup.is_none()
+            && self.plugin_account.is_none()
+            && !self
+                .question
+                .as_ref()
+                .is_some_and(|open| open.pending.is_mutation_approval())
     }
 
     pub(crate) fn plugin_account_prompt(&self) -> Option<String> {
@@ -667,6 +686,7 @@ impl App {
         self.should_quit
             || self.pending_copy.is_some()
             || self.mouse_toggle_requested
+            || self.edit_draft_requested
             || self.pending_reload.is_some()
             || self.update_requested
             || self.pending_theme.is_some()
@@ -887,6 +907,9 @@ impl App {
                 return;
             }
         }
+        if self.handle_transcript_navigation(&event) {
+            return;
+        }
         match event {
             // Windows terminals report key releases too, only act on press.
             Event::Key(key) if key.kind == KeyEventKind::Press => {
@@ -962,6 +985,52 @@ impl App {
         }
     }
 
+    fn handle_transcript_navigation(&mut self, event: &Event) -> bool {
+        match event {
+            Event::Key(key) if key.kind == KeyEventKind::Press => match (key.code, key.modifiers) {
+                (KeyCode::Char('f'), KeyModifiers::CONTROL) => {
+                    self.cancel_mouse_drag();
+                    self.search.get_or_insert_with(TranscriptSearch::default);
+                    return true;
+                }
+                (KeyCode::End, KeyModifiers::CONTROL) => {
+                    self.follow_latest();
+                    return true;
+                }
+                (KeyCode::Esc, _) if self.search.is_some() => {
+                    self.search = None;
+                    return true;
+                }
+                (KeyCode::Char('c' | 'd' | 'y'), KeyModifiers::CONTROL) => return false,
+                _ => {}
+            },
+            Event::Mouse(mouse)
+                if self.mouse_captured
+                    && mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                    && self
+                        .more_area
+                        .contains(Position::new(mouse.column, mouse.row)) =>
+            {
+                self.follow_latest();
+                return true;
+            }
+            _ => {}
+        }
+        if let Some(search) = &mut self.search {
+            search.on_event(event, &self.last_transcript_lines);
+            return true;
+        }
+        false
+    }
+
+    fn follow_latest(&mut self) {
+        self.search = None;
+        self.transcript_anchor = None;
+        self.scroll_from_bottom = 0;
+        self.more_area = Rect::ZERO;
+        self.cancel_mouse_drag();
+    }
+
     fn on_key(&mut self, key: KeyEvent, double_esc: bool) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -986,7 +1055,7 @@ impl App {
         // typo'd `/model xyz` un submittable.
         // A fully typed `/hot-reload` runs on Enter. Tab or a space still
         // opens the opening-prompt suggestions for an explicit resume.
-        let bare_reload = key.code == KeyCode::Enter && self.input.text() == "/hot-reload";
+        let bare_reload = key.code == KeyCode::Enter && self.bare_hot_reload();
         if self.autocomplete.visible().is_some() && !bare_reload {
             match (key.code, ctrl, alt) {
                 // Esc closes the popup it does not abort the run. A second
@@ -1086,6 +1155,15 @@ impl App {
             // * the latest answer, so the everyday "grab the result"
             // gesture needs no mouse at all.
             (KeyCode::Char('o'), true, _) => self.copy_selected(),
+            (KeyCode::Char('g'), true, false) => {
+                if self.recorder.has_active_remote_skill()
+                    || cupel_coding_agent::workspace_execution::WorkspaceExecution::requested()
+                {
+                    self.notice("external editor unavailable in a restricted session; use the inline composer");
+                } else {
+                    self.edit_draft_requested = true;
+                }
+            }
             (KeyCode::Char('r'), true, _) => {
                 self.anchor_transcript(self.last_top_line);
                 self.transcript.toggle_all_reasoning();
@@ -1144,13 +1222,22 @@ impl App {
                     self.notice("no queued messages to restore");
                 }
             }
-            (KeyCode::Up, false, false) if key.modifiers.is_empty() => {
-                self.input.history_prev();
-                self.autocomplete.close();
-            }
-            (KeyCode::Down, false, false) if key.modifiers.is_empty() => {
-                self.input.history_next();
-                self.autocomplete.close();
+            (KeyCode::Up | KeyCode::Down, false, false) if key.modifiers.is_empty() => {
+                let up = key.code == KeyCode::Up;
+                if self.input.is_empty() || self.input.is_browsing_history() {
+                    if up {
+                        self.input.history_prev();
+                    } else {
+                        self.input.history_next();
+                    }
+                    self.autocomplete.close();
+                } else {
+                    self.input.move_vertical(
+                        if up { -1 } else { 1 },
+                        usize::from(self.last_input_inner.width),
+                    );
+                    self.refresh_autocomplete_if_open();
+                }
             }
             (KeyCode::Char(c), false, false) => {
                 self.input.insert(c);
@@ -1158,6 +1245,10 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    pub(crate) fn bare_hot_reload(&self) -> bool {
+        self.input.text() == "/hot-reload"
     }
 
     /// Edits (typing, deleting, pasting) re evaluate the popup and may open
@@ -2135,11 +2226,10 @@ impl App {
 
     /// Drop the rendered conversation and its hit-test state, not the session history.
     fn clear_output(&mut self) {
+        self.follow_latest();
         self.transcript.clear();
         self.transcript_cache.clear();
         self.thinking_cells.clear();
-        self.scroll_from_bottom = 0;
-        self.transcript_anchor = None;
         self.selected_cell = None;
         self.text_selection = None;
         self.last_transcript_lines.clear();
@@ -2179,10 +2269,15 @@ impl App {
                     "  Shift+Enter  - insert a newline".to_string(),
                     "  Ctrl+Enter   - steer the running agent (or send when idle)".to_string(),
                     "  Ctrl+J       - alternative steering binding".to_string(),
+                    "  Ctrl+G       - edit the draft in $VISUAL or $EDITOR without sending"
+                        .to_string(),
+                    "  Ctrl+F       - search the transcript; Enter next, Up previous, Esc close"
+                        .to_string(),
+                    "  Ctrl+End     - jump to the latest output (or click ↓ more)".to_string(),
                     "  Esc twice    - clear the unsent prompt when idle (within 500 ms)"
                         .to_string(),
                     "  Ctrl/Alt+Left/Right - jump by word".to_string(),
-                    "  Up/Down      - browse prompt history (select in popups/questions)"
+                    "  Up/Down      - move by line; browse history from an empty editor"
                         .to_string(),
                     "  Click input  - place the cursor (outside selection mode)".to_string(),
                     "  Modified Enter keys require a terminal with keyboard enhancement support."
@@ -2516,7 +2611,9 @@ impl App {
             mutation_review: MutationReview::default(),
         });
         // The question builds on what the agent just wrote, show the end.
-        self.scroll_from_bottom = 0;
+        if self.search.is_none() {
+            self.scroll_from_bottom = 0;
+        }
     }
 
     /// Await the next agent event, or park forever when no run is active.
@@ -2913,6 +3010,10 @@ fn tool_outcome(
     ToolOutcome {
         text,
         is_error,
+        failure_reason: details
+            .filter(|_| is_error)
+            .and_then(|d| d.get("failureReason")?.as_str())
+            .map(str::to_owned),
         diff,
         skill,
         took: None,
