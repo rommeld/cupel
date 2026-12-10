@@ -6,13 +6,49 @@ on:
       ref:
         type: string
         required: true
+    outputs:
+      changelog_only:
+        value: ${{ jobs.changes.outputs.changelog_only }}
 
 permissions:
   contents: read
 
 jobs:
+  changes:
+    name: Check changelog sync diff
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'automation/published-changelog' &&
+      github.event.pull_request.user.login == 'github-actions[bot]' &&
+      github.event.pull_request.author_association == 'NONE'
+    runs-on: ubuntu-latest
+    outputs:
+      changelog_only: ${{ steps.diff.outputs.changelog_only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check the merge against its first parent
+        id: diff
+        shell: bash
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          changelog_only=false
+          if parent=$(git rev-parse --verify --quiet HEAD^2) && [[ "$parent" == "$PR_HEAD" ]]; then
+            files=$(git diff --name-status --no-renames --ignore-submodules=none HEAD^1 HEAD --)
+            if [[ "$files" == $'M\tCHANGELOG.md' ]]; then
+              changelog_only=true
+            fi
+          fi
+          printf 'changelog_only=%s\n' "$changelog_only" >> "$GITHUB_OUTPUT"
+
   audit:
     name: Format and audit
+    needs: changes
+    if: ${{ !cancelled() && !failure() && needs.changes.outputs.changelog_only != 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -28,6 +64,8 @@ jobs:
 
   lint:
     name: Clippy (${{ matrix.os }})
+    needs: changes
+    if: ${{ !cancelled() && !failure() && needs.changes.outputs.changelog_only != 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -46,6 +84,8 @@ jobs:
 
   test:
     name: Tests and integration (${{ matrix.os }})
+    needs: changes
+    if: ${{ !cancelled() && !failure() && needs.changes.outputs.changelog_only != 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -97,6 +137,8 @@ jobs:
 
   packaging:
     name: Packaging tests (${{ matrix.os }})
+    needs: changes
+    if: ${{ !cancelled() && !failure() && needs.changes.outputs.changelog_only != 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -119,19 +161,25 @@ jobs:
 
   conclusion:
     name: CI passed
-    needs: [audit, lint, test, packaging]
+    needs: [changes, audit, lint, test, packaging]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
-      - name: Require all checks to succeed
+      - name: Require checks for the selected path
         env:
           RESULTS: ${{ toJSON(needs) }}
-        run: jq -e 'all(.[]; .result == "success")' <<< "$RESULTS"
+        run: |
+          jq -e '
+            .changes as $changes |
+            ($changes.result == "success" or $changes.result == "skipped")
+            and (del(.changes) | all(.[]; .result ==
+              (if $changes.outputs.changelog_only == "true" then "skipped" else "success" end)))
+          ' <<< "$RESULTS"
 
   # Keep the existing required contexts until the main ruleset requires Check PR / CI passed instead.
   legacy_test_checks:
     name: Clippy, tests, and integration (${{ matrix.os }})
-    needs: [lint, test, packaging]
+    needs: conclusion
     if: ${{ !cancelled() && github.event.action != 'closed' }}
     strategy:
       fail-fast: false
@@ -139,7 +187,7 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     runs-on: ubuntu-latest
     steps:
-      - name: Require lint, tests, and packaging to succeed
+      - name: Require CI to pass
         env:
-          RESULTS: ${{ toJSON(needs) }}
-        run: jq -e 'all(.[]; .result == "success")' <<< "$RESULTS"
+          RESULT: ${{ needs.conclusion.result }}
+        run: test "$RESULT" = success

@@ -35,7 +35,9 @@ After publication, the **Sync release changelog** workflow opens or updates a
 changelog-only PR against `main`. It uses the published version and its UTC
 publication date. Notes that are not in the release stay under `Unreleased`.
 Approve the PR's workflow runs if GitHub requires it, then merge after the
-required checks pass. The sync does not change `Cargo.toml` or `Cargo.lock`
+required checks pass. CI checks the merge diff before and after the merge.
+If the bot's sync modifies only `CHANGELOG.md`, CI skips the full checks and
+the release builds. The sync does not change `Cargo.toml` or `Cargo.lock`
 on `main` and does not request another release.
 
 To sync a release that already exists, run **Sync release changelog** from
