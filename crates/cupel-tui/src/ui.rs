@@ -781,46 +781,101 @@ fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect, theme: &Theme) {
         totals.cost,
         format_elapsed(app.working_time()),
     );
-    // Add current `cupel` version to footer.
-    let version_label = format!("version: {}", env!("CARGO_PKG_VERSION"));
-    // The mouse hint tracks selection mode, so it never lies about what
-    // the wheel currently does. It shares the status row's left margin because
-    // a right aligned hint row would sit staggered against it.
-    let hints: &[(&str, &str)] = if app.question.is_some() {
-        &[
-            ("↑↓", " choose"),
-            ("enter", " answer (typed text wins)"),
-            ("@", " file"),
-        ]
-    } else if app.mouse_captured {
-        &[
-            ("ctrl+enter", " steer"),
-            ("@", " file / cmds"),
-            ("ctrl+o", " copy"),
-            ("ctrl+y", " select"),
-            ("ctrl+t", " cycle tools"),
-            ("ctrl+r", " exp. reasoning"),
-        ]
-    } else {
-        &[
-            ("ctrl+enter", " steer"),
-            ("@", " file / cmds"),
-            ("SELECTION MODE", ""),
-            ("ctrl+y", " scroll"),
-            ("ctrl+t", " cycle tools"),
-            ("ctrl+r", " exp. reasoning"),
-        ]
-    };
-
     let [status_row, hints_row] =
         Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
     frame.render_widget(Paragraph::new(Span::styled(left, theme.chrome)), status_row);
-    let [hints_area, version_area] = Layout::horizontal([
-        Constraint::Min(0),
-        Constraint::Length(version_label.len() as u16 + 1),
-    ])
-    .areas(hints_row);
+    if app.prompt_keys_active() {
+        render_shortcuts(frame, app, hints_row, theme);
+    }
+}
+
+fn render_shortcuts(frame: &mut Frame<'_>, app: &App, hints_row: Rect, theme: &Theme) {
+    let width = usize::from(hints_row.width);
     let mut keys = Line::default();
+    let completion = app.autocomplete.visible().is_some();
+    let primary: &[(&str, &str)] = if completion {
+        let enter = if !app.bare_hot_reload() {
+            " complete"
+        } else if app.question.is_some() {
+            " answer"
+        } else {
+            " reload"
+        };
+        &[
+            ("Enter", enter),
+            ("Tab", " complete"),
+            ("↑↓", " choose"),
+            ("Esc", " close"),
+        ]
+    } else if app.question.is_some() {
+        let answer = if app.input.text().trim().is_empty() {
+            " pick option"
+        } else {
+            " answer with text"
+        };
+        &[
+            ("Enter", answer),
+            ("↑↓", " choose"),
+            ("Shift+Enter", " newline"),
+        ]
+    } else if app.is_running() {
+        &[
+            ("Enter", " queue"),
+            ("Ctrl+Enter", " steer now"),
+            ("Ctrl+C", " stop"),
+        ]
+    } else if !app.input.text().trim().is_empty() {
+        &[("Enter", " send"), ("Shift+Enter", " newline")]
+    } else {
+        &[]
+    };
+    if app.scroll_from_bottom > 0 {
+        append_hints(&mut keys, &[("PgDn", " toward latest")], width, theme);
+    }
+    append_hints(&mut keys, primary, width, theme);
+
+    // Reserve room for the version only after fitting the context-specific keys.
+    let version = concat!(" version: ", env!("CARGO_PKG_VERSION"));
+    let show_version = keys.width() + version.len() <= width;
+    let remaining_width = if show_version {
+        width - version.len()
+    } else {
+        width
+    };
+    if !completion {
+        if app.question.is_some() {
+            append_hints(&mut keys, &[("@", " file")], remaining_width, theme);
+        } else {
+            let mouse = if app.mouse_captured {
+                [("ctrl+o", " copy"), ("ctrl+y", " select")]
+            } else {
+                [("SELECTION MODE", ""), ("ctrl+y", " scroll")]
+            };
+            let general = [
+                ("@", " file / cmds"),
+                mouse[0],
+                mouse[1],
+                ("ctrl+t", " cycle tools"),
+                ("ctrl+r", " exp. reasoning"),
+            ];
+            append_hints(&mut keys, &general, remaining_width, theme);
+        }
+    }
+    frame.render_widget(keys, hints_row);
+    if show_version {
+        frame.render_widget(
+            Line::styled(version, theme.chrome).right_aligned(),
+            hints_row,
+        );
+    }
+}
+
+fn append_hints(
+    keys: &mut Line<'static>,
+    hints: &[(&'static str, &'static str)],
+    width: usize,
+    theme: &Theme,
+) {
     for &(key, action) in hints {
         let separator = if keys.spans.is_empty() { " " } else { " · " };
         let hint = Line::from(vec![
@@ -828,16 +883,10 @@ fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect, theme: &Theme) {
             Span::styled(key, theme.tool_header),
             Span::styled(action, theme.chrome),
         ]);
-        if keys.width() + hint.width() > usize::from(hints_area.width) {
-            break;
+        if keys.width() + hint.width() <= width {
+            keys.spans.extend(hint.spans);
         }
-        keys.spans.extend(hint.spans);
     }
-    frame.render_widget(keys, hints_area);
-    frame.render_widget(
-        Paragraph::new(Span::styled(version_label, theme.chrome)).right_aligned(),
-        version_area,
-    );
 }
 
 /// Display name for a thinking level the same lowercase words the
@@ -1532,6 +1581,15 @@ pub(crate) mod tests {
                     status_row.starts_with(" 0 in · 0 out · 0 cached | ctx "),
                     "footer must show usage without session key or run status:\n{screen}"
                 );
+                let hints = screen.lines().last().unwrap();
+                if running {
+                    assert!(
+                        hints.starts_with(" Enter queue · Ctrl+Enter steer now · Ctrl+C stop"),
+                        "{screen}"
+                    );
+                } else {
+                    assert!(!hints.contains("steer"), "{screen}");
+                }
             }
         }
     }
@@ -1539,6 +1597,7 @@ pub(crate) mod tests {
     #[test]
     fn footer_ends_the_hints_row_with_the_version_after_a_gap() {
         let mut app = test_app();
+        type_text(&mut app, "draft");
         // The leading space is the gap; at 80 columns the hints are cut
         // off, and the cut must not touch the label.
         let version_suffix = format!(" version: {}", env!("CARGO_PKG_VERSION"));
@@ -1547,8 +1606,11 @@ pub(crate) mod tests {
             for width in [80, 140, 200] {
                 let screen = draw(&mut app, width, 20);
                 let hints_row = screen.lines().last().expect("hints row");
-                assert!(hints_row.starts_with(" ctrl+enter steer"), "{screen}");
-                assert!(!hints_row.contains("shift+enter"), "{screen}");
+                assert!(
+                    hints_row.starts_with(" Enter send · Shift+Enter newline"),
+                    "{screen}"
+                );
+                assert!(!hints_row.contains("steer"), "{screen}");
                 assert!(hints_row.ends_with(&version_suffix), "{screen}");
                 if width == 200 {
                     let mouse_hint = if mouse_captured {
@@ -1560,6 +1622,8 @@ pub(crate) mod tests {
                 }
             }
         }
+        let screen = draw(&mut app, 15, 20);
+        assert_eq!(screen.lines().last().unwrap().trim(), "Enter send");
     }
 
     #[test]
@@ -1584,14 +1648,7 @@ pub(crate) mod tests {
                     };
                     assert!(hints_row.contains(selection_hints), "{screen}");
                 }
-                for hint in [
-                    "esc abort",
-                    "shift+enter",
-                    "enter send",
-                    "ctrl+enter newline",
-                    "alt+enter",
-                    "ctrl+b",
-                ] {
+                for hint in ["esc abort", "ctrl+enter newline", "alt+enter", "ctrl+b"] {
                     assert!(!hints_row.contains(hint), "unexpected {hint}:\n{screen}");
                 }
             }
@@ -4792,9 +4849,23 @@ pub(crate) mod tests {
         };
         app.on_terminal_event(wheel(MouseEventKind::ScrollUp));
         assert_eq!(app.scroll_from_bottom, 3, "one notch = three lines");
+        assert!(
+            draw(&mut app, 40, 10)
+                .lines()
+                .last()
+                .unwrap()
+                .contains("PgDn toward latest")
+        );
         app.on_terminal_event(wheel(MouseEventKind::ScrollDown));
         app.on_terminal_event(wheel(MouseEventKind::ScrollDown)); // clamps at 0
         assert_eq!(app.scroll_from_bottom, 0);
+        assert!(
+            !draw(&mut app, 40, 10)
+                .lines()
+                .last()
+                .unwrap()
+                .contains("PgDn")
+        );
     }
 
     #[test]
@@ -7015,7 +7086,31 @@ pub(crate) mod tests {
         assert!(screen.contains("A second loader."), "{screen}");
         assert!(screen.contains("Your answer"), "{screen}");
         assert!(
-            screen.contains("enter answer (typed text wins)"),
+            screen
+                .lines()
+                .last()
+                .unwrap()
+                .starts_with(" Enter pick option · ↑↓ choose"),
+            "{screen}"
+        );
+        type_text(&mut app, "/mod");
+        let screen = draw(&mut app, 100, 30);
+        assert!(
+            screen
+                .lines()
+                .last()
+                .unwrap()
+                .starts_with(" Enter complete · Tab complete · ↑↓ choose · Esc close"),
+            "{screen}"
+        );
+        press(&mut app, KeyCode::Esc);
+        let screen = draw(&mut app, 100, 30);
+        assert!(
+            screen
+                .lines()
+                .last()
+                .unwrap()
+                .starts_with(" Enter answer with text"),
             "{screen}"
         );
         assert_eq!(app.status(), Status::Asking);

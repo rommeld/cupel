@@ -499,6 +499,17 @@ impl App {
         self.plugin_popup.as_ref()
     }
 
+    /// Modal views handle events before the prompt and show their own controls.
+    pub(crate) fn prompt_keys_active(&self) -> bool {
+        self.usage_popup.is_none()
+            && self.plugin_popup.is_none()
+            && self.plugin_account.is_none()
+            && !self
+                .question
+                .as_ref()
+                .is_some_and(|open| open.pending.is_mutation_approval())
+    }
+
     pub(crate) fn plugin_account_prompt(&self) -> Option<String> {
         let url = self.plugin_account.as_ref()?.url.borrow();
         Some(if url.is_empty() {
@@ -986,7 +997,7 @@ impl App {
         // typo'd `/model xyz` un submittable.
         // A fully typed `/hot-reload` runs on Enter. Tab or a space still
         // opens the opening-prompt suggestions for an explicit resume.
-        let bare_reload = key.code == KeyCode::Enter && self.input.text() == "/hot-reload";
+        let bare_reload = key.code == KeyCode::Enter && self.bare_hot_reload();
         if self.autocomplete.visible().is_some() && !bare_reload {
             match (key.code, ctrl, alt) {
                 // Esc closes the popup it does not abort the run. A second
@@ -1167,6 +1178,10 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    pub(crate) fn bare_hot_reload(&self) -> bool {
+        self.input.text() == "/hot-reload"
     }
 
     /// Edits (typing, deleting, pasting) re evaluate the popup and may open
