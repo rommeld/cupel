@@ -19,6 +19,10 @@
 !/tools/context-ablation/*.md
 !/tools/context-ablation/*.py
 !/tools/context-ablation/*.rs
+!/tools/tool-call-baseline/
+!/tools/tool-call-baseline/README.md
+!/tools/tool-call-baseline/measure.py
+!/tools/tool-call-baseline/test_measure.py
 
 !.gitignore
 

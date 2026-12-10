@@ -53,10 +53,10 @@ pub fn build_system_prompt(cwd: &Path, tools: &[&str], context_files: &[ContextF
     }
     if tools.contains(&"jobs") {
         guidelines.push(
-            "On Unix, use bash with yield_after_ms to wait briefly or background: true to return \
-            immediately, not shell &. Use jobs wait when you need the result. A job ID is not \
-            readiness or success, and a test started before an edit does not validate that edit. \
-            Shell side effects cannot be undone.",
+            "On Unix, use bash yield_after_ms to wait briefly or background: true to return \
+            immediately, not shell &. Use jobs wait without wait_ms for completion instead of \
+            polling. A job ID confirms spawn, not readiness or success. Tests started before an \
+            edit don't validate it. Shell side effects cannot be undone.",
         );
     }
     if tools.contains(&"ask_user") {

@@ -10,6 +10,7 @@ Notable user-facing changes by release.
 - OpenRouter adds `minimax/minimax-m4` and restores `particle-ai/particle-1:free`. If you saved `recursive/flint-v1.0:free`, `stepfun/step-5-preview`, or `upstage/solar-mini4`, switch to `recursive/flint-v1.1:free`, `stepfun/step-5`, or `upstage/solar-mini-4-5`, respectively.
 - OpenRouter adds `qwen/qwen4-35b-a3b` and refreshes prices and token limits for existing models. The free `baidu/ernie-5.5-flash-preview:free` route no longer has a serving endpoint. If you saved it, choose another model or switch to the paid `baidu/ernie-5.5-flash-preview` route.
 - Update `serde_json` to 1.0.157 to resolve RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
+- The OpenRouter catalog adds `meta/muse-ember-1.1:free` and updates price estimates for 11 models. OpenRouter no longer serves `particle-ai/particle-1:free` or `tencent/hy4-preview`. If you saved either route, switch to the paid `particle-ai/particle-1` or to `tencent/hy4`, respectively.
 
 ## [0.54.0] - 2026-11-26
 

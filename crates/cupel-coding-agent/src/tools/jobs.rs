@@ -39,8 +39,9 @@ impl AgentTool for JobsTool {
     }
 
     fn description(&self) -> &str {
-        "List, inspect, wait for, or stop this session's managed bash jobs. Wait returns the status \
-         and output on completion or expiry. Expiring or canceling a wait does not stop the job. \
+        "List, inspect, wait for, or stop this session's managed bash jobs. For completion, use \
+         wait without wait_ms instead of polling. Wait returns as soon as the job completes, or \
+         returns a snapshot at its deadline. Expiring or canceling a wait does not stop the job. \
          Output is a combined stdout/stderr tail (64 KiB), with truncation and incomplete capture \
          reported separately. The result includes cleanupError if Cupel could not complete cleanup. \
          Completed jobs can be evicted; handles do not survive session reset, reload, or restart."
@@ -57,7 +58,7 @@ impl AgentTool for JobsTool {
                     "minimum": 0,
                     "maximum": MAX_WAIT_MS,
                     "default": DEFAULT_WAIT_MS,
-                    "description": "For wait only: milliseconds to wait for completion (0 returns immediately)"
+                    "description": "For wait only. Omit for the default completion wait. Set milliseconds only for an earlier snapshot or a longer deadline (0 returns immediately)."
                 }
             },
             "required": ["action"]
@@ -75,6 +76,8 @@ impl AgentTool for JobsTool {
             return Err("Operation aborted".into());
         }
         let args: Args = serde_json::from_value(args)?;
+        let short_wait =
+            matches!(args, Args::Wait { wait_ms: Some(ms), .. } if ms < DEFAULT_WAIT_MS);
         let (details, output) = match args {
             Args::List => (self.0.list()?, None),
             Args::Status { id } => self.0.inspect(&id, false)?,
@@ -95,11 +98,20 @@ impl AgentTool for JobsTool {
                 )));
             }
         };
-        let text = match output.as_deref() {
-            Some("") => format!("{details}\n\n(no output captured)"),
-            Some(output) => format!("{details}\n\n{output}"),
-            None => details.to_string(),
-        };
+        let mut text = details.to_string();
+        if short_wait && details["state"] == "running" {
+            text.push_str(
+                "\nIf you need completion, use jobs wait and omit wait_ms instead of polling.",
+            );
+        }
+        if let Some(output) = output.as_deref() {
+            text.push_str("\n\n");
+            text.push_str(if output.is_empty() {
+                "(no output captured)"
+            } else {
+                output
+            });
+        }
         let mut result = AgentToolResult::text(text);
         result.details = Some(details);
         Ok(result)
