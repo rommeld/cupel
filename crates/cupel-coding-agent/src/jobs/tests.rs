@@ -235,13 +235,26 @@ async fn bash_yield_hands_off_once_without_resetting_the_timeout() {
     );
     cancel.cancel(); // The Bash call no longer owns the job.
 
+    let tool = JobsTool::new(jobs);
+    let mut poll = pin!(tool.execute(
+        "poll",
+        json!({"action": "wait", "id": id, "wait_ms": 1000}),
+        CancellationToken::new(),
+        None,
+    ));
+    assert!(futures_util::poll!(poll.as_mut()).is_pending());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let running = poll.await.unwrap();
+    assert_eq!(running.details.as_ref().unwrap()["state"], "running");
+    assert!(text(&running).contains("omit wait_ms"));
+    assert!(text(&running).contains("progress\n"));
+
     tokio::time::advance(Duration::from_secs(10)).await;
     tokio::time::resume();
-    let tool = JobsTool::new(jobs);
     let result = tool
         .execute(
             "final",
-            json!({"action": "wait", "id": id, "wait_ms": 2000}),
+            json!({"action": "wait", "id": id}),
             CancellationToken::new(),
             None,
         )
@@ -253,6 +266,7 @@ async fn bash_yield_hands_off_once_without_resetting_the_timeout() {
         "the spawn-time deadline still applies"
     );
     assert_eq!(details["exit"]["signal"], 9);
+    assert!(!text(&result).contains("omit wait_ms"));
     assert_eq!(
         std::fs::read_to_string(cwd.join("count")).unwrap(),
         "x",
