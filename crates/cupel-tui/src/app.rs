@@ -41,6 +41,7 @@ use crate::plugins::{Action, Popup};
 use crate::text_selection::{Point, TextSelection};
 use crate::theme::Theme;
 use crate::transcript::{Cell, ToolDisplay, ToolOutcome, Transcript, TranscriptCache};
+use crate::transcript_search::TranscriptSearch;
 
 use crate::usage::UsagePopup;
 
@@ -68,6 +69,9 @@ pub struct App {
     pub usage_popup: Option<UsagePopup>,
     pub run_events: Option<AgentEventStream>,
     pub scroll_from_bottom: usize,
+    pub search: Option<TranscriptSearch>,
+    /// Hit target of the last rendered jump-to-latest indicator.
+    pub more_area: Rect,
     pub last_transcript_height: u16,
     pub last_total_lines: usize,
     pub transcript_anchor: Option<TranscriptAnchor>,
@@ -383,6 +387,8 @@ impl App {
             usage_popup: None,
             run_events: None,
             scroll_from_bottom: 0,
+            search: None,
+            more_area: Rect::ZERO,
             last_transcript_height: 0,
             last_total_lines: 0,
             transcript_anchor: None,
@@ -898,6 +904,9 @@ impl App {
                 return;
             }
         }
+        if self.handle_transcript_navigation(&event) {
+            return;
+        }
         match event {
             // Windows terminals report key releases too, only act on press.
             Event::Key(key) if key.kind == KeyEventKind::Press => {
@@ -971,6 +980,52 @@ impl App {
             Event::FocusLost => self.cancel_mouse_drag(),
             _ => {}
         }
+    }
+
+    fn handle_transcript_navigation(&mut self, event: &Event) -> bool {
+        match event {
+            Event::Key(key) if key.kind == KeyEventKind::Press => match (key.code, key.modifiers) {
+                (KeyCode::Char('f'), KeyModifiers::CONTROL) => {
+                    self.cancel_mouse_drag();
+                    self.search.get_or_insert_with(TranscriptSearch::default);
+                    return true;
+                }
+                (KeyCode::End, KeyModifiers::CONTROL) => {
+                    self.follow_latest();
+                    return true;
+                }
+                (KeyCode::Esc, _) if self.search.is_some() => {
+                    self.search = None;
+                    return true;
+                }
+                (KeyCode::Char('c' | 'd' | 'y'), KeyModifiers::CONTROL) => return false,
+                _ => {}
+            },
+            Event::Mouse(mouse)
+                if self.mouse_captured
+                    && mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                    && self
+                        .more_area
+                        .contains(Position::new(mouse.column, mouse.row)) =>
+            {
+                self.follow_latest();
+                return true;
+            }
+            _ => {}
+        }
+        if let Some(search) = &mut self.search {
+            search.on_event(event, &self.last_transcript_lines);
+            return true;
+        }
+        false
+    }
+
+    fn follow_latest(&mut self) {
+        self.search = None;
+        self.transcript_anchor = None;
+        self.scroll_from_bottom = 0;
+        self.more_area = Rect::ZERO;
+        self.cancel_mouse_drag();
     }
 
     fn on_key(&mut self, key: KeyEvent, double_esc: bool) {
@@ -2159,11 +2214,10 @@ impl App {
 
     /// Drop the rendered conversation and its hit-test state, not the session history.
     fn clear_output(&mut self) {
+        self.follow_latest();
         self.transcript.clear();
         self.transcript_cache.clear();
         self.thinking_cells.clear();
-        self.scroll_from_bottom = 0;
-        self.transcript_anchor = None;
         self.selected_cell = None;
         self.text_selection = None;
         self.last_transcript_lines.clear();
@@ -2203,6 +2257,9 @@ impl App {
                     "  Shift+Enter  - insert a newline".to_string(),
                     "  Ctrl+Enter   - steer the running agent (or send when idle)".to_string(),
                     "  Ctrl+J       - alternative steering binding".to_string(),
+                    "  Ctrl+F       - search the transcript; Enter next, Up previous, Esc close"
+                        .to_string(),
+                    "  Ctrl+End     - jump to the latest output (or click ↓ more)".to_string(),
                     "  Esc twice    - clear the unsent prompt when idle (within 500 ms)"
                         .to_string(),
                     "  Ctrl/Alt+Left/Right - jump by word".to_string(),
@@ -2540,7 +2597,9 @@ impl App {
             mutation_review: MutationReview::default(),
         });
         // The question builds on what the agent just wrote, show the end.
-        self.scroll_from_bottom = 0;
+        if self.search.is_none() {
+            self.scroll_from_bottom = 0;
+        }
     }
 
     /// Await the next agent event, or park forever when no run is active.

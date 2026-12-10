@@ -35,6 +35,7 @@ mod text_selection;
 pub mod theme;
 mod token_count;
 pub mod transcript;
+mod transcript_search;
 pub mod ui;
 pub mod updates;
 pub mod usage;

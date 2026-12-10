@@ -66,6 +66,9 @@ It reads piped input as one prompt.
   prompt. Use `Alt+Up` to bring queued prompts back into the input.
 - Press `Ctrl+T` to change how much tool output is shown, `Ctrl+R` to expand or collapse reasoning,
   and `Ctrl+O` to copy the selected text or latest answer. Use `Ctrl+Y` to toggle mouse capture.
+- Press `Ctrl+F` to find text in the displayed transcript rows. Press `Enter` for the next match or
+  `Up` for the previous one. Press `Esc` to return to your reading position and draft.
+- Press `Ctrl+End` or click `↓ more` to jump to the latest output and follow new messages.
 - Run `/help` to list commands, prompt templates, and prompt shortcuts. Use `/quit` or `/exit` to close
   Cupel.
 

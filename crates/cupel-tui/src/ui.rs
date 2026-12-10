@@ -99,7 +99,9 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &Theme) {
     render_footer(frame, app, footer_area, theme);
     // Drawn last so it overdraws the transcript's bottom rows in
     // immediate mode rendering, paint order is the z order.
-    render_autocomplete(frame, app, area, transcript_area, model_area, theme);
+    if app.search.is_none() {
+        render_autocomplete(frame, app, area, transcript_area, model_area, theme);
+    }
     if let Some(popup) = &mut app.usage_popup {
         crate::usage::render(frame, popup, area, theme);
     }
@@ -199,6 +201,7 @@ fn render_transcript(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &T
         app.text_selection = None;
     }
     let mut selection_snapshot: Option<Option<Vec<String>>> = None;
+    let mut dirty_from = 0;
     let changed = app.transcript.sync_rendered(
         &mut app.transcript_cache,
         &mut app.last_transcript_lines,
@@ -207,6 +210,7 @@ fn render_transcript(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &T
         app.selected_cell,
         theme,
         |earliest_line, existing_lines| {
+            dirty_from = earliest_line;
             if let Some(selection) = &app.text_selection
                 && earliest_line <= selection.end_row()
             {
@@ -250,9 +254,16 @@ fn render_transcript(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &T
     let max_scroll = total.saturating_sub(height);
     app.scroll_from_bottom = app.scroll_from_bottom.min(max_scroll);
 
-    // Bottom anchored window, offset 0 shows the newest lines.
-    let end = total - app.scroll_from_bottom;
-    let start = end.saturating_sub(height);
+    // Search borrows the viewport, not its scroll offset. The underlying view
+    // keeps following the tail or holding its place as output arrives.
+    if changed && let Some(search) = &mut app.search {
+        search.refresh(&app.last_transcript_lines, dirty_from);
+    }
+    let hit = app.search.as_ref().and_then(|search| search.current());
+    let start = hit.map_or(max_scroll - app.scroll_from_bottom, |hit| {
+        hit.row.saturating_sub(height / 2).min(max_scroll)
+    });
+    let end = (start + height).min(total);
     app.last_top_line = start;
     app.last_transcript_inner = inner;
 
@@ -262,6 +273,19 @@ fn render_transcript(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &T
     );
     if let Some(selection) = &app.text_selection {
         selection.highlight(frame.buffer_mut(), inner, start, theme.selected);
+    }
+    if let Some(hit) = hit
+        && height > 0
+    {
+        let left = hit.columns.start.min(usize::from(inner.width)) as u16;
+        let right = hit.columns.end.min(usize::from(inner.width)) as u16;
+        let highlight = Rect::new(
+            inner.x + left,
+            inner.y + (hit.row - start) as u16,
+            right - left,
+            1,
+        );
+        frame.buffer_mut().set_style(highlight, theme.scroll_marker);
     }
 
     // The scrollbar rides the frame's right edge. Rendered only when there is
@@ -289,19 +313,17 @@ fn render_transcript(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &T
     }
 
     // A scroll indicator only when not following the tail.
-    if app.scroll_from_bottom > 0 {
-        let marker = format!(" ↓ {} more ", app.scroll_from_bottom);
-        let width = marker.len() as u16;
-        let marker_area = Rect {
-            x: area.right().saturating_sub(width + 1),
-            y: area.bottom().saturating_sub(1),
-            width: width.min(area.width),
-            height: 1,
-        };
-        frame.render_widget(
-            Paragraph::new(marker).style(theme.scroll_marker),
-            marker_area,
+    app.more_area = Rect::ZERO;
+    if end < total && area.height > 0 {
+        let marker = Line::styled(format!(" ↓ {} more ", total - end), theme.scroll_marker);
+        let width = (marker.width() as u16).min(area.width.saturating_sub(1));
+        app.more_area = Rect::new(
+            area.right().saturating_sub(width + 1),
+            area.bottom() - 1,
+            width,
+            1,
         );
+        frame.render_widget(marker, app.more_area);
     }
 }
 
@@ -721,6 +743,7 @@ fn render_input(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &Theme)
     // Place the real terminal cursor at the editing position. (ratatui hides
     // it unless the app explicitly positions it each frame.)
     if app.usage_popup.is_none()
+        && app.search.is_none()
         && app.plugin_popup().is_none()
         && !inner.is_empty()
         && (scroll..scroll + visible).contains(&cursor_line)
@@ -783,6 +806,25 @@ fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect, theme: &Theme) {
     );
     let [status_row, hints_row] =
         Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
+    if app.prompt_keys_active()
+        && let Some(search) = &app.search
+    {
+        frame.render_widget(Line::styled(search.status(), theme.tool_header), status_row);
+        let mut keys = Line::default();
+        append_hints(
+            &mut keys,
+            &[
+                ("Enter", " next"),
+                ("↑", " previous"),
+                ("Esc", " close"),
+                ("Ctrl+End", " latest"),
+            ],
+            usize::from(hints_row.width),
+            theme,
+        );
+        frame.render_widget(keys, hints_row);
+        return;
+    }
     frame.render_widget(Paragraph::new(Span::styled(left, theme.chrome)), status_row);
     if app.prompt_keys_active() {
         render_shortcuts(frame, app, hints_row, theme);
@@ -830,7 +872,7 @@ fn render_shortcuts(frame: &mut Frame<'_>, app: &App, hints_row: Rect, theme: &T
         &[]
     };
     if app.scroll_from_bottom > 0 {
-        append_hints(&mut keys, &[("PgDn", " toward latest")], width, theme);
+        append_hints(&mut keys, &[("Ctrl+End", " latest")], width, theme);
     }
     append_hints(&mut keys, primary, width, theme);
 
@@ -857,6 +899,7 @@ fn render_shortcuts(frame: &mut Frame<'_>, app: &App, hints_row: Rect, theme: &T
                 mouse[1],
                 ("ctrl+t", " cycle tools"),
                 ("ctrl+r", " exp. reasoning"),
+                ("Ctrl+F", " find"),
             ];
             append_hints(&mut keys, &general, remaining_width, theme);
         }
@@ -4854,7 +4897,7 @@ pub(crate) mod tests {
                 .lines()
                 .last()
                 .unwrap()
-                .contains("PgDn toward latest")
+                .contains("Ctrl+End latest")
         );
         app.on_terminal_event(wheel(MouseEventKind::ScrollDown));
         app.on_terminal_event(wheel(MouseEventKind::ScrollDown)); // clamps at 0
@@ -4864,8 +4907,92 @@ pub(crate) mod tests {
                 .lines()
                 .last()
                 .unwrap()
-                .contains("PgDn")
+                .contains("Ctrl+End latest")
         );
+
+        for click in [false, true] {
+            press(&mut app, KeyCode::PageUp);
+            let screen = draw(&mut app, 40, 10);
+            let (row, column) = screen
+                .lines()
+                .enumerate()
+                .find_map(|(y, line)| line.find('↓').map(|x| (y, x)))
+                .unwrap();
+            let jump = if click {
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: column as u16,
+                    row: row as u16,
+                    modifiers: KeyModifiers::NONE,
+                })
+            } else {
+                Event::Key(KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL))
+            };
+            app.on_terminal_event(jump);
+            app.transcript.push(Cell::Notice {
+                text: format!("new after jump {click}"),
+            });
+            let screen = draw(&mut app, 40, 10);
+            assert!(
+                screen.contains(&format!("new after jump {click}")),
+                "{screen}"
+            );
+            assert!(!screen.contains('↓'), "{screen}");
+        }
+    }
+
+    #[test]
+    fn transcript_search_borrows_the_viewport_without_touching_the_draft() {
+        for following in [false, true] {
+            let mut app = test_app();
+            app.transcript.append_assistant("first needle");
+            for i in 0..50 {
+                app.transcript.push(Cell::Notice {
+                    text: format!("line {i}"),
+                });
+            }
+            type_text(&mut app, "unfinished");
+            press(&mut app, KeyCode::Left);
+            let cursor = app.input.cursor();
+            draw(&mut app, 80, 24);
+            if !following {
+                press(&mut app, KeyCode::PageUp);
+                draw(&mut app, 80, 24);
+            }
+            let original_top = app.last_top_line;
+            app.on_terminal_event(Event::Key(KeyEvent::new(
+                KeyCode::Char('f'),
+                KeyModifiers::CONTROL,
+            )));
+            app.on_terminal_event(Event::Paste("needle".into()));
+            assert_eq!(style_of(&mut app, "needle").bg, CUPEL.scroll_marker.bg);
+            type_text(&mut app, "x");
+            assert!(draw(&mut app, 80, 24).contains("No matches"));
+            press(&mut app, KeyCode::Backspace);
+            app.transcript.push(Cell::Notice {
+                text: "second needle".into(),
+            });
+            assert!(draw(&mut app, 80, 24).contains("1/2 · Find: needle"));
+            press(&mut app, KeyCode::Enter);
+            let screen = draw(&mut app, 80, 24);
+            assert!(
+                screen.contains("2/2 · Find: needle") && screen.contains("second needle"),
+                "{screen}"
+            );
+            press(&mut app, KeyCode::Up);
+            assert!(draw(&mut app, 80, 24).contains("first needle"));
+            press(&mut app, KeyCode::Esc);
+            let screen = draw(&mut app, 80, 24);
+            assert!(!screen.contains("Find:"));
+            if following {
+                assert!(screen.contains("second needle"));
+                assert_eq!(app.scroll_from_bottom, 0);
+            } else {
+                assert_eq!(app.last_top_line, original_top);
+            }
+            assert_eq!(app.input.text(), "unfinished");
+            assert_eq!(app.input.cursor(), cursor);
+        }
     }
 
     #[test]
