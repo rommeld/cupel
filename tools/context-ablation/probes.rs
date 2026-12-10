@@ -107,3 +107,15 @@ fn long_fragmented_line_and_large_batch_stay_intact() {
     assert_eq!(out.len(), 4097);
     assert!(out[1..].iter().all(|decoded| decoded == &event(None, "b")));
 }
+
+#[test]
+fn one_push_with_many_short_events_stays_linear() {
+    let mut decoder = SseDecoder::new();
+    let mut out = Vec::new();
+    let batch = b"event: item\ndata: b\n\n".repeat(750_000);
+    decoder.push(&batch, &mut out);
+    decoder.finish(&mut out);
+    let expected = event(Some("item"), "b");
+    assert_eq!(out.len(), 750_000);
+    assert!(out.iter().all(|decoded| decoded == &expected));
+}
