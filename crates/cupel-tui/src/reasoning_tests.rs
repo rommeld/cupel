@@ -596,7 +596,7 @@ async fn skill_name_stays_beside_the_tool_when_collapsed_and_replayed() {
     ] {
         transcript.set_all_tools_display(ToolDisplay::Collapsed);
         let output = text(&transcript);
-        assert!(output.contains(&format!("{name}\nread\n")), "{output}");
+        assert!(output.contains(&format!("{name}\n✓ read\n")), "{output}");
         assert!(!output.contains("skill instructions"), "{output}");
         let rendered = transcript.to_lines(80, None, &CUPEL);
         let label = rendered

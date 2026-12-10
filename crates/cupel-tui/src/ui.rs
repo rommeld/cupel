@@ -692,7 +692,17 @@ fn render_input(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &Theme)
         .skip(scroll)
         .map(|line| Line::from(line.as_str()))
         .collect();
-    frame.render_widget(Paragraph::new(text), inner);
+    if app.input.is_empty()
+        && app.login.is_none()
+        && app.pending_prompt.is_none()
+        && app.status() == crate::app::Status::New
+        && app.agent.with_messages(|messages| messages.is_empty()) == Ok(true)
+    {
+        let hint = "Ask about the code, or describe a change…";
+        frame.render_widget(Paragraph::new(hint).style(theme.chrome), inner);
+    } else {
+        frame.render_widget(Paragraph::new(text), inner);
+    }
 
     if !scrollbar_area.is_empty() {
         let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
@@ -733,14 +743,17 @@ fn render_model_status(frame: &mut Frame<'_>, app: &App, area: Rect, theme: &The
     } else {
         String::new()
     };
-    let label = format!(
-        "{} ({}){thinking_segment} ",
-        app.meta.model_name, app.meta.provider,
-    );
-    frame.render_widget(
-        Paragraph::new(Span::styled(label, theme.chrome)).right_aligned(),
-        area,
-    );
+    let model = Line::from(vec![
+        Span::styled(
+            &app.meta.model_name,
+            theme.base.add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" ({}){thinking_segment} ", app.meta.provider),
+            theme.chrome,
+        ),
+    ]);
+    frame.render_widget(model.right_aligned(), area);
 }
 
 fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect, theme: &Theme) {
@@ -773,12 +786,30 @@ fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect, theme: &Theme) {
     // The mouse hint tracks selection mode, so it never lies about what
     // the wheel currently does. It shares the status row's left margin because
     // a right aligned hint row would sit staggered against it.
-    let hints = if app.question.is_some() {
-        " ↑↓ choose · enter answer (typed text wins) · @ file"
+    let hints: &[(&str, &str)] = if app.question.is_some() {
+        &[
+            ("↑↓", " choose"),
+            ("enter", " answer (typed text wins)"),
+            ("@", " file"),
+        ]
     } else if app.mouse_captured {
-        " ctrl+enter steer · @ file / cmds · ctrl+o copy · ctrl+y select · ctrl+t cycle tools · ctrl+r exp. reasoning"
+        &[
+            ("ctrl+enter", " steer"),
+            ("@", " file / cmds"),
+            ("ctrl+o", " copy"),
+            ("ctrl+y", " select"),
+            ("ctrl+t", " cycle tools"),
+            ("ctrl+r", " exp. reasoning"),
+        ]
     } else {
-        " ctrl+enter steer · @ file / cmds · SELECTION MODE · ctrl+y scroll · ctrl+t cycle tools · ctrl+r exp. reasoning"
+        &[
+            ("ctrl+enter", " steer"),
+            ("@", " file / cmds"),
+            ("SELECTION MODE", ""),
+            ("ctrl+y", " scroll"),
+            ("ctrl+t", " cycle tools"),
+            ("ctrl+r", " exp. reasoning"),
+        ]
     };
 
     let [status_row, hints_row] =
@@ -789,12 +820,20 @@ fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect, theme: &Theme) {
         Constraint::Length(version_label.len() as u16 + 1),
     ])
     .areas(hints_row);
-    frame.render_widget(
-        Paragraph::new(Span::styled(hints, theme.chrome)),
-        hints_area,
-    );
-    // Right aligned, the area's spare column sits in front of the label. It is
-    // the gap that keeps cut off hints from running into the version.
+    let mut keys = Line::default();
+    for &(key, action) in hints {
+        let separator = if keys.spans.is_empty() { " " } else { " · " };
+        let hint = Line::from(vec![
+            Span::styled(separator, theme.chrome),
+            Span::styled(key, theme.tool_header),
+            Span::styled(action, theme.chrome),
+        ]);
+        if keys.width() + hint.width() > usize::from(hints_area.width) {
+            break;
+        }
+        keys.spans.extend(hint.spans);
+    }
+    frame.render_widget(keys, hints_area);
     frame.render_widget(
         Paragraph::new(Span::styled(version_label, theme.chrome)).right_aligned(),
         version_area,
@@ -969,13 +1008,14 @@ pub(crate) mod tests {
                 "# User task\nplain **bold** and *italic* with `code`\n```rust\nfn main() {}\n```"
                     .into(),
         });
-        app.input.insert_str("**draft**");
+        app.input.insert_str("**draft** `raw`");
         let screen = draw(&mut app, 80, 24);
         assert!(screen.contains(">> # User task"), "{screen}");
         assert!(
-            screen.contains("plain **bold** and *italic* with `code`"),
+            screen.contains("plain **bold** and *italic* with code"),
             "{screen}"
         );
+        assert_eq!(style_of(&mut app, "code").fg, CUPEL.md_code.fg);
         assert!(screen.contains("fn main() {}"), "{screen}");
         assert!(!screen.contains("```"), "{screen}");
         let prose = style_of(&mut app, "**bold**");
@@ -983,7 +1023,7 @@ pub(crate) mod tests {
         assert_eq!(prose.bg, CUPEL.task.bg);
         assert!(!prose.add_modifier.contains(Modifier::BOLD));
         assert!(
-            screen.contains("**draft**"),
+            screen.contains("**draft** `raw`"),
             "the prompt stays raw:\n{screen}"
         );
         let prompt = style_of(&mut app, "**draft**");
@@ -1195,11 +1235,15 @@ pub(crate) mod tests {
     #[test]
     fn only_the_prompt_has_top_and_bottom_borders_without_a_title() {
         let mut app = test_app();
+        let empty = draw(&mut app, 80, 20);
+        assert!(empty.contains("Ask about the code"), "{empty}");
+        assert!(app.last_transcript_lines.is_empty());
         app.input.insert_str("draft");
         app.transcript.push(Cell::User {
             text: "task".into(),
         });
         let screen = draw(&mut app, 80, 20);
+        assert!(!screen.contains("Ask about the code"), "{screen}");
         assert!(!screen.contains(" conversation "), "{screen}");
         assert!(!screen.contains(" prompt "), "{screen}");
         for (y, row) in screen.lines().enumerate() {
@@ -3190,7 +3234,7 @@ pub(crate) mod tests {
             .expect("expected prompt key help");
         assert!(keys.contains("Shift+Enter  - insert a newline"));
         assert!(keys.contains("Ctrl+Enter   - steer"));
-        assert!(keys.contains("Up/Down      - browse prompt history"));
+        assert!(keys.contains("Up/Down      - move by line; browse history from an empty editor"));
         assert!(keys.contains("Ctrl/Alt+Left/Right - jump by word"));
         assert!(!keys.contains("Alt+Enter"));
 
@@ -3300,7 +3344,8 @@ pub(crate) mod tests {
         let mut app = test_app();
         app.input.insert_str(&"abcdefghij ".repeat(8));
         assert!(draw(&mut app, 12, 24).contains('█'));
-        assert!(!draw(&mut app, 80, 24).contains('█'));
+        let screen = draw(&mut app, 80, 24);
+        assert!(!screen.lines().any(|row| row.ends_with('█')), "{screen}");
         assert!(draw(&mut app, 12, 24).contains('█'));
         let _ = app.input.submit();
         assert!(!draw(&mut app, 12, 24).contains('█'));
@@ -3486,7 +3531,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn up_down_recall_history_and_restore_multiline_or_wrapped_drafts() {
+    fn up_down_edit_multiline_or_wrapped_drafts_without_recalling_history() {
         for draft in ["hello world", "hello\nworld"] {
             let mut app = test_app();
             app.input.insert_str("old prompt");
@@ -3497,21 +3542,31 @@ pub(crate) mod tests {
                 app.on_terminal_event(Event::Key(KeyEvent::new(key, KeyModifiers::SHIFT)));
                 assert_eq!(app.input.text(), draft);
             }
-            press(&mut app, KeyCode::Up);
-            assert_eq!(app.input.text(), "old prompt");
+            for _ in 0..2 {
+                press(&mut app, KeyCode::Up);
+                assert_eq!(app.input.text(), draft);
+                assert_eq!(app.input.cursor(), 5);
+            }
             press(&mut app, KeyCode::Down);
             assert_eq!(app.input.text(), draft);
+            assert_eq!(app.input.cursor(), 11);
             assert!(!app.autocomplete.is_open());
             assert!(app.pending_prompt.is_none());
         }
         let mut app = test_app();
-        app.input.insert_str("one\ntwo");
-        let cursor = app.input.cursor();
-        for key in [KeyCode::Up, KeyCode::Down] {
-            press(&mut app, key);
-            assert_eq!(app.input.text(), "one\ntwo");
-            assert_eq!(app.input.cursor(), cursor);
-        }
+        app.input.insert_str("first");
+        app.input.submit();
+        app.input.insert_str("second");
+        app.input.submit();
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.input.text(), "second");
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.input.text(), "first");
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.input.text(), "second");
+        press(&mut app, KeyCode::Backspace);
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.input.text(), "secon");
     }
 
     #[test]
@@ -4974,17 +5029,20 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn invisible_completion_allows_history_and_does_not_reopen() {
+    fn invisible_completion_does_not_intercept_draft_navigation() {
         let mut app = test_app_in(&autocomplete_cwd("shift-nav"));
         app.input.insert_str("old prompt");
         let _ = app.input.submit();
+        app.input.insert_str("first line\n");
         type_text(&mut app, "@no-such-match-xyz");
+        let _ = draw(&mut app, 80, 20);
         assert!(app.autocomplete.visible().is_none());
         press(&mut app, KeyCode::Up);
-        assert_eq!(app.input.text(), "old prompt");
+        assert_eq!(app.input.cursor(), "first line".len());
         assert!(!app.autocomplete.is_open());
         press(&mut app, KeyCode::Down);
-        assert_eq!(app.input.text(), "@no-such-match-xyz");
+        assert_eq!(app.input.text(), "first line\n@no-such-match-xyz");
+        assert_eq!(app.input.cursor(), app.input.text().len());
         assert!(!app.autocomplete.is_open());
     }
 
@@ -5309,11 +5367,21 @@ pub(crate) mod tests {
         );
         let screen = draw(&mut app, 80, 20);
         assert!(screen.contains("find the bug"), "{screen}");
+        let editor_row = usize::from(app.last_input_inner.y);
+        assert!(
+            screen.lines().nth(editor_row).unwrap().trim().is_empty(),
+            "{screen}"
+        );
 
         while app.is_running() {
             let event = app.next_event().await;
             app.on_event(event).await;
         }
+        let screen = draw(&mut app, 80, 20);
+        assert!(
+            screen.lines().nth(editor_row).unwrap().trim().is_empty(),
+            "{screen}"
+        );
         let path = app
             .recorder
             .sessions_dir()
@@ -5379,14 +5447,11 @@ pub(crate) mod tests {
         app.agent
             .set_thinking_level(Some(cupel_core::types::ThinkingLevel::High));
         let label = "Test Model (test) | thinking high ";
-        for width in [80, 120, 200] {
+        for width in [40, 80, 120, 200] {
             let screen = draw(&mut app, width, 20);
             let rows = screen.lines().collect::<Vec<_>>();
-            assert_eq!(
-                rows[14],
-                format!("{}{label}", " ".repeat(usize::from(width) - label.len())),
-                "{screen}"
-            );
+            let gap = " ".repeat(usize::from(width) - label.len());
+            assert_eq!(rows[14], format!("{gap}{label}"), "{screen}");
             assert_eq!(
                 rows[15],
                 "─".repeat(usize::from(width)),
@@ -5429,7 +5494,7 @@ pub(crate) mod tests {
             result: None,
         });
         app.transcript.append_assistant("found it");
-        let screen = draw(&mut app, 80, 20);
+        let screen = draw(&mut app, 80, 24);
         // One frame, no tools pane, no band rule.
         assert!(!screen.contains(" conversation "), "{screen}");
         assert!(!screen.contains(" tools "), "{screen}");
@@ -6419,7 +6484,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn answer_prose_uses_body_foreground_and_label_keeps_magenta_in_every_theme() {
+    fn answer_prose_uses_body_foreground_and_a_distinct_signature_in_every_theme() {
         use crate::app::ThemeRequest;
         use crate::sessions::Sessions;
 
@@ -6521,7 +6586,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             sessions_style_of(&mut sessions, "Test Model").fg,
-            nightfox.chrome.fg
+            nightfox.base.fg
         );
 
         sessions.on_theme_request(ThemeRequest::List);

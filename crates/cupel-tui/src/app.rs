@@ -1144,13 +1144,22 @@ impl App {
                     self.notice("no queued messages to restore");
                 }
             }
-            (KeyCode::Up, false, false) if key.modifiers.is_empty() => {
-                self.input.history_prev();
-                self.autocomplete.close();
-            }
-            (KeyCode::Down, false, false) if key.modifiers.is_empty() => {
-                self.input.history_next();
-                self.autocomplete.close();
+            (KeyCode::Up | KeyCode::Down, false, false) if key.modifiers.is_empty() => {
+                let up = key.code == KeyCode::Up;
+                if self.input.is_empty() || self.input.is_browsing_history() {
+                    if up {
+                        self.input.history_prev();
+                    } else {
+                        self.input.history_next();
+                    }
+                    self.autocomplete.close();
+                } else {
+                    self.input.move_vertical(
+                        if up { -1 } else { 1 },
+                        usize::from(self.last_input_inner.width),
+                    );
+                    self.refresh_autocomplete_if_open();
+                }
             }
             (KeyCode::Char(c), false, false) => {
                 self.input.insert(c);
@@ -2182,7 +2191,7 @@ impl App {
                     "  Esc twice    - clear the unsent prompt when idle (within 500 ms)"
                         .to_string(),
                     "  Ctrl/Alt+Left/Right - jump by word".to_string(),
-                    "  Up/Down      - browse prompt history (select in popups/questions)"
+                    "  Up/Down      - move by line; browse history from an empty editor"
                         .to_string(),
                     "  Click input  - place the cursor (outside selection mode)".to_string(),
                     "  Modified Enter keys require a terminal with keyboard enhancement support."

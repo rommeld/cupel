@@ -109,7 +109,10 @@ pub const CUPEL: Theme = Theme {
     question: Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
     assistant: Style::new(),
     answer: Style::new(),
-    answer_label: Style::new().fg(Color::Magenta).add_modifier(Modifier::BOLD),
+    answer_label: Style::new()
+        .fg(Color::Rgb(0xff, 0xbc, 0x85))
+        .bg(Color::Rgb(0x30, 0x21, 0x25))
+        .add_modifier(Modifier::BOLD),
     // Give neon text a dark surface even on light terminal backgrounds.
     reasoning_header: Style::new()
         .fg(NEON_GREEN)

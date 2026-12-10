@@ -54,9 +54,11 @@ It reads piped input as one prompt.
 
 ### Terminal controls
 
-- Use `@path` to reference a file. Press `Tab` to accept a completion and use `Up` and `Down` to
-  browse prompt history when no menu is open. When the agent asks a question, choose an answer in the
-  terminal interface.
+- Use `Up` and `Down` to move between lines of a draft, including wrapped lines. In an empty editor,
+  press `Up` to recall the last prompt. Keep using the arrows to browse history, or edit the recalled
+  prompt to make it a draft.
+- Use `@path` to reference a file. When a completion or question menu is open, `Up` and `Down`
+  select an option. Press `Tab` to accept a completion.
 - Press `Enter` to send a prompt or queue it while the agent works. Press `Ctrl+Enter` or `Ctrl+J` to
   send a follow-up to the running agent without waiting for the turn to end. Use `Shift+Enter` to
   insert a newline. Modified Enter keys require terminal support.
