@@ -865,7 +865,7 @@ async fn prepare_tool_call(
     cancel: &CancellationToken,
 ) -> Preparation {
     let error = |text: String| Preparation::Immediate {
-        result: AgentToolResult::text(text),
+        result: AgentToolResult::failure(text, None),
         is_error: true,
     };
 
@@ -934,7 +934,10 @@ async fn execute_prepared(
     };
 
     if cancel.is_cancelled() {
-        return (AgentToolResult::text("Operation aborted"), true);
+        return (
+            AgentToolResult::failure("Operation aborted".into(), None),
+            true,
+        );
     }
 
     let started = std::time::Instant::now();
@@ -944,7 +947,7 @@ async fn execute_prepared(
         .await
     {
         Ok(result) => (result, false),
-        Err(err) => (AgentToolResult::text(err.to_string()), true),
+        Err(err) => (AgentToolResult::from_tool_error(err), true),
     };
     tracing::info!(
         tool = %tool_call.name,

@@ -93,6 +93,7 @@ pub enum Cell {
 pub struct ToolOutcome {
     pub text: String,
     pub is_error: bool,
+    pub failure_reason: Option<String>,
     pub diff: Option<String>,
     pub skill: Option<String>,
     pub took: Option<Duration>,
@@ -1073,10 +1074,20 @@ fn tool_lines(cell: &Cell, width: usize, theme: &Theme) -> Vec<Line<'static>> {
     let header_start = out.len();
     let gutter = if width >= 4 { 2 } else { 0 };
     let body_width = width - gutter;
+    let reason = result
+        .as_ref()
+        .and_then(|r| r.failure_reason.as_deref())
+        .and_then(|reason| failure_suffix(reason, body_width, theme));
+    let call_width = body_width - reason.as_ref().map_or(0, Line::width);
     if collapsed {
-        out.push(plain_header(call, body_width, theme.tool_header));
+        out.push(plain_header(call, call_width, theme.tool_header));
     } else {
-        push_wrapped(&mut out, call, body_width, theme.tool_header);
+        push_wrapped(&mut out, call, call_width, theme.tool_header);
+    }
+    if let Some(reason) = reason
+        && let Some(first) = out.get_mut(header_start)
+    {
+        first.spans.extend(reason.spans);
     }
     if gutter > 0 {
         let (mark, accent) = match result {
@@ -1165,6 +1176,24 @@ fn tool_lines(cell: &Cell, width: usize, theme: &Theme) -> Vec<Line<'static>> {
         }
     }
     out
+}
+
+/// Leave at least half the row for the call. Mark a clipped reason explicitly:
+/// a truncated exit code must not look like a different exit code.
+fn failure_suffix(reason: &str, width: usize, theme: &Theme) -> Option<Line<'static>> {
+    let reason = sanitize(reason);
+    let reason = reason.lines().next()?.trim();
+    let budget = (width / 2).saturating_sub(3).min(48);
+    if reason.is_empty() || budget < 2 {
+        return None;
+    }
+    let clipped = Line::raw(reason).width() > budget;
+    let mut suffix = plain_header(reason, budget - usize::from(clipped), theme.error);
+    suffix.spans.insert(0, Span::styled(" · ", theme.chrome));
+    if clipped {
+        suffix.spans.push(Span::styled("…", theme.error));
+    }
+    Some(suffix)
 }
 
 /// Keep a header on one row. Sanitize before taking the first line (OSC can span rows).
@@ -1697,6 +1726,7 @@ mod tests {
             ToolOutcome {
                 text: "hit".into(),
                 is_error: false,
+                failure_reason: None,
                 diff: None,
                 skill: None,
                 took: None,
@@ -1727,6 +1757,7 @@ mod tests {
                     .collect::<Vec<_>>()
                     .join("\n"),
                 is_error: false,
+                failure_reason: None,
                 diff: None,
                 skill: None,
                 took: None,
@@ -1771,6 +1802,7 @@ mod tests {
                         Some(ToolOutcome {
                             text: output.into(),
                             is_error: false,
+                            failure_reason: None,
                             diff: None,
                             skill: None,
                             took: Some(Duration::from_secs(1)),
@@ -1782,6 +1814,7 @@ mod tests {
                         Some(ToolOutcome {
                             text: String::new(),
                             is_error: false,
+                            failure_reason: None,
                             diff: Some(format!("+1 {output}")),
                             skill: None,
                             took: None,
@@ -1843,6 +1876,7 @@ mod tests {
             ToolOutcome {
                 text: "g".into(),
                 is_error: false,
+                failure_reason: None,
                 diff: None,
                 skill: None,
                 took: None,
@@ -1913,6 +1947,7 @@ mod tests {
             result: Some(ToolOutcome {
                 text: "Success. Updated the following files:\nM a.rs".into(),
                 is_error: false,
+                failure_reason: None,
                 diff: Some(" 1 fn main() {\n-2     old();\n+2     new();\n 3 }".into()),
                 skill: None,
                 took: None,
@@ -1972,6 +2007,7 @@ mod tests {
             Some(ToolOutcome {
                 text: "failure output".into(),
                 is_error: true,
+                failure_reason: None,
                 diff: None,
                 skill: None,
                 took: Some(Duration::from_secs(1)),
@@ -1992,6 +2028,20 @@ mod tests {
             let lines = tool_lines(&cell, 80, &CUPEL);
             assert_eq!(lines.len(), 1);
             assert_eq!(line_text(&lines[0]), format!("{mark} 日本語 long command"));
+        }
+        if let Cell::Tool {
+            result: Some(outcome),
+            ..
+        } = &mut cell
+        {
+            outcome.failure_reason = Some("\x1b]52;c;hidden\npayload\x07exit 101".into());
+        }
+        for (width, suffix) in [(22, " · exit 1…"), (80, " · exit 101")] {
+            let lines = tool_lines(&cell, width, &CUPEL);
+            assert_safe(&lines);
+            assert_eq!(lines.len(), 1);
+            assert!(lines[0].width() <= width);
+            assert!(line_text(&lines[0]).ends_with(suffix));
         }
     }
 
@@ -2192,6 +2242,7 @@ mod tests {
                     result: Some(ToolOutcome {
                         text: raw.into(),
                         is_error: false,
+                        failure_reason: None,
                         diff: None,
                         skill: None,
                         took: None,
@@ -2271,6 +2322,7 @@ mod tests {
             ToolOutcome {
                 text: raw.into(),
                 is_error: true,
+                failure_reason: None,
                 diff: None,
                 skill: None,
                 took: None,
@@ -2348,6 +2400,7 @@ mod tests {
         t.attach_tool_result("1", ToolOutcome {
             text: "\tgo build ./...\n\x1b[31mred\x1b[0m\x1b]52;c;c3RvbGVu\x07\u{009d}52;c;c3RvbGVu\u{009c}".into(),
             is_error: false,
+            failure_reason: None,
             diff: None,
             skill: None,
             took: None,
@@ -2457,6 +2510,7 @@ mod tests {
             ToolOutcome {
                 text: "done\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7".into(),
                 is_error: false,
+                failure_reason: None,
                 diff: None,
                 skill: None,
                 took: None,

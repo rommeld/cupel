@@ -66,6 +66,14 @@ impl AgentMessage {
 /// failure, the loop converts errors into error tool results for the model.
 pub type ToolError = Box<dyn std::error::Error + Send + Sync>;
 
+/// A tool failure with a known cause separate from its full diagnostic output.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct ToolFailure {
+    pub reason: String,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentToolResult {
@@ -77,6 +85,32 @@ pub struct AgentToolResult {
 }
 
 impl AgentToolResult {
+    /// Keep the full tool error for the model and the reported reason for frontends.
+    #[must_use]
+    pub fn from_tool_error(error: ToolError) -> Self {
+        match error.downcast::<ToolFailure>() {
+            Ok(failure) => Self::failure(failure.message, Some(&failure.reason)),
+            Err(error) => Self::failure(error.to_string(), None),
+        }
+    }
+
+    pub(crate) fn failure(message: String, reason: Option<&str>) -> Self {
+        // A short, single diagnostic returned as an error is already a reason.
+        // Never pick a line from a dump of command output.
+        let diagnostic = message.trim();
+        let reason = reason.or_else(|| {
+            (!diagnostic.is_empty()
+                && diagnostic.len() <= 256
+                && !diagnostic.contains(['\n', '\r']))
+            .then_some(diagnostic)
+        });
+        let details = reason.map(|text| serde_json::json!({"failureReason": text}));
+        Self {
+            details,
+            ..Self::text(message)
+        }
+    }
+
     #[must_use]
     pub fn text(text: impl Into<String>) -> Self {
         Self {

@@ -3082,6 +3082,7 @@ pub(crate) mod tests {
             result: Some(ToolOutcome {
                 text: "src/main.rs:1: bug".into(),
                 is_error: false,
+                failure_reason: None,
                 diff: None,
                 skill: None,
                 took: None,
@@ -3895,6 +3896,7 @@ pub(crate) mod tests {
                         .collect::<Vec<_>>()
                         .join("\n"),
                     is_error: false,
+                    failure_reason: None,
                     diff: None,
                     skill: None,
                     took: None,
@@ -3911,6 +3913,7 @@ pub(crate) mod tests {
             result: Some(ToolOutcome {
                 text: "Success".into(),
                 is_error: false,
+                failure_reason: None,
                 diff: Some("-1 old();\n+1 new();".into()),
                 skill: None,
                 took: None,
@@ -4730,14 +4733,14 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_tool_call_renders_as_its_own_header_line() {
-        use cupel_agent::AgentTool;
+        use cupel_agent::{AgentTool, AgentToolResult};
         // An agent that has the bash tool, the header comes from the tool.
         let model = cupel_core::catalog::builtin_models().remove(0);
         let registry = Arc::new(cupel_core::provider::Registry::new());
         let mut options = AgentOptions::new(model, registry);
-        options.tools = vec![
-            Arc::new(cupel_coding_agent::tools::bash::BashTool::new("/tmp")) as Arc<dyn AgentTool>,
-        ];
+        let bash: Arc<dyn AgentTool> =
+            Arc::new(cupel_coding_agent::tools::bash::BashTool::new("/tmp"));
+        options.tools = vec![Arc::clone(&bash)];
         let recorder = cupel_coding_agent::session::SessionRecorder::new(
             None,
             std::path::Path::new("/tmp"),
@@ -4774,21 +4777,46 @@ pub(crate) mod tests {
                 },
             },
         };
-        app.on_agent_event(Some(tool_call(
-            "bash",
-            serde_json::json!({"command": "cargo test -p cupel-core"}),
-        )))
-        .await;
+        let args = serde_json::json!({"command": "echo 'exit 9'; exit 101"});
+        app.tool_display = ToolDisplay::Collapsed;
+        app.on_agent_event(Some(tool_call("bash", args.clone())))
+            .await;
         // A tool this agent does not have falls back to the bare name.
         app.on_agent_event(Some(tool_call("magic", serde_json::json!({"x": 1}))))
             .await;
 
+        let error = bash
+            .execute(
+                "call_bash",
+                args,
+                tokio_util::sync::CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap_err();
+        app.on_agent_event(Some(AgentEvent::ToolExecutionEnd {
+            tool_call_id: "call_bash".into(),
+            tool_name: "bash".into(),
+            result: AgentToolResult::from_tool_error(error),
+            is_error: true,
+        }))
+        .await;
         let screen = draw(&mut app, 80, 24);
-        assert!(screen.contains("$ cargo test -p cupel-core"), "{screen}");
+        assert!(
+            screen.contains("× $ echo 'exit 9'; exit 101 · exit 101"),
+            "{screen}"
+        );
+        assert!(!screen.contains("│ exit 9"), "{screen}");
         assert!(!screen.contains("[bash]"), "no raw JSON header:\n{screen}");
         assert!(!screen.contains("\"command\""), "{screen}");
         assert!(screen.contains("magic"), "{screen}");
         assert!(!screen.contains("{\"x\":1}"), "{screen}");
+        app.transcript.toggle_tool(0);
+        let expanded = draw(&mut app, 80, 24);
+        assert!(
+            expanded.contains("│ exit 9") && expanded.contains("│ Command exited with code 101"),
+            "{expanded}"
+        );
     }
 
     #[tokio::test]

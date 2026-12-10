@@ -2996,6 +2996,10 @@ fn tool_outcome(
     ToolOutcome {
         text,
         is_error,
+        failure_reason: details
+            .filter(|_| is_error)
+            .and_then(|d| d.get("failureReason")?.as_str())
+            .map(str::to_owned),
         diff,
         skill,
         took: None,
