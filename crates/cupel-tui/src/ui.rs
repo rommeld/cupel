@@ -895,6 +895,7 @@ fn render_shortcuts(frame: &mut Frame<'_>, app: &App, hints_row: Rect, theme: &T
             };
             let general = [
                 ("@", " file / cmds"),
+                ("Ctrl+G", " editor"),
                 mouse[0],
                 mouse[1],
                 ("ctrl+t", " cycle tools"),

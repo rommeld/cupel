@@ -18,10 +18,30 @@ executable, test_name, root, frontend, scenario = sys.argv[1:]
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
 original = termios.tcgetattr(slave)
+editor_env = {}
+if scenario == "editor":
+    Path(root, "test editor.py").write_text('''
+from pathlib import Path
+import sys, termios
+path = Path(sys.argv[1])
+assert termios.tcgetattr(0)[3] & termios.ICANON
+original = path.read_bytes()
+edited = "first 猫\\nsecond β\\n".encode()
+if Path("draft-path").exists():
+    assert original == edited
+    Path("failed-draft-path").write_text(str(path))
+    path.write_text("discard this failed edit")
+    sys.exit(7)
+assert original == b"draft"
+Path("draft-path").write_text(str(path))
+assert input("editor ready\\n") == "only for editor"
+path.write_bytes(edited)
+''')
+    editor_env = {"VISUAL": "python3 'test editor.py'", "EDITOR": "unused-editor"}
 child = subprocess.Popen(
     [executable, "--exact", test_name, "--nocapture"],
     stdin=slave, stdout=slave, stderr=slave, cwd=root,
-    env={**os.environ, "TERM": "xterm-256color", "CUPEL_TUI_SIGNAL_CHILD": root,
+    env={**os.environ, **editor_env, "TERM": "xterm-256color", "CUPEL_TUI_SIGNAL_CHILD": root,
          "CUPEL_STATUS_FRONTEND": frontend, "CUPEL_STATUS_SCENARIO": scenario},
 )
 output = bytearray()
@@ -30,6 +50,11 @@ output = bytearray()
 def reports():
     return [dict(pair.split(b"=", 1) for pair in body.split(b":"))
             for body in re.findall(rb"\x1b\]7501;([^\x1b]*)\x1b\\", output)]
+
+
+def drawn_text():
+    # A full redraw may advance the cursor rather than paint a space.
+    return re.sub(rb"\x1b\[[\d;]*H", b" ", re.sub(rb"\x1b\[[\d;]*m", b"", output))
 
 
 def read_output():
@@ -55,6 +80,17 @@ def wait_for(condition):
 
 try:
     wait_for(lambda: reports() and reports()[-1][b"state"] == b"idle")
+    if scenario == "editor":
+        os.write(master, b"draft\x07")
+        wait_for(lambda: b"editor ready" in output)
+        os.write(master, b"only for editor\n")
+        wait_for(lambda: "second β".encode() in drawn_text())
+        assert not Path(Path(root, "draft-path").read_text()).exists()
+        os.write(master, b"\x07")
+        wait_for(lambda: b"draft unchanged: editor exited with exit status: 7" in drawn_text())
+        assert not Path(Path(root, "failed-draft-path").read_text()).exists()
+        assert b"discard this failed edit" not in drawn_text()
+        assert all(report[b"state"] == b"idle" for report in reports())
     os.write(master, b"run\n" if frontend == "plain" else b"run\r")
     wait_for(lambda: any(report[b"state"] == b"working" for report in reports()))
     if scenario == "question":

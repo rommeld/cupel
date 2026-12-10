@@ -62,6 +62,10 @@ It reads piped input as one prompt.
 - Press `Enter` to send a prompt or queue it while the agent works. Press `Ctrl+Enter` or `Ctrl+J` to
   send a follow-up to the running agent without waiting for the turn to end. Use `Shift+Enter` to
   insert a newline. Modified Enter keys require terminal support.
+- Press `Ctrl+G` to edit the draft in `$VISUAL`, or `$EDITOR` if `$VISUAL` is unset or blank.
+  Save and quit the editor to review the draft in Cupel. Nothing is sent. For an editor that
+  opens a separate window, configure it to wait, for example `VISUAL='code --wait'`.
+  External editing is unavailable in protected sessions or after activating a remote skill.
 - Press `Esc` to cancel work. When idle, press it twice within 500 milliseconds to clear the unsent
   prompt. Use `Alt+Up` to bring queued prompts back into the input.
 - Press `Ctrl+T` to change how much tool output is shown, `Ctrl+R` to expand or collapse reasoning,

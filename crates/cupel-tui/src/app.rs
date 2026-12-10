@@ -82,6 +82,7 @@ pub struct App {
     pub steering: Vec<String>,
     pub mouse_captured: bool,
     pub mouse_toggle_requested: bool,
+    pub edit_draft_requested: bool,
     pub session_keys: std::collections::HashMap<String, String>,
     pub pending_reload: Option<ReloadTarget>,
     pub login: Option<login::LoginFlow>,
@@ -405,6 +406,7 @@ impl App {
             steering: Vec::new(),
             mouse_captured: true,
             mouse_toggle_requested: false,
+            edit_draft_requested: false,
             session_keys: std::collections::HashMap::new(),
             pending_reload: None,
             login: None,
@@ -684,6 +686,7 @@ impl App {
         self.should_quit
             || self.pending_copy.is_some()
             || self.mouse_toggle_requested
+            || self.edit_draft_requested
             || self.pending_reload.is_some()
             || self.update_requested
             || self.pending_theme.is_some()
@@ -1152,6 +1155,15 @@ impl App {
             // * the latest answer, so the everyday "grab the result"
             // gesture needs no mouse at all.
             (KeyCode::Char('o'), true, _) => self.copy_selected(),
+            (KeyCode::Char('g'), true, false) => {
+                if self.recorder.has_active_remote_skill()
+                    || cupel_coding_agent::workspace_execution::WorkspaceExecution::requested()
+                {
+                    self.notice("external editor unavailable in a restricted session; use the inline composer");
+                } else {
+                    self.edit_draft_requested = true;
+                }
+            }
             (KeyCode::Char('r'), true, _) => {
                 self.anchor_transcript(self.last_top_line);
                 self.transcript.toggle_all_reasoning();
@@ -2257,6 +2269,8 @@ impl App {
                     "  Shift+Enter  - insert a newline".to_string(),
                     "  Ctrl+Enter   - steer the running agent (or send when idle)".to_string(),
                     "  Ctrl+J       - alternative steering binding".to_string(),
+                    "  Ctrl+G       - edit the draft in $VISUAL or $EDITOR without sending"
+                        .to_string(),
                     "  Ctrl+F       - search the transcript; Enter next, Up previous, Esc close"
                         .to_string(),
                     "  Ctrl+End     - jump to the latest output (or click ↓ more)".to_string(),

@@ -23,6 +23,7 @@
 
 pub mod app;
 pub mod autocomplete;
+mod draft_editor;
 pub mod fuzzy;
 pub mod input;
 pub mod login;
@@ -57,6 +58,7 @@ use ratatui::crossterm::event::{
     PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal::{EnterAlternateScreen, enable_raw_mode};
 
 /// How the interactive session ended.
 pub enum Exit {
@@ -90,7 +92,25 @@ pub async fn run(
     // Bracketed paste makes a terminal paste arrive as one Paste
     // instead of a stream of key presses without it, every newline in the
     // pasted text would hit the Enter handler and submit a partial prompt.
-    let _ = execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste);
+    enable_input_modes(true);
+    let ratatui_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        disable_input_modes();
+        ratatui_hook(info);
+    }));
+    let result = event_loop(&mut terminal, agent, meta, recorder, questions, signals).await;
+    disable_input_modes();
+    // A hung up terminal can reject restoration. Avoid restore()'s stderr
+    // diagnostic, which can itself panic when stderr was that terminal too.
+    let _ = ratatui::try_restore();
+    result
+}
+
+fn enable_input_modes(mouse_captured: bool) {
+    if mouse_captured {
+        let _ = execute!(std::io::stdout(), EnableMouseCapture);
+    }
+    let _ = execute!(std::io::stdout(), EnableBracketedPaste);
     // Keyboard enhancement (the kitty keyboard protocol) makes the terminal report
     // modified keys as unambiguous escape codes, so Shift+Enter and Ctrl+Enter arrive
     // with their modifiers instead of plain Enter. Unsupported terminals ignore the
@@ -100,42 +120,34 @@ pub async fn run(
         std::io::stdout(),
         PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
     );
-    let ratatui_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
-        let _ = execute!(
-            std::io::stdout(),
-            DisableMouseCapture,
-            DisableBracketedPaste
-        );
-        ratatui_hook(info);
-    }));
-    let result = event_loop(&mut terminal, agent, meta, recorder, questions, signals).await;
-    // Pop what was pushed, before `restore` leaves the alternate screen it was
-    // pushed on.
+}
+
+fn disable_input_modes() {
     let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
     let _ = execute!(
         std::io::stdout(),
         DisableMouseCapture,
         DisableBracketedPaste
     );
-    // A hung up terminal can reject restoration. Avoid restore()'s stderr
-    // diagnostic, which can itself panic when stderr was that terminal too.
-    let _ = ratatui::try_restore();
-    result
 }
 
 /// Bridge crossterm's blocking `read()` into an async channel.
 ///
-/// The reader thread parks in `read()` forever, when the app quits we simply
-/// drop the receiver and let the thread die with the process. A shutdown
-/// handshake would need `poll()` with a timeout complexity that buys
-/// nothing for a process about to exit.
-fn spawn_input_thread() -> tokio::sync::mpsc::UnboundedReceiver<Event> {
+/// Closing the receiver and joining the reader gives the editor exclusive stdin.
+fn spawn_input_thread() -> (
+    tokio::sync::mpsc::UnboundedReceiver<Event>,
+    std::thread::JoinHandle<()>,
+) {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    std::thread::spawn(move || {
-        // Runs until read() errors or the receiver is dropped.
-        while let Ok(event) = ratatui::crossterm::event::read() {
+    let thread = std::thread::spawn(move || {
+        use ratatui::crossterm::event;
+        while !tx.is_closed() {
+            match event::poll(std::time::Duration::from_millis(100)) {
+                Ok(false) => continue,
+                Ok(true) => {}
+                Err(_) => break,
+            }
+            let Ok(event) = event::read() else { break };
             if is_ignored_terminal_event(&event) {
                 continue;
             }
@@ -144,7 +156,7 @@ fn spawn_input_thread() -> tokio::sync::mpsc::UnboundedReceiver<Event> {
             }
         }
     });
-    rx
+    (rx, thread)
 }
 
 /// Terminal events that Cupel never acts on. Dropping them before waking the
@@ -213,7 +225,7 @@ async fn event_loop(
     if sessions.active().meta.settings.checks_for_updates() {
         updates.check();
     }
-    let mut terminal_events = spawn_input_thread();
+    let (mut terminal_events, mut input_thread) = spawn_input_thread();
     // The spinner's clock lives outside the loop.
     let mut ticker = tokio::time::interval(std::time::Duration::from_millis(100));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -279,6 +291,43 @@ async fn event_loop(
 
         let app = sessions.active_mut();
         app.apply_pending_plugin().await;
+
+        if std::mem::take(&mut app.edit_draft_requested) {
+            match draft_editor::DraftEditor::prepare(app.input.text()) {
+                Err(error) => app.notice(format!("draft unchanged: {error}")),
+                Ok(editor) => {
+                    terminal_events.close();
+                    if input_thread.join().is_err() {
+                        break Err(std::io::Error::other("terminal input thread failed"));
+                    }
+                    disable_input_modes();
+                    if let Err(error) = terminal.show_cursor().and_then(|()| ratatui::try_restore())
+                    {
+                        break Err(error);
+                    }
+                    let edited = editor.run(&mut signals).await;
+                    if let Err(error) = enable_raw_mode()
+                        .and_then(|()| execute!(std::io::stdout(), EnterAlternateScreen))
+                    {
+                        break Err(error);
+                    }
+                    enable_input_modes(app.mouse_captured);
+                    if let Err(error) = terminal.clear() {
+                        break Err(error);
+                    }
+                    match edited {
+                        Ok(Some(text)) => {
+                            app.input
+                                .replace_range(0, app.input.text().chars().count(), &text);
+                            app.autocomplete.close();
+                        }
+                        Ok(None) => break Ok(Exit::Quit),
+                        Err(error) => app.notice(format!("draft unchanged: {error}")),
+                    }
+                    (terminal_events, input_thread) = spawn_input_thread();
+                }
+            }
+        }
 
         // Ctrl+O queued a copy, emit it as OSC 52 the "set clipboard"
         // escape sequence straight to stdout. It paints nothing, so
