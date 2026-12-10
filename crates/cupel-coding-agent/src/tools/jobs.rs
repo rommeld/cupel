@@ -76,11 +76,8 @@ impl AgentTool for JobsTool {
             return Err("Operation aborted".into());
         }
         let args: Args = serde_json::from_value(args)?;
-        let is_snapshot = match &args {
-            Args::Status { .. } | Args::Output { .. } => true,
-            Args::Wait { wait_ms, .. } => wait_ms.is_some_and(|ms| ms < DEFAULT_WAIT_MS),
-            Args::List | Args::Stop { .. } => false,
-        };
+        let short_wait =
+            matches!(args, Args::Wait { wait_ms: Some(ms), .. } if ms < DEFAULT_WAIT_MS);
         let (details, output) = match args {
             Args::List => (self.0.list()?, None),
             Args::Status { id } => self.0.inspect(&id, false)?,
@@ -102,7 +99,7 @@ impl AgentTool for JobsTool {
             }
         };
         let mut text = details.to_string();
-        if is_snapshot && details["state"] == "running" {
+        if short_wait && details["state"] == "running" {
             text.push_str(
                 "\nIf you need completion, use jobs wait and omit wait_ms instead of polling.",
             );

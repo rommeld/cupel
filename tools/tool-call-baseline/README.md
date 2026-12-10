@@ -47,11 +47,12 @@ does not upload transcripts or print session identifiers or content.
 ## Change and verification
 
 The tool description and system prompt now recommend omitting `wait_ms` when
-the assistant needs completion. A short wait or snapshot that returns a
-running job gives the same advice. The regression test failed before the
+the assistant needs completion. A short wait that returns a running job
+gives the same advice. The regression test failed before the
 change. It verifies that the advice does not discard the progress snapshot,
 and that the final result still reports the original command's deadline.
-The change does not block calls or change wait durations.
+The change does not block calls or change wait durations. The `status` and
+`output` results stay unchanged.
 
 The 100× goal is roughly **0.116 repeat polls per 1,000 paired calls** for this
 pattern. A before-and-after model run is still needed. Run both builds on the
