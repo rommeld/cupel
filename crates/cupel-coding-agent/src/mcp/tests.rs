@@ -801,8 +801,9 @@ async fn live_binding_and_grant_gate_code_mode_disclosure() {
                 assert_eq!(text.text, "\"private fixture result\"");
             } else {
                 assert!(result.is_error, "{change:?}: {result:?}");
-                assert_eq!(text.text, "MCP result withheld because the registration or read grant changed; MCP calls: #1 completed; no calls were replayed", "{change:?}");
-                assert!(result.details.is_none());
+                let diagnostic = "MCP result withheld because the registration or read grant changed; MCP calls: #1 completed; no calls were replayed";
+                assert_eq!(text.text, diagnostic, "{change:?}");
+                assert_eq!(result.details, Some(json!({"failureReason": diagnostic})), "{change:?}");
                 let export = exports.0.join("retained");
                 recorder.export_mcp_artifact(&oldest, &export).await.expect("a withheld result must not evict an artifact");
                 assert_eq!(std::fs::read(export).unwrap(), b"retained");
