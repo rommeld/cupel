@@ -4,17 +4,165 @@ Notable user-facing changes by release.
 
 ## [Unreleased]
 
-- Use `/provider xai` with `XAI_API_KEY` to select Grok 4.7. Grok 4.6, 4.5, 4.3, and both single-agent Grok 4.20 snapshots are also available through `/model`.
-- The TUI renders complete backtick-fenced code blocks in submitted requests and displays all other request text literally.
-- Gemini 4 Carbon is now the default for `/provider google`. Gemini 4 Argon stays selectable. Google starts routing direct Argon requests to Carbon on December 15, 2026. Cupel now estimates both models at the standard rate of $4 for input, $20 for output, and $0.20 for cached input per million tokens.
-- OpenRouter adds `minimax/minimax-m4` and restores `particle-ai/particle-1:free`. If you saved `recursive/flint-v1.0:free`, `stepfun/step-5-preview`, or `upstage/solar-mini4`, switch to `recursive/flint-v1.1:free`, `stepfun/step-5`, or `upstage/solar-mini-4-5`, respectively.
-- OpenRouter adds `qwen/qwen4-35b-a3b` and refreshes prices and token limits for existing models. The free `baidu/ernie-5.5-flash-preview:free` route no longer has a serving endpoint. If you saved it, choose another model or switch to the paid `baidu/ernie-5.5-flash-preview` route.
-- Update `serde_json` to 1.0.157 to resolve RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
+## [v0.56.5] - 2026-12-10
+
 - The OpenRouter catalog adds `meta/muse-ember-1.1:free` and updates price estimates for 11 models. OpenRouter no longer serves `particle-ai/particle-1:free` or `tencent/hy4-preview`. If you saved either route, switch to the paid `particle-ai/particle-1` or to `tencent/hy4`, respectively.
 
-## [0.54.0] - 2026-11-26
+- Sync the changelog after a successful release
+- Refresh the OpenRouter model catalog
+- Preserve the jobs status JSON response
+- Discourage rapid repeat polling of managed jobs
+- Document crate boundaries and local checks for agents
+- Pin the macOS test runner to macOS 26
+- Remove broken skill references
+- Restore the 16 project skills
+- Prune restored guidance after the blinded ablation
+- Enforce Rust contracts in Clippy and CI
+- Preregister the restored guidance ablation
+
+## [v0.56.4] - 2026-12-08
+
+- Use `/provider xai` with `XAI_API_KEY` to select Grok 4.7. Grok 4.6, 4.5, 4.3, and both single-agent Grok 4.20 snapshots are also available through `/model`.
+- OpenRouter adds `qwen/qwen4-35b-a3b` and refreshes prices and token limits for existing models. The free `baidu/ernie-5.5-flash-preview:free` route no longer has a serving endpoint. If you saved it, choose another model or switch to the paid `baidu/ernie-5.5-flash-preview` route.
+- Update `serde_json` to 1.0.157 to resolve RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
+
+- clean up skills
+- Allow shared project MCP defaults
+- Group token counts in the xAI billing test
+- Add direct xAI support for Grok models
+- Run workspace tests with cargo-nextest in CI
+- Run packaging tests alongside Rust checks
+- Run Clippy and macOS release builds in parallel
+- Update serde_json to 1.0.157
+- Refresh the OpenRouter model catalog
+- Bump http-body-util from 0.1.3 to 0.1.5
+- Bump libc from 0.2.186 to 0.2.191
+- Bump jsonschema from 0.63.2 to 0.64.1
+- Bump sha2 from 0.11.2 to 0.11.3
+- Bump aws-sdk-bedrockruntime from 1.156.0 to 1.158.0
+- Enforce Rust guideline rules in CI
+- Keep the Rust toolchain on stable 1.100.0
+- update cargo build tooling, move to nightly
+
+## [v0.56.3] - 2026-12-05
+
+- Fix argument parsing in the protected release test
+- Mark the approval decision as must-use
+- Allow one-time MCP approval from any page
+- Remember hosted MCP write approval per tool and project
+- Remove the link to the missing code mode walkthrough
+- describing how to add a MCP to cupel
+- version bump
+
+## [v0.56.2] - 2026-12-05
+
+- The TUI renders complete backtick-fenced code blocks in submitted requests and displays all other request text literally.
+
+- Bump the Cargo workspace to 0.56.2
+- Restore the original project skills except no-comments
+- Separate pull request checks from release automation
+- Read the compact mutation dialog in the release smoke test
+- Shrink the MCP mutation approval dialog
+- Prune agent guidance after the blinded ablation
+- Render only complete code fences in user requests
+- Enforce explicit panic and blanket-lint policies in CI
+- Allow path resolution without reading other trials
+- Isolate trial reads and writes with macOS Seatbelt
+- Fix quoting in the ablation task prompt
+- Preregister the agent context ablation
+
+## [v0.56.1] - 2026-12-04
+
+- Gemini 4 Carbon is now the default for `/provider google`. Gemini 4 Argon stays selectable. Google starts routing direct Argon requests to Carbon on December 15, 2026. Cupel now estimates both models at the standard rate of $4 for input, $20 for output, and $0.20 for cached input per million tokens.
+- OpenRouter adds `minimax/minimax-m4` and restores `particle-ai/particle-1:free`. If you saved `recursive/flint-v1.0:free`, `stepfun/step-5-preview`, or `upstage/solar-mini4`, switch to `recursive/flint-v1.1:free`, `stepfun/step-5`, or `upstage/solar-mini-4-5`, respectively.
+
+- Refresh the Google and OpenRouter model catalog
+
+## [v0.56.0] - 2026-12-03
+
+- Record the 0.54.0 release in the workspace
+- Support local MCP commands and hosted tool approvals
+- Run CI and releases from main pull requests
+
+## [v0.55.1] - 2026-12-03
 
 - Ordinary Cupel sessions can submit MCP writes to a separate broker. The broker holds the upstream credentials and runs unattended under a policy that limits tools and arguments.
+
+- Run required checks before merging pull requests
+- Add an unattended MCP policy broker
+
+## [v0.55.0] - 2026-12-03
+
+- Run CI and releases after merging develop into main
+- Check the protected musl target and preserve the macOS archive layout
+- Check the rendered mutation review instead of terminal escape sequences
+- Update changelogs on develop and release merges
+- Install the protected host under /usr/lib and report failed isolation checks
+- Verify protected writes and workspace isolation on Linux x86_64
+- Return approved MCP writes and show write availability in the TUI
+- Run protected TUI workspace tools under a separate Linux account
+- Fix stdout pipe inheritance in plain shutdown tests
+- feat(mcp): default URL registrations to OAuth
+- Limit push CI to develop
+- Run CI after merges into develop
+- fix(catalog): refresh OpenRouter and GPT-6.2
+- Document MCP registration, credentials, and mutation limits
+- Add the cupel mcp add command
+- Support MCP OAuth and bearer tokens without Apple Keychain
+- Remove the /spinoff command
+- skills: update code review skill derived from Google's code review guide
+- Benchmark MCP code mode against direct tools
+- Ship and verify versioned MCP worker bundles
+- Bump aws-config from 1.13.3 to 1.13.4
+- Bump sha2 from 0.11.1 to 0.11.2
+- Bump ignore from 0.4.34 to 0.4.35
+- Bump agent-client-protocol from 5.4.0 to 5.6.1
+- Bump grep-regex from 0.1.14 to 0.1.15
+- Document MCP plugin management and approval limits
+- Add MCP plugin management to the TUI
+- Load embedded MCP skills with user approval
+- Avoid rescanning partial SSE lines
+- Fix the Linux MCP credential lint
+- Add gated MCP credential backends
+- Fix MCP discovery after merging develop
+- Probe MCP workspace isolation on macOS
+- Report unsupported MCP authentication
+- Require real Monty worker tests in CI
+- Run approved MCP reads through Monty code mode
+- Discover anonymous MCP catalogs at session startup
+- Stop tracking four local design notes
+- Add read-only MCP registry and scoped server selection
+- Plan MCP implementation milestones and acceptance checks
+- Specify the loaded MCP list above skills at startup
+- Design persistent MCP logins and scoped plugin selection
+- Document the MCP code mode design and release criteria
+
+## [v0.54.0] - 2026-11-28
+
+- Restore the Unix foreground Bash handler after the merge
+- Resolve patch paths and render diffs off async workers
+- Check grep ranking against a pinned set of queries
+- Write Bash spill logs off the async worker
+- Stream inline Bash progress and keep UTF-8 tail boundaries
+- Share Unix supervision for foreground Bash and managed jobs
+- Rank grep files across the full search
+- Recognize more definitions and test paths in grep ranking
+- Capture grep context in the search pass
+- Stream text reads with bounded memory
+- Replace patched files atomically and preserve move modes
+- Validate Bash timeouts before spawning commands
+- Preserve source indentation in fuzzy patches
+- Validate Bash timeouts before spawning commands
+- Preserve source indentation in fuzzy patches
+- Reuse source observation IDs for retained revisions
+- Reject unknown arguments to coding tools
+
+## [v0.53.1] - 2026-11-28
+
+- The TUI caches rendered transcript lines and batches terminal events to reduce typing and scrolling lag in long sessions.
+- Markdown, `/usage`, the project trust dialog, and the question pane use more consistent theme colors. The `Answer` label stays bold magenta, and answer text uses the theme's body color.
+- `/hot-reload` applies theme changes from `settings.json`. Resumed sessions show the `Answer` label on completed turns.
+- The OpenRouter catalog adds the Gemini Pro Latest and Gemini Flash Latest aliases. The model picker scrolls past its first eight matches.
 - Model presets still select the provider, model, and thinking level. Cupel ignores legacy preset `prompt` fields and removes them the next time it saves home settings. Put instructions that apply across presets in `AGENTS.md` or `CLAUDE.md`.
 
 ## [v0.53.0] - 2026-11-26
