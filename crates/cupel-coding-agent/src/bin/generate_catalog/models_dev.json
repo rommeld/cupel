@@ -2889,10 +2889,10 @@
       },
       "deepseek/deepseek-v4.1-flash-1017": {
         "cost": {
-          "cache_read": 0.001,
+          "cache_read": 0.0025,
           "cache_write": 0.0,
-          "input": 0.02,
-          "output": 0.2,
+          "input": 0.045,
+          "output": 0.25,
           "tiers": []
         },
         "limit": {
@@ -3241,10 +3241,10 @@
       },
       "google/gemma-4-26b-a4b-it": {
         "cost": {
-          "cache_read": 0.05,
+          "cache_read": 0.045,
           "cache_write": 0.0,
           "input": 0.09,
-          "output": 0.3,
+          "output": 0.27,
           "tiers": []
         },
         "limit": {
@@ -3618,6 +3618,45 @@
           ]
         },
         "name": "Muse Ember",
+        "reasoning": true,
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "minimal",
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ]
+          }
+        ],
+        "temperature": true
+      },
+      "meta/muse-ember-1.1:free": {
+        "cost": {
+          "cache_read": 0.0,
+          "cache_write": 0.0,
+          "input": 0.0,
+          "output": 0.0,
+          "tiers": []
+        },
+        "limit": {
+          "context": 1048576,
+          "input": null,
+          "output": 524288
+        },
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "video",
+            "pdf",
+            "audio"
+          ]
+        },
+        "name": "Muse Ember 1.1 (free)",
         "reasoning": true,
         "reasoning_options": [
           {
@@ -4175,10 +4214,10 @@
       },
       "nvidia/nemotron-3-ultra-550b-a55b": {
         "cost": {
-          "cache_read": 0.1,
+          "cache_read": 0.06,
           "cache_write": 0.0,
-          "input": 0.5,
-          "output": 2.2,
+          "input": 0.3,
+          "output": 1.2,
           "tiers": []
         },
         "limit": {
@@ -4245,10 +4284,10 @@
       },
       "nvidia/nemotron-3.5-lightning": {
         "cost": {
-          "cache_read": 0.03,
+          "cache_read": 0.005,
           "cache_write": 0.0,
-          "input": 0.06,
-          "output": 0.16,
+          "input": 0.025,
+          "output": 0.1,
           "tiers": []
         },
         "limit": {
@@ -5041,43 +5080,6 @@
         ],
         "temperature": true
       },
-      "particle-ai/particle-1:free": {
-        "cost": {
-          "cache_read": 0.0,
-          "cache_write": 0.0,
-          "input": 0.0,
-          "output": 0.0,
-          "tiers": []
-        },
-        "limit": {
-          "context": 1048576,
-          "input": null,
-          "output": 131072
-        },
-        "modalities": {
-          "input": [
-            "text",
-            "image"
-          ]
-        },
-        "name": "Particle-1 (free)",
-        "reasoning": true,
-        "reasoning_options": [
-          {
-            "type": "effort",
-            "values": [
-              "none",
-              "minimal",
-              "low",
-              "medium",
-              "high",
-              "xhigh",
-              "max"
-            ]
-          }
-        ],
-        "temperature": true
-      },
       "perceptron/perceptron-mk1.5": {
         "cost": {
           "cache_read": 0.0,
@@ -5201,16 +5203,16 @@
       },
       "qwen/qwen3.7-plus": {
         "cost": {
-          "cache_read": 0.064,
-          "cache_write": 0.4,
-          "input": 0.32,
-          "output": 1.28,
+          "cache_read": 0.0448,
+          "cache_write": 0.2752,
+          "input": 0.2208,
+          "output": 0.8808,
           "tiers": [
             {
-              "cache_read": 0.192,
-              "cache_write": 1.2,
-              "input": 0.96,
-              "output": 3.84,
+              "cache_read": 0.1328,
+              "cache_write": 0.8256,
+              "input": 0.6608,
+              "output": 2.6408,
               "tier": {
                 "size": 256000
               }
@@ -5306,10 +5308,10 @@
       },
       "qwen/qwen3.8-flash": {
         "cost": {
-          "cache_read": 0.016,
-          "cache_write": 0.0,
-          "input": 0.15,
-          "output": 0.47,
+          "cache_read": 0.014,
+          "cache_write": 0.177,
+          "input": 0.113,
+          "output": 0.382,
           "tiers": []
         },
         "limit": {
@@ -5443,10 +5445,10 @@
       },
       "qwen/qwen4-35b-a3b": {
         "cost": {
-          "cache_read": 0.003,
+          "cache_read": 0.0012,
           "cache_write": 0.0,
-          "input": 0.06,
-          "output": 0.36,
+          "input": 0.024,
+          "output": 0.144,
           "tiers": []
         },
         "limit": {
@@ -5871,44 +5873,12 @@
         ],
         "temperature": true
       },
-      "tencent/hy4-preview": {
-        "cost": {
-          "cache_read": 0.042,
-          "cache_write": 0.0,
-          "input": 0.834,
-          "output": 2.501,
-          "tiers": []
-        },
-        "limit": {
-          "context": 1048576,
-          "input": 983040,
-          "output": 262144
-        },
-        "modalities": {
-          "input": [
-            "text"
-          ]
-        },
-        "name": "Hy4 preview",
-        "reasoning": true,
-        "reasoning_options": [
-          {
-            "type": "effort",
-            "values": [
-              "none",
-              "low",
-              "high"
-            ]
-          }
-        ],
-        "temperature": true
-      },
       "thinkingmachines/inkling": {
         "cost": {
-          "cache_read": 0.17,
+          "cache_read": 0.2125,
           "cache_write": 0.0,
-          "input": 1.0,
-          "output": 4.05,
+          "input": 1.25,
+          "output": 5.0625,
           "tiers": []
         },
         "limit": {
@@ -5942,10 +5912,10 @@
       },
       "thinkingmachines/inkling-2-mini": {
         "cost": {
-          "cache_read": 0.015,
+          "cache_read": 0.012,
           "cache_write": 0.0,
-          "input": 0.075,
-          "output": 0.3,
+          "input": 0.06,
+          "output": 0.24,
           "tiers": []
         },
         "limit": {
@@ -5980,8 +5950,8 @@
         "cost": {
           "cache_read": 0.03,
           "cache_write": 0.0,
-          "input": 0.3,
-          "output": 1.0,
+          "input": 0.15,
+          "output": 0.5,
           "tiers": []
         },
         "limit": {
@@ -6334,10 +6304,10 @@
       },
       "z-ai/glm-5.3-flash": {
         "cost": {
-          "cache_read": 0.03,
+          "cache_read": 0.02,
           "cache_write": 0.0,
-          "input": 0.15,
-          "output": 0.5,
+          "input": 0.105,
+          "output": 0.34,
           "tiers": []
         },
         "limit": {
