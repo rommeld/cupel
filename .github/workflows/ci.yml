@@ -54,7 +54,7 @@ jobs:
           printf 'changelog_only=%s\nrelease_sync_only=%s\n' "$changelog_only" "$release_sync_only" >> "$GITHUB_OUTPUT"
 
   audit:
-    name: Dependency checks and formatting
+    name: Format and audit
     needs: changes
     if: ${{ !cancelled() && !failure() && needs.changes.outputs.changelog_only != 'true' }}
     runs-on: ubuntu-latest
@@ -74,26 +74,6 @@ jobs:
         run: cargo deny --locked check --hide-inclusion-graph
       - name: Check formatting
         run: cargo fmt --all --check
-
-  lint:
-    name: Clippy (${{ matrix.os }})
-    needs: audit
-    if: ${{ !cancelled() && needs.audit.result == 'success' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ inputs.ref }}
-          persist-credentials: false
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Run Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Reject unwrap in production targets
-        run: cargo clippy --workspace --lib --bins --locked -- -D clippy::unwrap_used
 
   test:
     name: Tests and integration (${{ matrix.os }})
@@ -115,6 +95,10 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Reject unwrap in production targets
+        run: cargo clippy --workspace --lib --bins --locked -- -D clippy::unwrap_used
       - name: Install cargo-nextest
         uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
@@ -174,7 +158,7 @@ jobs:
 
   conclusion:
     name: CI passed
-    needs: [changes, audit, lint, test, packaging]
+    needs: [changes, audit, test, packaging]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
