@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt as _;
 
-use cupel_agent::types::MetadataMarker;
 use cupel_agent::{Agent, AgentEvent, AgentEventStream, AgentMessage};
 use cupel_coding_agent::bootstrap::Frontend;
 use cupel_coding_agent::commands;
@@ -369,9 +368,6 @@ impl App {
             .with_command_args("hot-reload", session_candidates);
         // Restored history (a resume session) exists before the App does,
         // snapshot it so the transcript can replay it as cells.
-        let restoration_warnings = agent
-            .promote_custom_metadata(&["cupel.compaction-usage"])
-            .err();
         let history = agent.state().messages;
         let mut app = Self {
             agent,
@@ -438,10 +434,7 @@ impl App {
             questions: None,
         };
         app.replay_history(&history);
-        for warning in std::mem::take(&mut app.meta.warnings)
-            .into_iter()
-            .chain(restoration_warnings)
-        {
+        for warning in std::mem::take(&mut app.meta.warnings) {
             app.notice(warning);
         }
         for warning in theme_warnings {
@@ -657,21 +650,9 @@ impl App {
                         tool_outcome(&result.content, result.details.as_ref(), result.is_error),
                     );
                 }
-                // Other custom messages are internal bookkeeping, not display.
-                AgentMessage::Custom { kind, payload, .. }
-                | AgentMessage::Metadata { kind, payload, .. }
-                    if kind == "cupel.compaction-usage" =>
-                {
-                    if let (Some(provider), Some(model), Ok(usage)) = (
-                        payload["provider"].as_str(),
-                        payload["model"].as_str(),
-                        serde_json::from_value(payload["usage"].clone()),
-                    ) {
-                        self.usage_by_model.record_usage(provider, model, &usage);
-                        self.totals = self.usage_by_model.totals();
-                    }
+                AgentMessage::Custom { .. } | AgentMessage::Metadata { .. } => {
+                    self.account_checkpoint(message);
                 }
-                AgentMessage::Custom { .. } | AgentMessage::Metadata { .. } => {}
             }
         }
         self.transcript.promote_final_answer();
@@ -1949,6 +1930,12 @@ impl App {
         self.activity.to_string()
     }
 
+    fn account_checkpoint(&mut self, message: &AgentMessage) {
+        if self.usage_by_model.record_checkpoint(message) {
+            self.totals = self.usage_by_model.totals();
+        }
+    }
+
     fn account_assistant(&mut self, assistant: &cupel_core::types::AssistantMessage) {
         // Reported tokens are spent event if the response subsequently failed.
         self.usage_by_model.record(assistant);
@@ -2776,6 +2763,7 @@ impl App {
             AgentEvent::MessageEnd { message } => {
                 // Every finalized message rides into the transcript file.
                 self.recorder.record(&message);
+                self.account_checkpoint(&message);
                 if let AgentMessage::Llm(Message::Assistant(assistant)) = &message {
                     self.account_assistant(assistant);
                 } else if let AgentMessage::Llm(Message::User(user)) = &message
@@ -2840,23 +2828,8 @@ impl App {
                 tokens_after,
                 error,
                 summary,
-                usage,
                 ..
             } => {
-                if let Some(usage) = usage {
-                    let model = self.agent.state().model;
-                    self.usage_by_model
-                        .record_usage(model.provider.as_str(), &model.id, &usage);
-                    self.totals = self.usage_by_model.totals();
-                    let message = AgentMessage::Metadata {
-                        metadata: MetadataMarker::Local,
-                        kind: "cupel.compaction-usage".into(),
-                        payload: serde_json::json!({"provider":model.provider.as_str(),"model":model.id,"usage":usage}),
-                        timestamp: cupel_core::types::now_ms(),
-                    };
-                    self.recorder.record(&message);
-                    self.agent.push_message(message);
-                }
                 let text = match error {
                     None => {
                         self.context_tokens = tokens_after;

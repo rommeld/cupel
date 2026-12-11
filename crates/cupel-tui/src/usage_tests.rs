@@ -391,21 +391,44 @@ async fn usage_is_an_open_time_snapshot_and_agent_events_keep_being_accounted() 
 
 #[tokio::test]
 async fn usage_replay_reconstructs_the_same_model_rows_without_counting_again_on_open() {
-    let old = test_app();
+    let mut old = test_app();
     let mut options = AgentOptions::new(old.agent.state().model, old.agent.registry());
+    let kind = cupel_agent::compaction::USAGE_RECORD_KIND;
+    let mut usage = Usage {
+        input: 70,
+        output: 5,
+        cache_read: 13,
+        cache_write: 3,
+        ..Usage::default()
+    };
+    usage.cost.total = 0.125;
+    let checkpoint = AgentMessage::metadata(
+        kind,
+        serde_json::json!({"provider":"test", "model":"a", "usage":usage}),
+        0,
+    );
     options.messages = vec![
         reply("a", 10, StopReason::Stop),
         reply("b", 20, StopReason::Stop),
+        checkpoint.clone(),
     ];
+    record(&mut old, "a", 10, StopReason::Stop).await;
+    record(&mut old, "b", 20, StopReason::Stop).await;
+    old.on_agent_event(Some(AgentEvent::MessageEnd {
+        message: checkpoint,
+    }))
+    .await;
+    let live = old.usage_by_model.clone();
     let mut app = App::new(Agent::new(options), old.meta, old.recorder);
     assert_eq!(app.usage_by_model.models.len(), 2);
-    assert_eq!(app.totals.input, 30);
+    assert_eq!(app.totals.input, 100);
+    assert_eq!(app.usage_by_model, live);
     for _ in 0..2 {
         open(&mut app);
         finish_loading(&mut app).await;
         app.on_terminal_event(key(KeyCode::Esc));
     }
-    assert_eq!(app.totals.input, 30);
+    assert_eq!(app.usage_by_model, live);
 }
 
 #[tokio::test]

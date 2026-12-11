@@ -6,7 +6,7 @@
 // "tests outside #[cfg(test)]" restriction lint does not apply.
 #![allow(clippy::tests_outside_test_module)]
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures_util::StreamExt as _;
@@ -42,8 +42,10 @@ struct CompactionAwareProvider {
     fail_first_turns: u32,
     turn_error: &'static str,
     fail_summarization: bool,
+    truncate_checkpoint: AtomicBool,
     wait_at_checkpoint: Option<Arc<tokio::sync::Notify>>,
     summary_requests: Mutex<Vec<Context>>,
+    minimum_turn_output: u64,
     seen_turn_requests: Mutex<Vec<(String, usize)>>,
     seen_turn_messages: Mutex<Vec<Vec<Message>>>,
 }
@@ -57,8 +59,10 @@ impl CompactionAwareProvider {
             fail_first_turns,
             turn_error,
             fail_summarization: false,
+            truncate_checkpoint: AtomicBool::new(false),
             wait_at_checkpoint: None,
             summary_requests: Mutex::new(Vec::new()),
+            minimum_turn_output: 0,
             seen_turn_requests: Mutex::new(Vec::new()),
             seen_turn_messages: Mutex::new(Vec::new()),
         }
@@ -128,20 +132,38 @@ impl Provider for CompactionAwareProvider {
                 let _ = sink.error(StopReason::Error, message);
                 return stream;
             }
-            let message = assistant(
+            let mut message = assistant(
                 model,
                 vec![AssistantContent::Text(TextContent::plain(
                     "## Goal\nSummarized history.",
                 ))],
             );
-            let _ = sink.done(StopReason::Stop, message);
+            if self.truncate_checkpoint.load(Ordering::SeqCst) {
+                message.stop_reason = StopReason::Length;
+                message.content = vec![AssistantContent::Text(TextContent::plain(
+                    "Partial summary",
+                ))];
+                message.usage = Usage {
+                    input: 400,
+                    output: options.max_tokens.unwrap(),
+                    cache_read: 17,
+                    cache_write: 3,
+                    ..Usage::default()
+                };
+            }
+            let _ = sink.done(message.stop_reason, message);
             return stream;
         }
 
         // A turn request, record what the loop actually sent.
+        let margin = options_util::context_safety_tokens(model.context_window);
+        let output = options.max_tokens.unwrap();
         assert!(
-            options_util::estimate_context_tokens_unanchored(&context)
-                + options.max_tokens.unwrap()
+            output >= self.minimum_turn_output,
+            "the reply reserve must stay intact"
+        );
+        assert!(
+            options_util::estimate_context_tokens_unanchored(&context) + output + margin
                 <= model.context_window,
             "the rendered turn must leave room for its requested output"
         );
@@ -752,15 +774,15 @@ async fn assert_compaction_persists(reason: CompactionReason) {
         ),
         "retained history must start with the summary"
     );
-    // A summary is a context replacement, not a newly produced message to
-    // record. The original prompt and even overflow errors remain events.
+    // Legacy summary prose is a context replacement. Only its usage is
+    // recorded, alongside the prompt, original responses and overflow errors.
     assert_eq!(
         first
             .iter()
             .filter(|e| matches!(e, AgentEvent::MessageEnd { .. }))
             .count(),
-        2 + fail_first_turns as usize,
-        "recording events must contain only the prompt and original responses"
+        3 + fail_first_turns as usize,
+        "recording events must also contain one checkpoint usage record"
     );
 
     let second = prompt_agent(&mut agent, "next question").await;
@@ -1006,6 +1028,90 @@ async fn fixed_prompt_over_limit_never_dispatches_even_a_checkpoint() {
     )));
     assert_eq!(provider.summarization_calls.load(Ordering::SeqCst), 0);
     assert_eq!(provider.turn_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn truncated_checkpoint_keeps_the_prior_projection_and_reports_usage() {
+    let provider = Arc::new(CompactionAwareProvider::new(0, ""));
+    let mut agent = saved_agent(Arc::clone(&provider), "Fixed prompt".into());
+    prompt_agent(&mut agent, "Start").await;
+    for record in saved_reads(&mock_model(4096), "second-giant") {
+        agent.push_message(record);
+    }
+    let prior = agent.state().messages;
+    provider.truncate_checkpoint.store(true, Ordering::SeqCst);
+    let events = prompt_agent(&mut agent, "Continue").await;
+    assert_eq!(
+        compaction_events(&events),
+        [(CompactionReason::Threshold, false)]
+    );
+    assert!(events.iter().any(|event| matches!(event,
+        AgentEvent::CompactionEnd { summary: None, usage: Some(usage), tokens_before, tokens_after, messages, .. }
+        if usage.input == 400 && usage.output == 819 && usage.cache_read == 17
+            && usage.cache_write == 3 && tokens_before == tokens_after && messages.starts_with(&prior)
+    )));
+    assert_eq!(
+        provider.turn_calls.load(Ordering::SeqCst),
+        1,
+        "only the initial fitting turn was dispatched"
+    );
+}
+
+#[tokio::test]
+async fn optional_labels_do_not_block_ten_latest_reads_that_fit() {
+    for distinct_paths in [true, false] {
+        // All distinct paths protects every read. With one path, older
+        // revisions are eligible for labels but the labels must be optional.
+        let provider = Arc::new(CompactionAwareProvider {
+            minimum_turn_output: 1024,
+            ..CompactionAwareProvider::new(0, "")
+        });
+        let model = mock_model(4096);
+        let mut registry = Registry::new();
+        registry.register(Arc::<CompactionAwareProvider>::clone(&provider));
+        let mut options = AgentOptions::new(model.clone(), Arc::new(registry));
+        options.hooks = Arc::new(SavedSession);
+        let mut reads = Vec::new();
+        for i in 0..10 {
+            let label = format!("latest-{i}");
+            let mut batch = saved_reads(&model, &label);
+            let AgentMessage::Llm(Message::ToolResult(result)) = &mut batch[1] else {
+                panic!("expected a read result");
+            };
+            let path = if distinct_paths {
+                label.as_str()
+            } else {
+                "one-file"
+            };
+            result.details = Some(
+                serde_json::json!({"checkout":"/checkout", "path":path, "observation":label, "revision":label}),
+            );
+            result.content = vec![ToolResultContent::Text(TextContent::plain(format!(
+                "[Observation: {label}]\n\n{}",
+                "x".repeat(980)
+            )))];
+            reads.push(result.clone());
+            options.messages.extend(batch.drain(..2));
+        }
+        let mut agent = Agent::new(options);
+        let events = prompt_agent(&mut agent, "Continue").await;
+        assert!(compaction_events(&events).is_empty());
+        let requests = provider.seen_turn_messages.lock().unwrap();
+        let [request] = requests.as_slice() else {
+            panic!("one fitting request must be dispatched: {events:?}")
+        };
+        let results: Vec<_> = request
+            .iter()
+            .filter_map(|message| match message {
+                Message::ToolResult(result) => Some(result.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            results, reads,
+            "records stay verbatim, without references or labels"
+        );
+    }
 }
 
 #[tokio::test]

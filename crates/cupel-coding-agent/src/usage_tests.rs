@@ -122,9 +122,28 @@ fn usage_keeps_reported_tokens_from_errors_and_aborts() {
 fn usage_history_covers_projects_and_archives_but_excludes_the_current_file() {
     let home = TempHome::new();
     let current = transcript(&home.0, "project-a/current.jsonl", 1, 1000);
-    transcript(&home.0, "project-a/older.jsonl", 1, 10);
+    let older = transcript(&home.0, "project-a/older.jsonl", 1, 10);
     transcript(&home.0, "project-b/other.jsonl", 1, 20);
-    transcript(&home.0, "project-a/archive/merged.jsonl", 1, 30);
+    let archive = transcript(&home.0, "project-a/archive/merged.jsonl", 1, 30);
+    let kind = cupel_agent::compaction::USAGE_RECORD_KIND;
+    let payload =
+        serde_json::json!({"provider":"p", "model":"m", "usage":reply("p", "m", 5).usage});
+    let records = [
+        (
+            older,
+            AgentMessage::Custom {
+                kind: kind.into(),
+                payload: payload.clone(),
+                timestamp: 0,
+            },
+        ),
+        (archive, AgentMessage::metadata(kind, payload, 0)),
+    ];
+    for (path, record) in records {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        writeln!(file, "{}", serde_json::to_string(&record).unwrap()).unwrap();
+    }
     std::fs::write(
         home.0.join("sessions/project-a/not-a-transcript.txt"),
         "not JSON",
@@ -132,7 +151,17 @@ fn usage_history_covers_projects_and_archives_but_excludes_the_current_file() {
     .unwrap();
     let history = load_history(Some(&home.0), Some(&current));
     assert_eq!(history.sessions, 3);
-    assert_eq!(history.usage.totals().input, 60);
+    let totals = history.usage.totals();
+    assert_eq!(
+        (
+            totals.input,
+            totals.output,
+            totals.cache_read,
+            totals.cache_write
+        ),
+        (70, 20, 30, 35)
+    );
+    assert!((totals.cost - 1.25).abs() < f64::EPSILON);
     assert!(history.warnings.is_empty());
     let mut all = history.usage;
     let mut current_snapshot = UsageByModel::default();
@@ -140,7 +169,7 @@ fn usage_history_covers_projects_and_archives_but_excludes_the_current_file() {
     all.merge(&current_snapshot);
     assert_eq!(
         all.totals().input,
-        1160,
+        1170,
         "memory replaces disk, it is not added to it"
     );
 }

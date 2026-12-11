@@ -7,7 +7,9 @@ use std::{
 };
 
 use cupel_agent::AgentMessage;
+use cupel_agent::compaction::USAGE_RECORD_KIND;
 use cupel_core::types::{AssistantMessage, Message, Usage};
+use serde::Deserialize;
 
 use crate::session::{TRANSCRIPT_VERSION, TranscriptHeader};
 
@@ -24,6 +26,7 @@ pub struct UsageTotals {
     pub input: u64,
     pub output: u64,
     pub cache_read: u64,
+    pub cache_write: u64,
     pub cost: f64,
 }
 
@@ -32,6 +35,7 @@ impl UsageTotals {
         self.input += usage.input;
         self.output += usage.output;
         self.cache_read += usage.cache_read;
+        self.cache_write += usage.cache_write;
         self.cost += usage.cost.total;
     }
 
@@ -39,7 +43,30 @@ impl UsageTotals {
         self.input += other.input;
         self.output += other.output;
         self.cache_read += other.cache_read;
+        self.cache_write += other.cache_write;
         self.cost += other.cost;
+    }
+}
+
+/// Usage attributed to the requested route, separate from a conversation reply.
+#[derive(Deserialize)]
+pub struct CheckpointUsage<'a> {
+    pub provider: &'a str,
+    pub model: &'a str,
+    pub usage: Usage,
+}
+
+/// Decode both current local metadata and legacy custom accounting records.
+#[must_use]
+pub fn checkpoint_usage(message: &AgentMessage) -> Option<CheckpointUsage<'_>> {
+    match message {
+        AgentMessage::Metadata { kind, payload, .. }
+        | AgentMessage::Custom { kind, payload, .. }
+            if kind == USAGE_RECORD_KIND =>
+        {
+            CheckpointUsage::deserialize(payload).ok()
+        }
+        _ => None,
     }
 }
 
@@ -65,6 +92,15 @@ impl UsageByModel {
             model: model.to_string(),
         };
         self.models.entry(key).or_default().add_usage(usage);
+    }
+
+    /// Account for a checkpoint record, returning whether it carried usage.
+    pub fn record_checkpoint(&mut self, message: &AgentMessage) -> bool {
+        let Some(record) = checkpoint_usage(message) else {
+            return false;
+        };
+        self.record_usage(record.provider, record.model, &record.usage);
+        true
     }
 
     pub fn merge(&mut self, other: &Self) {
@@ -203,16 +239,9 @@ fn read_usage(path: &Path) -> Result<(UsageByModel, Vec<String>), String> {
         }
         match serde_json::from_str::<AgentMessage>(&line) {
             Ok(AgentMessage::Llm(Message::Assistant(assistant))) => usage.record(&assistant),
-            Ok(AgentMessage::Custom { kind, payload, .. }) if kind == "cupel.compaction-usage" => {
-                if let (Some(provider), Some(model), Ok(tokens)) = (
-                    payload["provider"].as_str(),
-                    payload["model"].as_str(),
-                    serde_json::from_value::<Usage>(payload["usage"].clone()),
-                ) {
-                    usage.record_usage(provider, model, &tokens);
-                }
+            Ok(message) => {
+                usage.record_checkpoint(&message);
             }
-            Ok(_) => {}
             Err(error) => {
                 warnings.push(format!("Skipped {}:{line_number}: {error}", path.display()));
             }

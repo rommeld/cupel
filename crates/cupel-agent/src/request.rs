@@ -90,10 +90,11 @@ pub(crate) async fn render(
     hooks: &dyn AgentHooks,
     request_messages: &[AgentMessage],
     closed_prefix: Option<&refold::Prefix>,
+    turn_labels: bool,
 ) -> Context {
     let mut transformed = hooks.transform_context(context.messages.clone()).await;
     let prefix = closed_prefix.filter(|prefix| {
-        !prefix.edits.is_empty()
+        (!prefix.edits.is_empty() || (turn_labels && !prefix.turn_labels.is_empty()))
             && transformed.get(..prefix.end) == context.messages.get(..prefix.end)
     });
     // Supplemental state is background for the current assignment. Appending
@@ -145,10 +146,17 @@ pub(crate) async fn render(
                 } else {
                     index
                 };
-                if let Message::ToolResult(result) = actual
-                    && let Some(content) = prefix.edits.get(&source)
-                {
-                    result.content.clone_from(content);
+                if let Message::ToolResult(result) = actual {
+                    if let Some(content) = prefix.edits.get(&source) {
+                        result.content.clone_from(content);
+                    }
+                    if turn_labels
+                        && let Some(label) = prefix.turn_labels.get(&source)
+                        && let [cupel_core::types::ToolResultContent::Text(text)] =
+                            result.content.as_mut_slice()
+                    {
+                        text.text.push_str(label);
+                    }
                 }
             }
         }

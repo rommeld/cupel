@@ -7,9 +7,13 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
-    use cupel_agent::{Agent, AgentEvent, AgentMessage, AgentOptions};
+    use cupel_agent::compaction::{self, SUMMARIZATION_SYSTEM_PROMPT};
+    use cupel_agent::{
+        Agent, AgentContext, AgentEvent, AgentMessage, AgentOptions, CompactionConfig,
+    };
     use cupel_coding_agent::bootstrap::{self, Frontend};
     use cupel_coding_agent::session::{self, SessionRecorder};
+    use cupel_coding_agent::usage::{self, UsageByModel};
     use cupel_core::event_stream::{AssistantMessageStream, assistant_message_channel};
     use cupel_core::options_util;
     use cupel_core::provider::{Provider, Registry};
@@ -184,11 +188,11 @@ mod tests {
 
     async fn build(
         project: &Project,
-        script: &Arc<Script>,
+        script: &Arc<impl Provider + 'static>,
         history: Vec<AgentMessage>,
     ) -> (Agent, SessionRecorder) {
         let mut registry = Registry::new();
-        registry.register(Arc::<Script>::clone(script));
+        registry.register(Clone::clone(script) as Arc<dyn Provider>);
         let cwd = project.0.join("worktree");
         let home = project.0.join("home");
         let mut ingredients =
@@ -205,15 +209,236 @@ mod tests {
         (Agent::new(options), recorder)
     }
 
-    async fn run(agent: &mut Agent, recorder: &mut SessionRecorder, prompt: &str) {
+    async fn run(agent: &mut Agent, recorder: &mut SessionRecorder, prompt: &str) -> UsageByModel {
         recorder.before_prompt(prompt).await;
         let mut events = agent.prompt_text(prompt).unwrap();
+        let mut usage = UsageByModel::default();
         while let Some(event) = events.next().await {
             if let AgentEvent::MessageEnd { message } = event {
                 recorder.record(&message);
+                if let AgentMessage::Llm(Message::Assistant(reply)) = &message {
+                    usage.record(reply);
+                } else {
+                    usage.record_checkpoint(&message);
+                }
             }
         }
         agent.wait_for_idle().await;
+        usage
+    }
+
+    #[derive(Default)]
+    struct Checkpoints {
+        summaries: Mutex<Vec<Context>>,
+        turns: Mutex<Vec<Context>>,
+    }
+
+    impl Provider for Checkpoints {
+        fn api(&self) -> &str {
+            "refold-checkpoints"
+        }
+
+        fn stream(
+            &self,
+            model: &Model,
+            context: Context,
+            options: StreamOptions,
+        ) -> AssistantMessageStream {
+            let (summary, stop_reason, output) =
+                if context.system_prompt.as_deref() == Some(SUMMARIZATION_SYSTEM_PROMPT) {
+                    let mut summaries = self.summaries.lock().unwrap();
+                    summaries.push(context);
+                    match summaries.len() {
+                        1 => ("First checkpoint prose", StopReason::Stop, 12),
+                        2 => ("Second checkpoint prose", StopReason::Stop, 13),
+                        _ => (
+                            "Incomplete prose",
+                            StopReason::Length,
+                            options.max_tokens.unwrap(),
+                        ),
+                    }
+                } else {
+                    let sent = serde_json::to_string(&context.messages).unwrap();
+                    assert!(sent.contains(ASSIGNMENT));
+                    assert!(
+                        !sent.contains("cupel.compaction-usage")
+                            && !sent.contains("cupel.refold-checkpoint")
+                    );
+                    self.turns.lock().unwrap().push(context);
+                    ("Done.", StopReason::Stop, 4)
+                };
+            let mut usage = Usage {
+                input: 400,
+                output,
+                cache_read: 17,
+                cache_write: 3,
+                ..Usage::default()
+            };
+            usage.cost.total = 0.125;
+            let reply = AssistantMessage {
+                content: vec![AssistantContent::Text(TextContent::plain(summary))],
+                stop_reason,
+                api: model.api.clone(),
+                provider: model.provider.clone(),
+                model: model.id.clone(),
+                response_model: None,
+                response_id: None,
+                replay_items: None,
+                usage,
+                error_message: None,
+                error_kind: None,
+                timestamp: 0,
+            };
+            let (stream, sink) = assistant_message_channel();
+            let _ = sink.done(stop_reason, reply);
+            stream
+        }
+    }
+
+    fn seed_reads(
+        agent: &Agent,
+        recorder: &mut SessionRecorder,
+        cwd: &str,
+        path: &str,
+    ) -> ToolResultContent {
+        let model = agent.state().model;
+        let reply = AssistantMessage {
+            content: Vec::new(),
+            stop_reason: StopReason::Stop,
+            api: model.api,
+            provider: model.provider,
+            model: model.id,
+            response_model: None,
+            response_id: None,
+            replay_items: None,
+            usage: Usage::default(),
+            error_message: None,
+            error_kind: None,
+            timestamp: 0,
+        };
+        let historical = ToolResultContent::Text(TextContent::plain(format!(
+            "[Historical read]\n\n{}",
+            path.repeat(2000)
+        )));
+        for (revision, content) in [
+            ("old", historical.clone()),
+            (
+                "new",
+                ToolResultContent::Text(TextContent::plain("[Current read]\n\nsmall")),
+            ),
+        ] {
+            let id = format!("{path}-{revision}");
+            let assistant = AgentMessage::Llm(Message::Assistant(AssistantMessage {
+                content: vec![call(id.clone(), "read", json!({"path":path}))],
+                stop_reason: StopReason::ToolUse,
+                ..reply.clone()
+            }));
+            let result = AgentMessage::Llm(Message::ToolResult(ToolResultMessage {
+                tool_call_id: id,
+                tool_name: "read".into(),
+                content: vec![content],
+                details: Some(
+                    json!({"checkout":cwd,"path":path,"revision":revision,"observation":revision}),
+                ),
+                is_error: false,
+                timestamp: 0,
+            }));
+            for record in [assistant, result, AgentMessage::user_text("Keep working.")] {
+                recorder.record(&record);
+                agent.push_message(record);
+            }
+        }
+        // Close another turn so the old read is outside the protected tail.
+        let closing = AgentMessage::Llm(Message::Assistant(reply));
+        recorder.record(&closing);
+        agent.push_message(closing);
+        historical
+    }
+
+    #[tokio::test]
+    async fn checkpoints_resume_with_exact_coverage_and_usage() {
+        let project = Project::new();
+        let cwd = project.0.join("worktree");
+        let provider = Arc::new(Checkpoints::default());
+        let (mut agent, mut recorder) = build(&project, &provider, Vec::new()).await;
+        let mut model = agent.state().model;
+        model.context_window = 4096;
+        agent.set_model(model.clone());
+        // A successful turn before the first large read leaves a realistic
+        // transcript and gives the recorder its opening assignment.
+        let mut live = run(&mut agent, &mut recorder, ASSIGNMENT).await;
+        let old = seed_reads(
+            &agent,
+            &mut recorder,
+            cwd.to_str().unwrap(),
+            "covered-first",
+        );
+        let saved = recorder.transcript().unwrap().to_path_buf();
+        let (_, before_checkpoint) = session::load_transcript(&saved).unwrap();
+        live.merge(&run(&mut agent, &mut recorder, "Checkpoint the first batch.").await);
+        let (_, history) = session::load_transcript(&saved).unwrap();
+        assert!(history.starts_with(&before_checkpoint));
+        drop(agent);
+        drop(recorder);
+
+        let (mut agent, mut recorder) = build(&project, &provider, history).await;
+        agent.set_model(model.clone());
+        live.merge(&run(&mut agent, &mut recorder, "Resume.").await);
+        assert_eq!(
+            provider.summaries.lock().unwrap().len(),
+            1,
+            "resume must not repeat checkpoint work"
+        );
+        seed_reads(&agent, &mut recorder, cwd.to_str().unwrap(), "new-second");
+        live.merge(&run(&mut agent, &mut recorder, "Continue.").await);
+        let (_, history) = session::load_transcript(&saved).unwrap();
+        drop(agent);
+        drop(recorder);
+
+        let (mut agent, mut recorder) = build(&project, &provider, history).await;
+        agent.set_model(model);
+        seed_reads(&agent, &mut recorder, cwd.to_str().unwrap(), "new-third");
+        live.merge(&run(&mut agent, &mut recorder, "Continue.").await);
+        let summaries = std::mem::take(&mut *provider.summaries.lock().unwrap());
+        let [first, second, rejected] = summaries.as_slice() else {
+            panic!("expected three checkpoint requests")
+        };
+        let first = serde_json::to_string(&first.messages).unwrap();
+        let id = label(&first, "[Recorded turn ");
+        let second = serde_json::to_string(&second.messages).unwrap();
+        assert_eq!(second.matches("First checkpoint prose").count(), 1);
+        assert!(second.contains("new-second") && !second.contains("covered-first"));
+        let rejected = serde_json::to_string(&rejected.messages).unwrap();
+        assert_eq!(rejected.matches("Second checkpoint prose").count(), 1);
+        assert!(
+            rejected.contains("new-third")
+                && !rejected.contains("new-second")
+                && !rejected.contains("covered-first")
+        );
+        let restore = agent
+            .tools()
+            .iter()
+            .find(|tool| tool.name() == "restore_history")
+            .unwrap();
+        let restored = restore
+            .execute(
+                "exact",
+                json!({"id":id}),
+                tokio_util::sync::CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(restored.content.last(), Some(&old));
+        assert_eq!(live.totals().cache_read, 7 * 17);
+        assert_eq!(live.totals().cache_write, 7 * 3);
+        assert_eq!(live.totals().output, 4 * 4 + 12 + 13 + 819);
+        let reopened = usage::load_history(Some(&project.0.join("home")), None);
+        assert!(reopened.warnings.is_empty());
+        assert_eq!(
+            reopened.usage, live,
+            "disk and live token, cache and billed-cost totals match"
+        );
     }
 
     #[tokio::test]
@@ -239,8 +464,7 @@ mod tests {
         let (_, appended) = session::load_transcript(&saved).unwrap();
         assert_eq!(&appended[..history.len()], history.as_slice());
 
-        let replay = script.0.lock().unwrap();
-        let requests = &replay.requests;
+        let requests = std::mem::take(&mut script.0.lock().unwrap().requests);
         assert_eq!(requests.len(), 22);
         let raw_trace = Context {
             messages: history
@@ -336,14 +560,106 @@ mod tests {
         };
         let raw_8 = estimate(&baseline(requests[8].messages.len()));
         let dedup_8 = estimate(&requests[8]);
-        let raw_16 = estimate(&baseline(requests[15].messages.len() + 2));
+        let second_boundary = baseline(requests[15].messages.len() + 2);
+        let raw_16 = estimate(&second_boundary);
+        let dedup_16 = dedup_only(&project, second_boundary.messages.clone()).await;
         let fold_16 = estimate(folded);
         assert!(
-            dedup_8 < raw_8 && fold_16 + (raw_8 - dedup_8) < raw_16,
+            dedup_8 < raw_8 && fold_16 < dedup_16 && dedup_16 < raw_16,
             "deduplication and folding must both reduce input on the recorded trace"
         );
         eprintln!(
-            "fixture estimated input tokens: dedup {raw_8} -> {dedup_8}; combined at second boundary {raw_16} -> {fold_16}"
+            "fixture estimated input tokens: dedup {raw_8} -> {dedup_8}; second boundary raw {raw_16}, dedup {dedup_16}, combined {fold_16}"
         );
+        legacy_comparison(&agent, second_boundary).await;
+    }
+
+    async fn dedup_only(project: &Project, mut messages: Vec<Message>) -> u64 {
+        for message in &mut messages {
+            if let Message::Assistant(assistant) = message {
+                for block in &mut assistant.content {
+                    if let AssistantContent::Text(text) = block {
+                        text.text = text.text.replace("[[refold ", "[[nofold ");
+                    }
+                }
+            }
+        }
+        let provider = Arc::new(Checkpoints::default());
+        let history = messages.into_iter().map(AgentMessage::Llm).collect();
+        let (mut agent, _) = build(project, &provider, history).await;
+        let mut events = agent.prompt(Vec::new()).unwrap();
+        while events.next().await.is_some() {}
+        agent.wait_for_idle().await;
+        let requests = provider.turns.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        options_util::estimate_context_tokens_unanchored(&requests[0])
+    }
+
+    async fn legacy_comparison(agent: &Agent, mut request: Context) {
+        let state = agent.state();
+        request.system_prompt = Some(state.system_prompt.clone());
+        request
+            .tools
+            .as_mut()
+            .unwrap()
+            .retain(|tool| tool.name != "restore_history");
+        let raw = options_util::estimate_context_tokens_unanchored(&request);
+        let provider = Arc::new(Checkpoints::default());
+        let mut registry = Registry::new();
+        registry.register(Arc::<Checkpoints>::clone(&provider));
+        let registry = Arc::new(registry);
+        for (window, expect_summary) in [(4096, false), (1536, true)] {
+            let mut model = state.model.clone();
+            model.api = provider.api().into();
+            model.context_window = window;
+            let mut context = AgentContext {
+                system_prompt: state.system_prompt.clone(),
+                messages: request
+                    .messages
+                    .iter()
+                    .cloned()
+                    .map(AgentMessage::Llm)
+                    .collect(),
+                tools: agent
+                    .tools()
+                    .iter()
+                    .filter(|tool| tool.name() != "restore_history")
+                    .cloned()
+                    .collect(),
+            };
+            let outcome = compaction::compact(
+                &mut context,
+                &registry,
+                &model,
+                None,
+                &CompactionConfig::default(),
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            assert!(outcome.pruned_tool_results > 0);
+            assert_eq!(outcome.summary.is_some(), expect_summary);
+            let projected = Context {
+                messages: context
+                    .messages
+                    .into_iter()
+                    .filter_map(|record| match record {
+                        AgentMessage::Llm(message) => Some(message),
+                        _ => None,
+                    })
+                    .collect(),
+                ..request.clone()
+            };
+            let next = options_util::estimate_context_tokens_unanchored(&projected);
+            let summary = provider
+                .summaries
+                .lock()
+                .unwrap()
+                .last()
+                .map_or(0, options_util::estimate_context_tokens_unanchored);
+            eprintln!(
+                "fixture legacy window {window}: raw {raw}; next input {next}; checkpoint input {summary}"
+            );
+        }
     }
 }

@@ -13,8 +13,8 @@
 //! Like `.cupel/` scaffolding, the transcript is created lazily on the
 //! first agent interaction. Launching and quitting cupel leaves no trace.
 //! Persisted history is never rewritten by compaction (compaction only
-//! mutates a run's private context snapshot), so a transcript is always the
-//! full conversation, resume replays it and the loop re compacts as needed.
+//! mutates a run's private context snapshot). Resume replays the full
+//! conversation and restores accepted ReFold checkpoints from local records.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -85,10 +85,7 @@ pub fn find_latest(home: Option<&Path>, cwd: &Path) -> Option<PathBuf> {
         })
 }
 
-/// One row of the session listing. There is no stored summary in a
-/// transcript (compaction summaries live only inside a run's context
-/// snapshot and are never persisted), so the closest human readable label
-/// is the session's first user prompt, plus countable facts.
+/// One row of the session listing, labeled with the first user prompt.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionSummary {
     pub id: String,

@@ -18,6 +18,7 @@ pub(crate) const CHUNK_TURNS: usize = 8;
 const RECENT_TURNS: usize = 2;
 const NOTE_KIND: &str = "refold-note";
 const CHECKPOINT_KIND: &str = "refold-checkpoint";
+const CHECKPOINT_RECORD: &str = "cupel.refold-checkpoint";
 const HINT: &str = "[[refold ";
 
 pub const RESTORE_TOOL: &str = "restore_history";
@@ -51,8 +52,13 @@ pub(crate) fn archive_note(id: &str, progress: &str) -> AgentMessage {
     note(NOTE_KIND, format!("[Archived turn {id}] {progress}"))
 }
 
-pub(crate) fn checkpoint_note(text: &str) -> AgentMessage {
-    note(CHECKPOINT_KIND, text.to_owned())
+pub(crate) fn checkpoint_record(checkout: &str, summary: &str, batches: &[Batch]) -> AgentMessage {
+    let covered: Vec<_> = batches.iter().map(|batch| &batch.id).collect();
+    AgentMessage::metadata(
+        CHECKPOINT_RECORD,
+        serde_json::json!({"checkout": checkout, "summary": summary, "covered": covered}),
+        cupel_core::types::now_ms(),
+    )
 }
 
 pub(crate) fn checkpoint_text(message: &AgentMessage) -> Option<&str> {
@@ -264,6 +270,88 @@ pub(crate) struct Batch {
     pub id: String,
 }
 
+pub(crate) fn project_checkpoint<'a>(
+    messages: &[AgentMessage],
+    summary: &str,
+    batches: impl IntoIterator<Item = &'a Batch>,
+) -> Vec<AgentMessage> {
+    let mut projected = vec![note(CHECKPOINT_KIND, summary.to_owned())];
+    let mut next = 0;
+    for batch in batches {
+        let kept = messages[next..batch.range.start]
+            .iter()
+            .filter(|m| checkpoint_text(m).is_none());
+        projected.extend(kept.cloned());
+        projected.push(archive_note(&batch.id, "Covered by the checkpoint."));
+        next = batch.range.end;
+    }
+    let kept = messages[next..]
+        .iter()
+        .filter(|m| checkpoint_text(m).is_none());
+    projected.extend(kept.cloned());
+    projected
+}
+
+/// Rebuild the checkpoint projection from the append-only transcript. Resolve
+/// only eligible, unambiguous IDs recorded before their checkpoint.
+pub(crate) fn replay_checkpoints(messages: &mut Vec<AgentMessage>, checkout: &str) {
+    if messages
+        .iter()
+        .any(|message| checkpoint_text(message).is_some())
+    {
+        return;
+    }
+    let records = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(index, message)| match message {
+            AgentMessage::Metadata { kind, payload, .. }
+                if kind == CHECKPOINT_RECORD && payload["checkout"].as_str() == Some(checkout) =>
+            {
+                Some((
+                    index,
+                    payload["summary"].as_str()?,
+                    payload["covered"].as_array()?,
+                ))
+            }
+            _ => None,
+        });
+    let mut records = records.peekable();
+    if records.peek().is_none() {
+        return;
+    }
+    let batches = eligible(messages, closed_prefix(messages), checkout);
+    let mut by_id = HashMap::new();
+    for batch in &batches {
+        by_id
+            .entry(batch.id.as_str())
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(batch));
+    }
+    let mut summary = None;
+    let mut covered = HashSet::new();
+    for (index, text, ids) in records {
+        let resolved = ids.iter().map(|id| {
+            let batch = by_id.get(id.as_str()?)?.as_ref()?;
+            (batch.range.end <= index).then_some(batch.id.as_str())
+        });
+        let Some(ids): Option<Vec<_>> = resolved.collect() else {
+            break;
+        };
+        if ids.is_empty() || text.trim().is_empty() {
+            break;
+        }
+        covered.extend(ids);
+        summary = Some(text);
+    }
+    if let Some(summary) = summary {
+        let archived = batches
+            .iter()
+            .filter(|batch| covered.contains(batch.id.as_str()));
+        *messages = project_checkpoint(messages, summary, archived);
+    }
+}
+
 /// Iterate assistant/results without crossing a user or local record. Adjacent
 /// tool results that don't belong to the batch make the whole group ineligible.
 fn batch_ranges<'a, T>(
@@ -309,6 +397,7 @@ pub(crate) fn closed_prefix(messages: &[AgentMessage]) -> usize {
 pub(crate) struct Prefix {
     pub end: usize,
     pub edits: HashMap<usize, Vec<ToolResultContent>>,
+    pub turn_labels: HashMap<usize, String>,
 }
 
 impl Prefix {
@@ -326,7 +415,7 @@ impl Prefix {
                 })
             })
             .collect();
-        render_prefix(&mut projected, checkout);
+        deduplicate(&mut projected, checkout);
         let edits = projected
             .into_iter()
             .zip(&messages[..end])
@@ -340,7 +429,20 @@ impl Prefix {
                 (rendered.content != original.content).then_some((index, rendered.content))
             })
             .collect();
-        Self { end, edits }
+        let turn_labels = eligible(messages, end, checkout)
+            .into_iter()
+            .map(|batch| {
+                (
+                    batch.range.end - 1,
+                    format!("\n\n[Recorded turn {}]", batch.id),
+                )
+            })
+            .collect();
+        Self {
+            end,
+            edits,
+            turn_labels,
+        }
     }
 }
 
@@ -373,28 +475,6 @@ pub(crate) fn eligible(messages: &[AgentMessage], end: usize, checkout: &str) ->
         }
     }
     batches
-}
-
-/// Stamp the available turn IDs on the request only, after computing the IDs
-/// from the original records and resolving any exact-preview references.
-fn render_prefix(messages: &mut [Message], checkout: &str) {
-    let mut labels = Vec::new();
-    for range in batch_ranges(messages, |message| Some(message)) {
-        let batch = &messages[range.clone()];
-        if batch[1..].iter().all(|message| matches!(message, Message::ToolResult(result) if preview(result, checkout).is_some()))
-            && let Some(id) = batch_id(batch)
-        {
-            labels.push((range.end - 1, id));
-        }
-    }
-    deduplicate(messages, checkout);
-    for (index, id) in labels {
-        if let Message::ToolResult(result) = &mut messages[index]
-            && let [ToolResultContent::Text(text)] = result.content.as_mut_slice()
-        {
-            text.text.push_str(&format!("\n\n[Recorded turn {id}]"));
-        }
-    }
 }
 
 fn valid_id(id: &str, prefix: char) -> bool {

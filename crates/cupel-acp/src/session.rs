@@ -8,6 +8,7 @@ use agent_client_protocol::{Error, Result};
 use cupel_agent::{Agent, AgentEvent, AgentMessage, AgentOptions};
 use cupel_coding_agent::session::{self, SessionRecorder};
 use cupel_coding_agent::settings::DEFAULT_PRESET;
+use cupel_coding_agent::usage;
 use cupel_coding_agent::{bootstrap, startup};
 use cupel_core::provider::Registry;
 use futures_util::StreamExt as _;
@@ -229,6 +230,8 @@ fn account(message: &AgentMessage, used: &mut u64, cost: &mut f64) {
             *used = reported;
         }
         *cost += usage.cost.total;
+    } else if let Some(checkpoint) = usage::checkpoint_usage(message) {
+        *cost += checkpoint.usage.cost.total;
     }
 }
 

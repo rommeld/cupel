@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use cupel_core::{
     provider::Registry,
     types::{
-        AssistantContent, Context, Message, Model, StreamOptions, ToolResultContent,
+        AssistantContent, Context, Message, Model, StopReason, StreamOptions, ToolResultContent,
         UserContentBody,
     },
 };
@@ -28,6 +28,9 @@ use crate::types::{AgentContext, AgentHooks, AgentMessage};
 /// Marker prefixed to the summary user message. Doubles as the way to find
 /// the previous summary for iterative updates.
 pub const COMPACTION_MARKER: &str = "[Conversation summary - earlier history was compacted]";
+
+/// The local accounting record for usage reported by a checkpoint request.
+pub const USAGE_RECORD_KIND: &str = "cupel.compaction-usage";
 
 /// Thresholds and retention settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -568,7 +571,7 @@ pub(crate) async fn checkpoint_refold(
     cancel: &CancellationToken,
     hooks: &dyn AgentHooks,
     checkout: &str,
-) -> Result<CompactionOutcome, CompactionError> {
+) -> Result<(CompactionOutcome, AgentMessage), CompactionError> {
     let mut eligible = refold::eligible(
         &context.messages,
         refold::closed_prefix(&context.messages),
@@ -610,38 +613,18 @@ pub(crate) async fn checkpoint_refold(
     )
     .await?;
     let tokens_before = estimate_context_tokens(context);
-    let mut summarized_messages = 0;
-    let mut next = 0;
-    let mut messages = vec![refold::checkpoint_note(&summary)];
-    for batch in eligible {
-        messages.extend(
-            context.messages[next..batch.range.start]
-                .iter()
-                .filter(|message| refold::checkpoint_text(message).is_none())
-                .cloned(),
-        );
-        messages.push(refold::archive_note(
-            &batch.id,
-            "Covered by the checkpoint.",
-        ));
-        summarized_messages += batch.range.len();
-        next = batch.range.end;
-    }
-    messages.extend(
-        context.messages[next..]
-            .iter()
-            .filter(|message| refold::checkpoint_text(message).is_none())
-            .cloned(),
-    );
-    context.messages = messages;
-    Ok(CompactionOutcome {
+    let summarized_messages = eligible.iter().map(|batch| batch.range.len()).sum();
+    let record = refold::checkpoint_record(checkout, &summary, &eligible);
+    context.messages = refold::project_checkpoint(&context.messages, &summary, &eligible);
+    let outcome = CompactionOutcome {
         tokens_before,
         tokens_after: estimate_context_tokens(context),
         summarized_messages,
         pruned_tool_results: 0,
         summary: Some(summary),
         usage: Some(usage),
-    })
+    };
+    Ok((outcome, record))
 }
 
 struct CheckpointInput<'a> {
@@ -760,12 +743,16 @@ async fn summarize(
         .collect::<Vec<_>>()
         .join("\n");
     if cancel.is_cancelled()
+        || response.stop_reason != StopReason::Stop
         || summary.trim().is_empty()
         || summary.len() as u64 > max_tokens * 4
         || response.usage.output > max_tokens
     {
         return Err(CompactionError::SummarizationFailed {
-            message: "checkpoint cancelled, empty, or exceeded the output allowance".into(),
+            message: format!(
+                "checkpoint cancelled, empty, incomplete ({:?}), or exceeded the output allowance",
+                response.stop_reason
+            ),
             usage: Some(Box::new(response.usage)),
         });
     }
