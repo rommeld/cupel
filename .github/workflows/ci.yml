@@ -54,7 +54,7 @@ jobs:
           printf 'changelog_only=%s\nrelease_sync_only=%s\n' "$changelog_only" "$release_sync_only" >> "$GITHUB_OUTPUT"
 
   audit:
-    name: Dependency checks and formatting
+    name: Format and audit
     needs: changes
     if: ${{ !cancelled() && !failure() && needs.changes.outputs.changelog_only != 'true' }}
     runs-on: ubuntu-latest
