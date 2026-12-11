@@ -293,4 +293,4 @@ See the [client setup examples](crates/cupel-acp/examples/) for Zed and OpenHand
 ## More
 
 - [Contributing and workspace layout](CONTRIBUTING.md)
-- [Changelog](CHANGELOG.md)
+- [Published releases](https://github.com/rommeld/cupel/releases)

@@ -6,57 +6,13 @@ on:
       ref:
         type: string
         required: true
-    outputs:
-      release_sync_only:
-        value: ${{ jobs.changes.outputs.release_sync_only }}
 
 permissions:
   contents: read
 
 jobs:
-  changes:
-    name: Check release sync diff
-    if: >-
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      github.event.pull_request.head.ref == 'automation/published-changelog' &&
-      github.event.pull_request.user.login == 'github-actions[bot]' &&
-      github.event.pull_request.author_association == 'NONE'
-    runs-on: ubuntu-latest
-    outputs:
-      changelog_only: ${{ steps.diff.outputs.changelog_only }}
-      release_sync_only: ${{ steps.diff.outputs.release_sync_only }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ inputs.ref }}
-          fetch-depth: 2
-          persist-credentials: false
-      - name: Check the merge against its first parent
-        id: diff
-        shell: bash
-        env:
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
-        run: |
-          changelog_only=false
-          release_sync_only=false
-          if parent=$(git rev-parse --verify --quiet HEAD^2) && [[ "$parent" == "$PR_HEAD" ]]; then
-            files=$(git diff --name-status --no-renames --ignore-submodules=none HEAD^1 HEAD --)
-            case "$files" in
-              $'M\tCHANGELOG.md')
-                changelog_only=true
-                release_sync_only=true
-                ;;
-              $'M\tCargo.lock\nM\tCargo.toml'|$'M\tCHANGELOG.md\nM\tCargo.lock\nM\tCargo.toml')
-                release_sync_only=true
-                ;;
-            esac
-          fi
-          printf 'changelog_only=%s\nrelease_sync_only=%s\n' "$changelog_only" "$release_sync_only" >> "$GITHUB_OUTPUT"
-
   audit:
     name: Format and audit
-    needs: changes
-    if: ${{ !cancelled() && !failure() && needs.changes.outputs.changelog_only != 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -78,7 +34,6 @@ jobs:
   test:
     name: Tests and integration (${{ matrix.os }})
     needs: audit
-    if: ${{ !cancelled() && needs.audit.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -135,7 +90,6 @@ jobs:
   packaging:
     name: Packaging tests (${{ matrix.os }})
     needs: audit
-    if: ${{ !cancelled() && needs.audit.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -158,20 +112,14 @@ jobs:
 
   conclusion:
     name: CI passed
-    needs: [changes, audit, test, packaging]
+    needs: [audit, test, packaging]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
-      - name: Require checks for the selected path
+      - name: Require all checks to pass
         env:
           RESULTS: ${{ toJSON(needs) }}
-        run: |
-          jq -e '
-            .changes as $changes |
-            ($changes.result == "success" or $changes.result == "skipped")
-            and (del(.changes) | all(.[]; .result ==
-              (if $changes.outputs.changelog_only == "true" then "skipped" else "success" end)))
-          ' <<< "$RESULTS"
+        run: jq -e 'all(.[]; .result == "success")' <<< "$RESULTS"
 
   # Keep the existing required contexts until the main ruleset requires Check PR / CI passed instead.
   legacy_test_checks:

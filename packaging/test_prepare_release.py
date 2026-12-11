@@ -185,45 +185,14 @@ awk -F '"' '/^version = / { print $2; exit }' Cargo.toml > Cargo.lock
         self.assertIn("- second change", new_section)
         self.assertNotIn("- example change", new_section)
         self.assertIn("- example change", prior_section)
+        self.assertIn('version = "0.34.1"', self.git("show", "v0.34.1:Cargo.toml"))
         self.assertEqual(self.git("show", "v0.34.1:Cargo.lock"), "0.34.1")
+        self.assertIn('version = "0.33.10"', self.git("show", "main:Cargo.toml"))
+        self.assertEqual(self.git("show", "main:Cargo.lock"), "0.33.10")
+        self.assertNotIn("## [v0.34.0]", self.git("show", "main:CHANGELOG.md"))
 
         self.git("switch", "--detach", self.head)
         self.assertEqual(self.prepare_merge(3, body), "")
-
-    def test_published_release_sync_updates_workspace_and_keeps_newer_notes(self):
-        notes = self.work / "CHANGELOG.md"
-        shipped = "- A released entry\n  with a continuation.\n"
-        pending = "- A newer entry\n  with its own continuation.\n"
-        _, history = notes.read_text().split("\n\n", 1)
-        original = f"# Changelog\n\n## [Unreleased]\n\n{shipped}\n{history}"
-        notes.write_text(original)
-        self.git("commit", "-am", "document the feature")
-        self.assertEqual(self.prepare_merge(1, "Changelog: fixed"), "v0.33.11")
-
-        self.git("switch", "main")
-        notes.write_text(original.replace(shipped, shipped + pending))
-        self.git("commit", "-am", "document a newer change")
-
-        def sync():
-            result = subprocess.run(
-                [sys.executable, str(PACKAGING / "sync-release-changelog.py"), "v0.33.11", "2026-10-29"],
-                cwd=self.work, env=self.env, capture_output=True, text=True, timeout=10,
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
-
-        sync()
-        updated = notes.read_text()
-        unreleased, released = updated.split("## [v0.33.11] - 2026-10-29\n", 1)
-        self.assertEqual(unreleased, "# Changelog\n\n## [Unreleased]\n\n" + pending + "\n")
-        self.assertIn(shipped, released)
-        self.assertNotIn(pending, released)
-        self.assertIn("## [v0.33.10] - 2026-10-27", released)
-        self.assertEqual((self.work / "Cargo.toml").read_text(), '[workspace.package]\nversion = "0.33.11"\n')
-        self.assertEqual((self.work / "Cargo.lock").read_text(), "0.33.11\n")
-        self.assertEqual(self.git("diff", "--name-only").splitlines(), ["CHANGELOG.md", "Cargo.lock", "Cargo.toml"])
-        self.git("commit", "-am", "changelog: refresh unreleased")
-        sync()
-        self.assertEqual(self.git("status", "--porcelain"), "")
 
     def test_unreleased_refresh_replaces_the_preview_since_the_latest_stable_tag(self):
         self.assertEqual(self.prepare().returncode, 0)
