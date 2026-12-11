@@ -2170,6 +2170,53 @@
           }
         ],
         "temperature": false
+      },
+      "gpt-6.3-astra": {
+        "cost": {
+          "cache_read": 0.4,
+          "cache_write": 10.0,
+          "input": 8.0,
+          "output": 40.0,
+          "tiers": [
+            {
+              "cache_read": 0.8,
+              "cache_write": 20.0,
+              "input": 16.0,
+              "output": 60.0,
+              "tier": {
+                "size": 272000
+              }
+            }
+          ]
+        },
+        "limit": {
+          "context": 1050000,
+          "input": 922000,
+          "output": 128000
+        },
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "pdf",
+            "audio"
+          ]
+        },
+        "name": "GPT-6.3 Astra",
+        "reasoning": true,
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ]
+          }
+        ],
+        "temperature": false
       }
     }
   },
@@ -2856,10 +2903,10 @@
       },
       "deepseek/deepseek-v4-pro-0813": {
         "cost": {
-          "cache_read": 0.13,
+          "cache_read": 0.3,
           "cache_write": 0.0,
-          "input": 0.1259,
-          "output": 4.4,
+          "input": 0.55,
+          "output": 2.0,
           "tiers": []
         },
         "limit": {
@@ -5814,10 +5861,10 @@
       },
       "tencent/hy4": {
         "cost": {
-          "cache_read": 0.042,
+          "cache_read": 0.021,
           "cache_write": 0.0,
-          "input": 0.834,
-          "output": 2.501,
+          "input": 0.417,
+          "output": 1.2505,
           "tiers": []
         },
         "limit": {

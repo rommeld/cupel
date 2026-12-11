@@ -4,6 +4,9 @@ Notable user-facing changes by release.
 
 ## [Unreleased]
 
+- Use `/model` to select GPT-6.3 Astra as `gpt-6.3-astra` with an OpenAI API key or `codex/gpt-6.3-astra` with a Codex subscription that has access. Provider defaults are unchanged.
+- Update OpenRouter price estimates for `deepseek/deepseek-v4-pro-0813` and `tencent/hy4`.
+
 ## [v0.57.0] - 2026-12-11
 
 - Press `Ctrl+F` to search the visible transcript without losing your draft or reading position. Press `Ctrl+End` to jump back to the latest output.
