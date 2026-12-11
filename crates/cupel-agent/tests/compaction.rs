@@ -28,7 +28,8 @@ use cupel_core::{
     provider::{Provider, Registry},
     types::{
         Api, AssistantContent, AssistantMessage, Context, Message, Model, ModelCost, StopReason,
-        StreamOptions, TextContent, Usage, UserContentBody, now_ms,
+        StreamOptions, TextContent, ToolCall, ToolResultContent, ToolResultMessage, Usage,
+        UserContentBody, now_ms,
     },
 };
 
@@ -41,6 +42,8 @@ struct CompactionAwareProvider {
     fail_first_turns: u32,
     turn_error: &'static str,
     fail_summarization: bool,
+    wait_at_checkpoint: Option<Arc<tokio::sync::Notify>>,
+    summary_requests: Mutex<Vec<Context>>,
     seen_turn_requests: Mutex<Vec<(String, usize)>>,
     seen_turn_messages: Mutex<Vec<Vec<Message>>>,
 }
@@ -54,6 +57,8 @@ impl CompactionAwareProvider {
             fail_first_turns,
             turn_error,
             fail_summarization: false,
+            wait_at_checkpoint: None,
+            summary_requests: Mutex::new(Vec::new()),
             seen_turn_requests: Mutex::new(Vec::new()),
             seen_turn_messages: Mutex::new(Vec::new()),
         }
@@ -97,6 +102,22 @@ impl Provider for CompactionAwareProvider {
                 .lock()
                 .expect("test mutex")
                 .push(options.max_tokens);
+            assert!(
+                options_util::estimate_context_tokens_unanchored(&context)
+                    + options.max_tokens.unwrap()
+                    <= model.context_window,
+                "checkpoint input must leave room for its capped output"
+            );
+            self.summary_requests.lock().unwrap().push(context);
+            if let Some(ready) = &self.wait_at_checkpoint {
+                ready.notify_one();
+                let cancel = options.signal.unwrap();
+                tokio::spawn(async move {
+                    cancel.cancelled().await;
+                    drop(sink);
+                });
+                return stream;
+            }
             if self.fail_summarization {
                 let message = AssistantMessage {
                     stop_reason: StopReason::Error,
@@ -117,6 +138,12 @@ impl Provider for CompactionAwareProvider {
         }
 
         // A turn request, record what the loop actually sent.
+        assert!(
+            options_util::estimate_context_tokens_unanchored(&context)
+                + options.max_tokens.unwrap()
+                <= model.context_window,
+            "the rendered turn must leave room for its requested output"
+        );
         let first_text = context
             .messages
             .first()
@@ -847,10 +874,161 @@ async fn pruning_persists_even_when_summarization_fails() {
             u32::from(fail_summarization)
         );
 
-        prompt_agent(&mut agent, "next question").await;
+        let next = prompt_agent(&mut agent, "next question").await;
         let expected = NoHooks.convert_to_llm(&retained).await;
         let seen = provider.seen_turn_messages.lock().expect("test mutex");
-        let request = seen.last().expect("second prompt request");
-        assert_eq!(&request[..expected.len()], expected.as_slice());
+        if fail_summarization {
+            assert!(seen.is_empty(), "an oversized request must not be sent");
+            assert!(next.iter().any(|event| matches!(event,
+                AgentEvent::MessageEnd { message: AgentMessage::Llm(Message::Assistant(reply)) }
+                if reply.error_message.as_deref().is_some_and(|error| error.contains("context limit:"))
+            )));
+        } else {
+            let request = seen.last().expect("second prompt request");
+            assert_eq!(&request[..expected.len()], expected.as_slice());
+        }
     }
+}
+
+struct SavedSession;
+
+#[async_trait::async_trait]
+impl AgentHooks for SavedSession {
+    fn refold_checkout(&self) -> Option<&str> {
+        Some("/checkout")
+    }
+
+    async fn request_messages(&self) -> Vec<AgentMessage> {
+        vec![AgentMessage::user_text(
+            "REQUEST_ONLY: use the existing naming convention",
+        )]
+    }
+}
+
+fn saved_reads(model: &Model, label: &str) -> Vec<AgentMessage> {
+    let mut history = Vec::new();
+    for (revision, text) in [
+        ("old", label.repeat(9_000)),
+        ("fresh", format!("current {label}")),
+    ] {
+        let id = format!("{label}-{revision}");
+        let mut reply = assistant(
+            model,
+            vec![AssistantContent::ToolCall(ToolCall {
+                id: id.clone(),
+                name: "read".into(),
+                arguments: serde_json::json!({"path":label}),
+                thought_signature: None,
+            })],
+        );
+        reply.stop_reason = StopReason::ToolUse;
+        history.push(AgentMessage::Llm(Message::Assistant(reply)));
+        history.push(AgentMessage::Llm(Message::ToolResult(ToolResultMessage {
+            tool_call_id: id, tool_name: "read".into(), is_error: false, timestamp: now_ms(),
+            content: vec![ToolResultContent::Text(TextContent::plain(format!("[Observation: {revision}]\n\n{text}")))],
+            details: Some(serde_json::json!({"checkout":"/checkout", "path":label, "observation":revision, "revision":revision})),
+        })));
+    }
+    history.push(AgentMessage::Llm(Message::Assistant(assistant(
+        model,
+        vec![AssistantContent::Text(TextContent::plain("recent reply"))],
+    ))));
+    history
+}
+
+fn saved_agent(provider: Arc<CompactionAwareProvider>, system: String) -> Agent {
+    let mut registry = Registry::new();
+    registry.register(provider);
+    let model = mock_model(4096);
+    let mut options = AgentOptions::new(model.clone(), Arc::new(registry));
+    options.system_prompt = system;
+    options.hooks = Arc::new(SavedSession);
+    options.messages = vec![AgentMessage::user_text(
+        "PROTECTED: do not modify the source",
+    )];
+    options.messages.extend(saved_reads(&model, "first-giant"));
+    Agent::new(options)
+}
+
+#[tokio::test]
+async fn checkpoint_bounds_giant_turns_and_only_sends_new_coverage() {
+    let provider = Arc::new(CompactionAwareProvider::new(0, ""));
+    let mut agent = saved_agent(Arc::clone(&provider), "Fixed prompt".into());
+    for (index, label) in ["first-giant", "second-giant"].into_iter().enumerate() {
+        if index != 0 {
+            for record in saved_reads(&mock_model(4096), label) {
+                agent.push_message(record);
+            }
+        }
+        let events = prompt_agent(&mut agent, "Keep working on the assignment").await;
+        assert_eq!(
+            compaction_events(&events),
+            [(CompactionReason::Threshold, true)]
+        );
+        let summaries = provider.summary_requests.lock().unwrap();
+        assert_eq!(summaries.len(), index + 1);
+        let prompt = serde_json::to_string(&summaries[index].messages).unwrap();
+        assert!(
+            prompt.contains(label)
+                && !prompt.contains("PROTECTED:")
+                && !prompt.contains("REQUEST_ONLY:")
+        );
+        assert!(
+            !prompt.contains(&label.repeat(200)),
+            "oversized source must be excerpted"
+        );
+        assert_eq!(prompt.matches("Summarized history.").count(), index);
+        if index != 0 {
+            assert!(
+                !prompt.contains("first-giant"),
+                "previously covered text must not be sent again"
+            );
+        }
+        let requests = provider.seen_turn_messages.lock().unwrap();
+        let model_request = serde_json::to_string(&requests[index]).unwrap();
+        assert!(model_request.contains("PROTECTED:") && model_request.contains("REQUEST_ONLY:"));
+        assert!(
+            model_request.contains(&format!("current {label}"))
+                && model_request.contains("recent reply")
+        );
+    }
+}
+
+#[tokio::test]
+async fn fixed_prompt_over_limit_never_dispatches_even_a_checkpoint() {
+    let provider = Arc::new(CompactionAwareProvider::new(0, ""));
+    let mut agent = saved_agent(Arc::clone(&provider), "fixed system prompt ".repeat(4_000));
+    let events = prompt_agent(&mut agent, "Start").await;
+    assert!(events.iter().any(|event| matches!(event,
+        AgentEvent::MessageEnd { message: AgentMessage::Llm(Message::Assistant(reply)) }
+        if reply.error_message.as_deref().is_some_and(|error| error.contains("system and tool-schema tokens") && error.contains("protected conversation"))
+    )));
+    assert_eq!(provider.summarization_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(provider.turn_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn cancelled_checkpoint_leaves_coverage_and_never_dispatches_a_turn() {
+    let ready = Arc::new(tokio::sync::Notify::new());
+    let mut provider = CompactionAwareProvider::new(0, "");
+    provider.wait_at_checkpoint = Some(Arc::clone(&ready));
+    let provider = Arc::new(provider);
+    let mut agent = saved_agent(Arc::clone(&provider), "Fixed prompt".into());
+    let original = agent.state().messages;
+    let mut events = agent.prompt_text("Start").unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), ready.notified())
+        .await
+        .unwrap();
+    agent.abort();
+    let mut done = Vec::new();
+    while let Some(event) = events.next().await {
+        done.push(event);
+    }
+    agent.wait_for_idle().await;
+    assert_eq!(
+        compaction_events(&done),
+        [(CompactionReason::Threshold, false)]
+    );
+    assert_eq!(&agent.state().messages[..original.len()], &original);
+    assert_eq!(provider.turn_calls.load(Ordering::SeqCst), 0);
 }

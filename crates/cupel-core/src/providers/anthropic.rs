@@ -688,7 +688,10 @@ fn build_request_body(
                         level,
                         options.thinking_budgets,
                     );
-                    max_tokens = clamp_max_tokens_to_context(model, context, adjusted.max_tokens);
+                    let desired = adjusted
+                        .max_tokens
+                        .min(options.context_output_limit.unwrap_or(u64::MAX));
+                    max_tokens = clamp_max_tokens_to_context(model, context, desired);
                     let budget = adjusted
                         .thinking_budget
                         .min(max_tokens.saturating_sub(1024));

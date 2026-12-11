@@ -17,6 +17,12 @@ const ESTIMATED_IMAGE_CHARS: u64 = 4800;
 const CONTEXT_SAFETY_TOKENS: u64 = 4096;
 const MIN_MAX_TOKENS: u64 = 1;
 
+/// Allow for estimation error without spending a small window on the margin alone.
+#[must_use]
+pub fn context_safety_tokens(window: u64) -> u64 {
+    (window / 16).clamp(64, CONTEXT_SAFETY_TOKENS)
+}
+
 fn estimate_text_tokens(text: &str) -> u64 {
     (text.len() as u64).div_ceil(CHARS_PER_TOKEN)
 }
@@ -94,9 +100,14 @@ pub fn estimate_context_tokens(context: &Context) -> u64 {
         return usage_tokens + trailing;
     }
 
-    // No usage anchor, estimate everything, including the fixed prefix
-    // (system prompt + tool schemas) that providers count as input.
-    let mut tokens: u64 = messages.iter().map(estimate_message_tokens).sum();
+    estimate_context_tokens_unanchored(context)
+}
+
+/// Estimate the rendered request from its contents. Usage from another
+/// projection, model or tool set cannot stand in for the current request.
+#[must_use]
+pub fn estimate_context_tokens_unanchored(context: &Context) -> u64 {
+    let mut tokens: u64 = context.messages.iter().map(estimate_message_tokens).sum();
     if let Some(system) = &context.system_prompt {
         tokens += estimate_text_tokens(system);
     }
@@ -124,7 +135,7 @@ pub fn clamp_max_tokens_to_context(
     let available = model
         .context_window
         .saturating_sub(estimate_context_tokens(context))
-        .saturating_sub(CONTEXT_SAFETY_TOKENS);
+        .saturating_sub(context_safety_tokens(model.context_window));
     max_tokens.min(available.max(MIN_MAX_TOKENS))
 }
 

@@ -10,6 +10,8 @@
 pub mod agent;
 pub mod agent_loop;
 pub mod compaction;
+pub mod refold;
+mod request;
 pub mod types;
 
 pub use agent::{Agent, AgentError, AgentOptions, AgentState};

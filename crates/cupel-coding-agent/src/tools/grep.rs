@@ -12,12 +12,15 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use tokio_util::sync::CancellationToken;
 
+use cupel_agent::refold::SEARCH_IDENTITY;
 use cupel_agent::types::{AgentTool, AgentToolResult, ToolError, ToolUpdateFn};
 
 use crate::search::{
-    CodeSearch, MAX_CONTEXT_LINES, SearchLimit, SearchMatch, SearchQuery, source_locator,
+    CodeSearch, MAX_CONTEXT_LINES, SearchLimit, SearchMatch, SearchOutcome, SearchQuery,
+    resolve_to_root, source_locator,
 };
 use crate::tools::grep_rank::{Bucket, FileSummary};
 use crate::truncate::{
@@ -59,6 +62,7 @@ pub struct GrepTool {
     cwd: PathBuf,
     backend: Arc<dyn CodeSearch>,
     description: String,
+    record_identity: bool,
 }
 
 impl GrepTool {
@@ -67,6 +71,7 @@ impl GrepTool {
         Self {
             cwd: cwd.into(),
             backend,
+            record_identity: false,
             description: format!(
                 "Search file contents for a pattern. Returns matching lines with file paths \
                 and line numbers. Respects .gitignore. Output is truncated to {DEFAULT_LIMIT} \
@@ -80,6 +85,17 @@ impl GrepTool {
                 DEFAULT_MAX_BYTES / 1024
             ),
         }
+    }
+
+    pub(crate) fn with_history_identity(mut self) -> Self {
+        self.record_identity = true;
+        self
+    }
+
+    async fn search_identity(&self, root: &Path) -> Option<(String, String)> {
+        let checkout = tokio::fs::canonicalize(&self.cwd).await.ok()?;
+        let scope = tokio::fs::canonicalize(root).await.ok()?;
+        Some((checkout.to_str()?.into(), scope.to_str()?.into()))
     }
 }
 
@@ -168,6 +184,7 @@ impl AgentTool for GrepTool {
         cancel: CancellationToken,
         _on_update: Option<ToolUpdateFn>,
     ) -> Result<AgentToolResult, ToolError> {
+        let query_args = self.record_identity.then(|| args.to_string());
         let args: GrepArgs = serde_json::from_value(args)?;
         if args.pattern.is_empty() {
             return Err("pattern must not be empty".into());
@@ -206,6 +223,12 @@ impl AgentTool for GrepTool {
             context: args.context.min(MAX_CONTEXT_LINES as u64) as usize,
             limit,
         };
+        let root = resolve_to_root(query.path.as_deref().unwrap_or("."), &self.cwd);
+        let before = if self.record_identity {
+            self.search_identity(&root).await
+        } else {
+            None
+        };
         let outcome = self.backend.search(query, cancel.clone()).await?;
 
         if outcome.matches.is_empty() && outcome.ranked_files.is_empty() {
@@ -215,14 +238,31 @@ impl AgentTool for GrepTool {
         }
 
         let format_path = |path: &Path| source_locator(path, &self.cwd);
+        let identity = if let Some((checkout, scope)) = before
+            && self.search_identity(&root).await.as_ref().is_some_and(
+                |(current_checkout, current_scope)| {
+                    *current_checkout == checkout && *current_scope == scope
+                },
+            ) {
+            Some(
+                json!({"checkout": checkout, "scope": scope, "query": query_args,
+                "rows": search_snapshot(&outcome)}),
+            )
+        } else {
+            None
+        };
 
         if args.output_mode == OutputMode::Files {
-            return Ok(render_files(
+            let mut result = render_files(
                 &outcome.ranked_files,
                 outcome.matched_files,
                 effective_limit,
                 format_path,
-            ));
+            );
+            if let Some(identity) = identity {
+                result.details.get_or_insert_with(|| json!({}))[SEARCH_IDENTITY] = identity;
+            }
+            return Ok(result);
         }
 
         let (output_lines, lines_truncated) =
@@ -261,6 +301,9 @@ impl AgentTool for GrepTool {
         if !notices.is_empty() {
             output.push_str(&format!("\n\n[{}]", notices.join(". ")));
         }
+        if let Some(identity) = identity {
+            details.insert(SEARCH_IDENTITY.into(), identity);
+        }
 
         Ok(AgentToolResult {
             content: vec![cupel_core::types::ToolResultContent::Text(
@@ -270,6 +313,26 @@ impl AgentTool for GrepTool {
             terminate: false,
         })
     }
+}
+
+/// Grep is not a whole-file observation. Bind references to the observed
+/// search rows (including bytes beyond display truncation), not a later read.
+fn search_snapshot(outcome: &SearchOutcome) -> String {
+    let mut hash = Sha256::new();
+    let mut row = |path: &Path, line: u64, text: &str| {
+        let path = path.as_os_str().as_encoded_bytes();
+        hash.update(format!("{}:{line}:{}:", path.len(), text.len()).as_bytes());
+        hash.update(path);
+        hash.update(text);
+    };
+    for item in outcome.matches.iter().chain(&outcome.context) {
+        row(&item.path, item.line_number, &item.line);
+    }
+    for file in &outcome.ranked_files {
+        row(&file.path, file.preview_line_number, &file.preview);
+    }
+    hash.update(format!("|{}:{}", outcome.matches.len(), outcome.context.len()).as_bytes());
+    crate::source_observations::hex(&hash.finalize())
 }
 
 fn render_content(

@@ -33,4 +33,5 @@ pub mod patch_parser;
 pub mod patch_update;
 pub mod read;
 mod read_text;
+pub(crate) mod restore_history;
 pub mod text_diff;
