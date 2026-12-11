@@ -30,7 +30,7 @@ jobs:
   prepare:
     name: Prepare version bump
     needs: verify
-    if: needs.verify.outputs.changelog_only != 'true'
+    if: needs.verify.outputs.release_sync_only != 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
