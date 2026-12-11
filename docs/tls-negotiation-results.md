@@ -3,8 +3,7 @@
 On 2026-12-11 UTC, OpenSSL 4.1.1 on macOS probed the following public endpoints over direct TCP
 on port 443. Each probe used the hostname for both SNI and certificate verification. Each used
 the [AWS-LC group offer](check-tls-negotiation.md#probe-from-the-sending-network) for Cupel's
-locked rustls 0.23.46 with `prefer-post-quantum`. No probe sent an HTTP request or used production
-credentials.
+locked rustls 0.23.48. No probe sent an HTTP request or used production credentials.
 
 | Route | TLS peer | TLS version | Negotiated group | Result |
 | --- | --- | --- | --- | --- |
@@ -21,6 +20,9 @@ credentials.
 All nine public peers passed certificate verification and selected the hybrid group. The probes
 observed no classical fallback. The peers used ECDSA or RSA handshake signatures, not post-quantum
 signatures.
+
+A separate handshake-only client built with the locked rustls and AWS-LC on macOS arm64 confirmed
+the same TLS version and group for all nine peers.
 
 ## Hops without a result
 

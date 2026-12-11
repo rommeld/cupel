@@ -27,13 +27,14 @@ add `-verifyCAfile /path/to/ca.pem`. Do not bypass certificate verification.
 	openssl s_client -connect "$host:$port" -servername "$host" \
 		-verify_hostname "$host" -verify_return_error -brief -alpn h2,http/1.1 \
 		-min_protocol TLSv1.2 -max_protocol TLSv1.3 \
-		-groups '*X25519MLKEM768:*X25519:P-256:P-384' </dev/null
+		-groups '*X25519MLKEM768:P-384:*X25519:P-256' </dev/null
 ```
 
 The probe sends no HTTP request and uses no API key, OAuth token, AWS credentials, or client
-certificate. The group list matches Cupel's current AWS-LC group order. The `*` prefix sends
-both the hybrid and the X25519 key shares in the first ClientHello. OpenSSL is a separate TLS
-client, so this probe does not establish what a running Cupel process or proxy negotiated.
+certificate. The group list matches the AWS-LC defaults in rustls 0.23.48, which puts the hybrid
+group first even without `prefer-post-quantum`. The `*` prefix sends both the hybrid and the X25519
+key shares in the first ClientHello. OpenSSL is a separate TLS client, so this probe does not
+establish what a running Cupel process or proxy negotiated.
 For a TLS hop with a different client policy or a path the probe cannot reproduce, confirm the
 version and group with that client's or the terminator's handshake telemetry. Otherwise, mark
 the deployed hop as unverified.
@@ -61,5 +62,7 @@ certificate error, or generic handshake failure leaves hybrid support unverified
 
 Repeat the check after changes to endpoint URLs, regions, DNS or egress, proxy or broker routing,
 or the TLS stack or its configuration. After a Cupel dependency change, use
-`cargo tree --locked -e features -i rustls` to confirm the cryptography provider and features.
-Check the locked rustls version's AWS-LC group order before reusing the probe.
+`cargo tree --locked -p cupel-tui -p cupel-acp --target "$target" -e normal,features -i rustls`
+for each [release target](../.github/workflows/promotion.yml). Confirm reqwest resolves
+`__rustls-aws-lc-rs` and `aws-smithy-http-client` resolves `rustls-aws-lc`. Check the locked
+rustls version's AWS-LC group order before reusing the probe.
