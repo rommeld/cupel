@@ -255,7 +255,7 @@ mod tests {
     fn bedrock_format_needs_only_the_bearer_token_and_the_endpoint() {
         let root = fixture_root("bedrock");
         let (gateway, requests) = fake_gateway();
-        let endpoint = format!("{gateway}/bedrock");
+        let endpoint = format!("{}/bedrock", gateway.replace("127.0.0.1", "localhost"));
         let stdout = run_cupel(
             &root,
             &[],
@@ -263,6 +263,8 @@ mod tests {
                 ("AWS_BEARER_TOKEN_BEDROCK", "gateway-key"),
                 ("AWS_ENDPOINT_URL_BEDROCK_RUNTIME", endpoint.as_str()),
                 ("AWS_REGION", "us-east-1"),
+                ("HTTP_PROXY", gateway.as_str()),
+                ("NO_PROXY", "127.0.0.1"),
             ],
             "say hi\n",
         );
@@ -270,7 +272,10 @@ mod tests {
         assert!(stdout.contains(REPLY), "{stdout}");
 
         let (head, _) = requests.try_recv().unwrap();
-        assert!(head.starts_with("POST /bedrock/model/"), "{head}");
+        assert!(
+            head.starts_with("POST /bedrock/model/"),
+            "expected a direct loopback request, not a proxied request: {head}"
+        );
         assert!(head.contains("/converse-stream HTTP/1.1\r\n"), "{head}");
         assert!(
             head.contains("\r\nauthorization: Bearer gateway-key\r\n"),

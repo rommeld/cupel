@@ -13,6 +13,7 @@ use crate::model;
 use crate::options_util;
 use crate::provider::Provider;
 use crate::providers;
+use crate::providers::http_client::HttpClient;
 use crate::sse::{ServerSentEvent, SseDecoder};
 use crate::transform;
 use crate::types::{
@@ -37,14 +38,14 @@ impl Default for GoogleCompat {
 
 /// Native Gemini Developer API provider, authenticated with an API key.
 pub struct GoogleProvider {
-    http: reqwest::Client,
+    http: HttpClient,
 }
 
 impl GoogleProvider {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: HttpClient::new(),
         }
     }
 }
@@ -79,7 +80,7 @@ impl Provider for GoogleProvider {
 
 #[tracing::instrument(name = "google_request", skip_all, fields(model = %model.id, provider = %model.provider.as_str()))]
 async fn run(
-    http: &reqwest::Client,
+    http: &HttpClient,
     model: &Model,
     context: &Context,
     options: &StreamOptions,
@@ -115,7 +116,7 @@ async fn run(
     let failure = loop {
         // Keep the key out of the URL, including transport-error messages.
         let request = http
-            .post(&url)
+            .post(&url)?
             .header("x-goog-api-key", key)
             .header("accept", "text/event-stream");
         let mut request = providers::apply_custom_headers(request, model, options);

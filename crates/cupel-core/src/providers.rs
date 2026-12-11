@@ -21,6 +21,7 @@
 pub mod anthropic;
 pub mod bedrock;
 pub mod google;
+mod http_client;
 pub mod openai_codex_responses;
 pub mod openai_completions;
 pub mod openai_responses;
@@ -386,8 +387,8 @@ mod tests {
         thinking_effort,
     };
     use crate::types::{
-        AssistantContent, AssistantMessage, ErrorKind, Model, StopReason, StreamOptions,
-        TextContent, ThinkingLevel,
+        Api, AssistantContent, AssistantMessage, Context, ErrorKind, Model, StopReason,
+        StreamOptions, TextContent, ThinkingLevel,
     };
 
     fn reasoning_model() -> Model {
@@ -571,32 +572,118 @@ mod tests {
         assert_eq!(stream.result().await.unwrap(), expected);
     }
 
-    pub(crate) async fn request_for_response(response: String) -> reqwest::RequestBuilder {
-        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+    async fn response_url(response: String) -> String {
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let mut socket = tokio::io::BufReader::new(socket);
             let mut line = String::new();
+            let mut content_length = 0;
             while socket.read_line(&mut line).await.unwrap() > 0 {
                 if line == "\r\n" {
                     break;
                 }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    content_length = value.trim().parse().unwrap();
+                }
                 line.clear();
             }
+            socket
+                .read_exact(&mut vec![0; content_length])
+                .await
+                .unwrap();
             socket
                 .get_mut()
                 .write_all(response.as_bytes())
                 .await
                 .unwrap();
         });
+        format!("http://{address}")
+    }
+
+    pub(crate) async fn request_for_response(response: String) -> reqwest::RequestBuilder {
+        let url = response_url(response).await;
         reqwest::Client::builder()
             .no_proxy()
             .timeout(std::time::Duration::from_secs(2))
             .build()
             .unwrap()
-            .get(format!("http://{address}"))
+            .get(url)
+    }
+
+    #[tokio::test]
+    async fn plaintext_remote_inference_is_rejected_as_configuration() {
+        let mut model = reasoning_model();
+        model.api = Api::from(Api::OPENAI_COMPLETIONS);
+        model.compat = Some(serde_json::json!({"requiresApiKey": false}));
+        let registry = crate::default_registry();
+        let context = Context {
+            system_prompt: None,
+            messages: vec![],
+            tools: None,
+        };
+        for host in [
+            "provider.invalid",
+            "localhost.provider.invalid",
+            "192.0.2.1",
+        ] {
+            model.base_url = format!("http://{host}/v1");
+            let options = StreamOptions {
+                timeout_ms: Some(1_000),
+                ..StreamOptions::default()
+            };
+            let error = registry
+                .complete(&model, context.clone(), options)
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Config, "{host}: {error}");
+            assert!(error.to_string().contains("HTTPS"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn keyless_loopback_inference_does_not_follow_redirects() {
+        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"local reply\"},\"finish_reason\":\"stop\"}]}\n\n";
+        let success = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        );
+        let destination = response_url(success).await;
+        let redirect = response_url(format!(
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: {destination}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ))
+        .await;
+        let mut model = reasoning_model();
+        model.api = Api::from(Api::OPENAI_COMPLETIONS);
+        model.compat = Some(serde_json::json!({"requiresApiKey": false}));
+        let registry = crate::default_registry();
+        let options = StreamOptions {
+            timeout_ms: Some(2_000),
+            ..StreamOptions::default()
+        };
+        let context = Context {
+            system_prompt: None,
+            messages: vec![],
+            tools: None,
+        };
+
+        model.base_url = redirect;
+        let error = registry
+            .complete(&model, context.clone(), options.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::HttpStatus { status: 307 });
+
+        model.base_url = destination;
+        let reply = registry.complete(&model, context, options).await.unwrap();
+        assert_eq!(
+            reply.content,
+            [AssistantContent::Text(TextContent::plain("local reply"))]
+        );
     }
 
     #[tokio::test]

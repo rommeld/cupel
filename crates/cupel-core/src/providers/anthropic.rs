@@ -10,6 +10,7 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::providers::http_client::HttpClient;
 use crate::{
     error::{InferenceError, Result},
     event_stream::{AssistantMessageStream, EventSink},
@@ -113,14 +114,14 @@ fn from_claude_code_name(name: &str, tools: Option<&[Tool]>) -> String {
 }
 
 pub struct AnthropicProvider {
-    http: reqwest::Client,
+    http: HttpClient,
 }
 
 impl AnthropicProvider {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: HttpClient::new(),
         }
     }
 }
@@ -158,7 +159,7 @@ impl Provider for AnthropicProvider {
 /// themselves (including mapped error stops) and return `Ok`.
 #[tracing::instrument(name = "anthropic_request", skip_all, fields(model = %model.id, provider = %model.provider.as_str()))]
 async fn run(
-    http: &reqwest::Client,
+    http: &HttpClient,
     model: &Model,
     context: &Context,
     options: &StreamOptions,
@@ -178,7 +179,7 @@ async fn run(
     let url = format!("{}/v1/messages", model.base_url.trim_end_matches('/'));
 
     let mut req = http
-        .post(&url)
+        .post(&url)?
         .header("content-type", "application/json")
         .header("anthropic-version", ANTHROPIC_VERSION)
         .header("accept", "application/json");
