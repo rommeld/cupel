@@ -31,7 +31,8 @@ use crate::{
     providers::{
         EffortStyle, apply_custom_headers,
         openai_responses::{
-            convert_items, normalize_id_part, openai_compat, process_response_stream, short_hash,
+            apply_persistent_reasoning, convert_items, normalize_id_part, openai_compat,
+            process_response_stream, short_hash, uses_persistent_reasoning,
         },
         send_request, spawn_provider_stream, thinking_effort,
     },
@@ -75,8 +76,7 @@ impl Provider for OpenAiCodexResponsesProvider {
     }
 
     fn compat_problems(&self, model: &Model) -> Vec<String> {
-        // Every key this provider reads (requestModel, serviceTier,
-        // supportsTemperature) lives in the Responses dialect's knobs.
+        // Both Responses providers share the same compatibility settings.
         crate::providers::openai_responses::compat_problems(model)
     }
 }
@@ -242,7 +242,9 @@ fn build_request_body(model: &Model, context: &Context, options: &StreamOptions)
 
     // The subscription backend omits reasoning when off, it does not share
     // the plain Responses API's default off effort "none".
-    if let Some(effort) = thinking_effort(model, options.reasoning, EffortStyle::OpenAi) {
+    if uses_persistent_reasoning(model) {
+        apply_persistent_reasoning(&mut body);
+    } else if let Some(effort) = thinking_effort(model, options.reasoning, EffortStyle::OpenAi) {
         body["reasoning"] = json!({"effort": effort, "summary": "auto"});
     }
     body
@@ -622,8 +624,7 @@ mod tests {
 
     #[test]
     fn a_request_reports_each_compat_problem_once() {
-        // The Codex body reads three knobs (model name, temperature, tier),
-        // one shared parse means one warning per bad key and request.
+        // A shared parse means one warning per bad key and request.
         let mut model = codex_model();
         model.compat = Some(json!({"supportsTemperature": "no", "serviceTier": "ultrafast"}));
         let options = StreamOptions {

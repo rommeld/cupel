@@ -209,11 +209,19 @@ Cupel applies the `default` preset at startup. Run `/model` to list model IDs or
 switch models. Use `/preset <name>` to switch to a named preset. Use `/thinking <level>` to change
 the thinking level. Cupel accepts `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`.
 
-Use `/model gpt-6.3-astra-persistent` to opt in to [OpenAI Persistent reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning).
-The model needs an OpenAI API key. It does not use `/thinking` and can work for up to 24 hours per
-turn. It can use more tokens than ordinary Astra. Keep Cupel connected while the request runs.
-Cupel does not run these requests in the background or resume a disconnected request.
-Use `/model gpt-6.3-astra` to return to ordinary reasoning.
+Choose the command for your provider to use [OpenAI Persistent reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning):
+
+| Provider | Persistent reasoning | Ordinary reasoning |
+| --- | --- | --- |
+| OpenAI API key | `/model gpt-6.3-astra-persistent` | `/model gpt-6.3-astra` |
+| Codex subscription | `/model codex/gpt-6.3-astra-persistent` | `/model codex/gpt-6.3-astra` |
+
+Codex support is experimental. If the subscription endpoint rejects the Persistent request, switch
+back to ordinary Codex reasoning.
+
+Persistent mode ignores `/thinking` and can work for up to 24 hours per turn. It can use more
+tokens than ordinary Astra. Keep Cupel connected while the request runs. Cupel does not run these
+requests in the background or resume a disconnected request.
 
 Cupel keeps legacy `prompt` text in settings but does not send it to the model. Put instructions
 that apply across presets in `AGENTS.md` or `CLAUDE.md`.

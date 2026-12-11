@@ -399,11 +399,15 @@ mod tests {
                 .as_ref()
                 .and_then(|compat| compat.get("requestModel"))
                 .and_then(serde_json::Value::as_str);
-            let id = model.id.strip_suffix("-ultrafast").unwrap_or(&model.id);
+            let id = model
+                .id
+                .strip_suffix("-ultrafast")
+                .or_else(|| model.id.strip_suffix("-persistent"))
+                .unwrap_or(&model.id);
             assert_eq!(
                 id.strip_prefix("codex/"),
                 request_model,
-                "{}: id must be codex/<requestModel>[-ultrafast]",
+                "{}: id must be codex/<requestModel> with an optional variant suffix",
                 model.id
             );
             // The minimal → "low" pin survives. `xhigh` stays absent so

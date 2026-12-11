@@ -820,6 +820,9 @@ pub const OPENAI_CODEX_MODELS: &[PinnedCodex] = &[
     },
 ];
 
+/// Catalog rows that offer Persistent reasoning as a separate model selection.
+pub const PERSISTENT_BASES: &[&str] = &["gpt-6.3-astra", "codex/gpt-6.3-astra"];
+
 /// Catalog rows that also ship a twin with an ultrafast suffix.
 /// Ultrafast is not a separate model, it is the same model on OpenAI's
 /// fastest serving tier, chosen per request with the body field

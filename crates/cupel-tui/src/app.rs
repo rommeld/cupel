@@ -2413,7 +2413,14 @@ impl App {
                 }
             }
             "thinking" if self.agent.model_uses_persistent_reasoning() => {
-                self.notice("Persistent mode does not use a thinking level. Switch to /model gpt-6.3-astra to set one.");
+                let base = if self.meta.provider == cupel_core::types::Provider::OPENAI_CODEX {
+                    "codex/gpt-6.3-astra"
+                } else {
+                    "gpt-6.3-astra"
+                };
+                self.notice(format!(
+                    "Persistent mode does not use a thinking level. Switch to /model {base} to set one."
+                ));
             }
             "thinking" => {
                 let level = match args {
