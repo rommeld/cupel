@@ -4154,6 +4154,15 @@ pub(crate) mod tests {
         submit_command(&mut app, "/thinking off");
         assert_eq!(clamp_notices(&app), 2);
 
+        // Persistent mode has no effort to clamp. Keep the switch-back hint on Codex.
+        submit_command(&mut app, "/model codex/gpt-6.3-astra-persistent");
+        assert!(!draw(&mut app, 200, 20).contains("thinking minimal"));
+        submit_command(&mut app, "/thinking high");
+        assert!(has_notice(
+            &app,
+            "Switch to /model codex/gpt-6.3-astra to set one"
+        ));
+
         // Back on a model that can turn reasoning off, off is off again.
         submit_command(&mut app, "/model claude-sonnet-5");
         assert!(draw(&mut app, 200, 20).contains("thinking off"));

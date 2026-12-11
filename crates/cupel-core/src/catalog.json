@@ -6171,5 +6171,44 @@
       "requestModel": "gpt-6.3-astra",
       "supportsTemperature": false
     }
+  },
+  {
+    "id": "codex/gpt-6.3-astra-persistent",
+    "name": "GPT-6.3 Astra Persistent",
+    "api": "openai-codex-responses",
+    "provider": "openai-codex",
+    "baseUrl": "https://chatgpt.com/backend-api",
+    "reasoning": true,
+    "thinkingLevelMap": {
+      "minimal": "low",
+      "off": null
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "cost": {
+      "input": 8.0,
+      "output": 40.0,
+      "cachedRead": 0.4,
+      "cachedWrite": 10.0,
+      "tiers": [
+        {
+          "contextOver": 272000,
+          "input": 16.0,
+          "output": 60.0,
+          "cachedRead": 0.8,
+          "cachedWrite": 20.0
+        }
+      ]
+    },
+    "contextWindow": 272000,
+    "maxContextWindow": 872000,
+    "maxTokens": 128000,
+    "compat": {
+      "persistentReasoning": true,
+      "requestModel": "gpt-6.3-astra",
+      "supportsTemperature": false
+    }
   }
 ]

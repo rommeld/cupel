@@ -17,8 +17,8 @@ use std::path::{Path, PathBuf};
 use cupel_core::types::{Api, CostTier, InputModality, Model, ModelCost, Provider};
 
 use crate::curation::{
-    Curated, CuratedProvider, MODELS_DEV_URL, OPENAI_CODEX_MODELS, PROVIDERS, Thinking,
-    ULTRAFAST_BASES, Window,
+    Curated, CuratedProvider, MODELS_DEV_URL, OPENAI_CODEX_MODELS, PERSISTENT_BASES, PROVIDERS,
+    Thinking, ULTRAFAST_BASES, Window,
 };
 use crate::models_dev::ProviderEntry;
 
@@ -116,7 +116,9 @@ fn generate(raw: &str) -> Result<(Vec<Model>, String), String> {
     // (not inside build_models) so the join stays a pure function of the
     // curation table.
     models.extend(openai_codex_models());
-    insert_persistent_astra(&mut models)?;
+    for id in PERSISTENT_BASES {
+        insert_persistent_twin(&mut models, id)?;
+    }
     let mut models = with_ultrafast_twins(models, ULTRAFAST_BASES)?;
     // JSON valued fields must keep their historical ordering even when another
     // workspace member enables serde_json/preserve_order.
@@ -296,13 +298,12 @@ fn openai_codex_models() -> Vec<Model> {
         .collect()
 }
 
-fn insert_persistent_astra(models: &mut Vec<Model>) -> Result<(), String> {
-    let Some(index) = models.iter().position(|model| model.id == "gpt-6.3-astra") else {
-        return Err("Persistent Astra requires the direct OpenAI base model".into());
+fn insert_persistent_twin(models: &mut Vec<Model>, id: &str) -> Result<(), String> {
+    let Some(index) = models.iter().position(|model| model.id == id) else {
+        return Err(format!("Persistent base {id} is not in the catalog"));
     };
     let base = &models[index];
-    let mut compat = base.compat.clone().unwrap_or_else(|| serde_json::json!({}));
-    compat["requestModel"] = serde_json::json!(base.id);
+    let mut compat = twin_compat(base);
     compat["persistentReasoning"] = serde_json::json!(true);
     models.insert(
         index + 1,
@@ -340,15 +341,19 @@ fn with_ultrafast_twins(models: Vec<Model>, bases: &[(&str, f64)]) -> Result<Vec
         .collect())
 }
 
-/// The base row on the Ultrafast tier, the same model on the wire with the same limits
-/// and effort scale, under its own id, name and prices.
-fn ultrafast_twin(base: &Model, price_factor: f64) -> Model {
+/// Codex rows already name the backend model. Direct OpenAI rows use the base ID.
+fn twin_compat(base: &Model) -> serde_json::Value {
     let mut compat = base.compat.clone().unwrap_or_else(|| serde_json::json!({}));
-    // Codex rows already carry the backend name ("gpt 6.1 sol" for
-    // "codex/gpt 6.1 sol"), a plain openai row's id is its API name.
     if compat.get("requestModel").is_none() {
         compat["requestModel"] = serde_json::json!(base.id);
     }
+    compat
+}
+
+/// The base row on the Ultrafast tier, the same model on the wire with the same limits
+/// and effort scale, under its own id, name and prices.
+fn ultrafast_twin(base: &Model, price_factor: f64) -> Model {
+    let mut compat = twin_compat(base);
     compat["serviceTier"] = serde_json::json!("ultrafast");
     Model {
         id: format!("{}-ultrafast", base.id),
@@ -655,7 +660,7 @@ mod tests {
             PROVIDERS.iter().map(|p| p.models.len()).sum::<usize>()
                 + OPENAI_CODEX_MODELS.len()
                 + ULTRAFAST_BASES.len()
-                + 1 // Persistent Astra
+                + PERSISTENT_BASES.len()
         );
         assert_eq!(
             json,

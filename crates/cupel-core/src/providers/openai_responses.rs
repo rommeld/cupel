@@ -190,12 +190,21 @@ async fn run(
 
     let response = send_request(req.json(&body), options).await?;
 
-    process_response_stream(response, model, options, sink)
+    process_response_stream(response, model, options, sink).await
+}
+
+/// Neither Responses backend can resume an interrupted Persistent stream.
+pub(crate) async fn process_response_stream(
+    response: reqwest::Response,
+    model: &Model,
+    options: &StreamOptions,
+    sink: &EventSink,
+) -> Result<()> {
+    let persistent = uses_persistent_reasoning(model);
+    decode_response_stream(response, model, options, sink, persistent)
         .await
         .map_err(|error| {
-            if uses_persistent_reasoning(model)
-                && error.kind() == crate::types::ErrorKind::Transport
-            {
+            if persistent && error.kind() == crate::types::ErrorKind::Transport {
                 InferenceError::NonReplayable(format!("Persistent response interrupted: {error}"))
             } else {
                 error
@@ -204,13 +213,13 @@ async fn run(
 }
 
 /// Decode one Responses SSE body into unified events.
-pub(crate) async fn process_response_stream(
+async fn decode_response_stream(
     response: reqwest::Response,
     model: &Model,
     options: &StreamOptions,
     sink: &EventSink,
+    persistent: bool,
 ) -> Result<()> {
-    let persistent = uses_persistent_reasoning(model);
     let mut output = new_output_message(model);
     if !sink.start() {
         return Ok(());
@@ -731,13 +740,31 @@ impl OpenAiCompat {
 /// Whether the model uses OpenAI Persistent reasoning instead of a fixed effort.
 #[must_use]
 pub fn uses_persistent_reasoning(model: &Model) -> bool {
-    model.api.as_str() == Api::OPENAI_RESPONSES
-        && model.provider.as_str() == crate::types::Provider::OPENAI
-        && model
-            .compat
-            .as_ref()
-            .is_some_and(|compat| compat.get("persistentReasoning").is_some())
+    use crate::types::Provider as ProviderName;
+
+    matches!(
+        (model.api.as_str(), model.provider.as_str()),
+        (Api::OPENAI_RESPONSES, ProviderName::OPENAI)
+            | (Api::OPENAI_CODEX_RESPONSES, ProviderName::OPENAI_CODEX)
+    ) && model
+        .compat
+        .as_ref()
+        .is_some_and(|compat| compat.get("persistentReasoning").is_some())
         && parse_compat::<OpenAiCompat>(model).0.persistent_reasoning
+}
+
+/// Add the hosted clock alongside any local tools and request replayable reasoning.
+pub(crate) fn apply_persistent_reasoning(body: &mut Value) {
+    if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
+        tools.push(json!({"type": "clock"}));
+    } else {
+        body["tools"] = json!([{"type": "clock"}]);
+    }
+    body["reasoning"] = json!({
+        "experimental": {"persistent": {"deadline": "24h"}},
+        "summary": "auto",
+    });
+    body["include"] = json!(["reasoning.encrypted_content"]);
 }
 
 /// Use fixed effort for a maintenance request without changing the model or its billing ID.
@@ -822,16 +849,7 @@ fn build_request_body(model: &Model, context: &Context, options: &StreamOptions)
     }
 
     if uses_persistent_reasoning(model) {
-        if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
-            tools.push(json!({"type": "clock"}));
-        } else {
-            body["tools"] = json!([{"type": "clock"}]);
-        }
-        body["reasoning"] = json!({
-            "experimental": {"persistent": {"deadline": "24h"}},
-            "summary": "auto",
-        });
-        body["include"] = json!(["reasoning.encrypted_content"]);
+        apply_persistent_reasoning(&mut body);
     } else if model.reasoning {
         if let Some(effort) = thinking_effort(model, options.reasoning, EffortStyle::OpenAi) {
             body["reasoning"] = json!({"effort": effort, "summary": "auto"});
@@ -1098,6 +1116,13 @@ mod tests {
 
     #[tokio::test]
     async fn persistent_astra_replays_ordered_output_across_a_tool_call() {
+        for base in ["gpt-6.3-astra", "codex/gpt-6.3-astra"] {
+            check_persistent_replay(base).await;
+        }
+    }
+
+    async fn check_persistent_replay(base: &str) {
+        use crate::oauth::openai_codex::tests::access_token_for_account;
         use crate::providers::tests::capture_request;
         use crate::types::Tool;
         use core::fmt::Write as _;
@@ -1121,10 +1146,11 @@ mod tests {
             )
         }
 
+        let id = format!("{base}-persistent");
         let mut model = crate::catalog::builtin_models()
             .into_iter()
-            .find(|model| model.id == "gpt-6.3-astra-persistent")
-            .expect("Persistent Astra catalog entry");
+            .find(|model| model.id == id)
+            .expect(&id);
         let mut context = context();
         context.tools = Some(vec![Tool {
             name: "read".into(),
@@ -1132,7 +1158,7 @@ mod tests {
             parameters: json!({"type": "object"}),
         }]);
         let options = StreamOptions {
-            api_key: Some("fixture".into()),
+            api_key: Some(access_token_for_account("fixture")),
             reasoning: Some(ThinkingLevel::Max),
             timeout_ms: Some(5_000),
             ..StreamOptions::default()
@@ -1147,10 +1173,9 @@ mod tests {
         ];
         let (url, first_request) = capture_request(sse(&output)).await;
         model.base_url = url;
-        let provider = OpenAiResponsesProvider::new();
-        let assistant = provider
-            .stream(&model, context.clone(), options.clone())
-            .result()
+        let registry = crate::default_registry();
+        let assistant = registry
+            .complete(&model, context.clone(), options.clone())
             .await
             .unwrap();
         assert_eq!(assistant.stop_reason, StopReason::ToolUse);
@@ -1172,15 +1197,14 @@ mod tests {
                 timestamp: 0,
             }));
 
-        let (url, second_request) = capture_request(sse(&[json!({
+        let done = sse(&[json!({
             "type": "message", "role": "assistant", "id": "msg_2", "phase": "final_answer",
             "content": [{"type": "output_text", "text": "Done", "annotations": []}],
-        })]))
-        .await;
+        })]);
+        let (url, second_request) = capture_request(done.clone()).await;
         model.base_url = url;
-        let final_message = provider
-            .stream(&model, context.clone(), options)
-            .result()
+        let final_message = registry
+            .complete(&model, context.clone(), options.clone())
             .await
             .unwrap();
         assert_eq!(final_message.stop_reason, StopReason::Stop);
@@ -1211,15 +1235,18 @@ mod tests {
         );
         assert_eq!(second["input"], Value::Array(expected));
 
-        let ordinary = crate::catalog::builtin_models()
+        let mut ordinary = crate::catalog::builtin_models()
             .into_iter()
-            .find(|model| model.id == "gpt-6.3-astra")
+            .find(|model| model.id == base)
             .unwrap();
-        let ordinary_body = build_request_body(
-            &ordinary,
-            &context,
-            &with_reasoning(Some(ThinkingLevel::Max)),
-        );
+        let (url, ordinary_request) = capture_request(done).await;
+        ordinary.base_url = url;
+        registry
+            .complete(&ordinary, context, options)
+            .await
+            .unwrap();
+        let ordinary_body: Value =
+            serde_json::from_slice(&ordinary_request.await.unwrap()).unwrap();
         assert_eq!(ordinary_body["reasoning"]["effort"], "max");
         assert_eq!(ordinary_body["tools"].as_array().unwrap().len(), 1);
         assert!(

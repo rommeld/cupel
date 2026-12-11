@@ -551,7 +551,7 @@ pub async fn poll_device_auth(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Build an unsigned JWT shaped token around `payload` with three
