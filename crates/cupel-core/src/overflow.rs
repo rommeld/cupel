@@ -138,6 +138,7 @@ mod tests {
             model: "m".into(),
             response_model: None,
             response_id: None,
+            replay_items: None,
             usage,
             stop_reason,
             error_message: error.map(str::to_string),

@@ -193,6 +193,9 @@ pub struct AssistantMessage {
     pub response_model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub response_id: Option<String>,
+    /// Ordered provider output items for stateless replay to the same model.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub replay_items: Option<Vec<Value>>,
     pub usage: Usage,
     pub stop_reason: StopReason,
     #[serde(skip_serializing_if = "Option::is_none", default)]

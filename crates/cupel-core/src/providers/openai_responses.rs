@@ -190,7 +190,17 @@ async fn run(
 
     let response = send_request(req.json(&body), options).await?;
 
-    process_response_stream(response, model, options, sink).await
+    process_response_stream(response, model, options, sink)
+        .await
+        .map_err(|error| {
+            if uses_persistent_reasoning(model)
+                && error.kind() == crate::types::ErrorKind::Transport
+            {
+                InferenceError::NonReplayable(format!("Persistent response interrupted: {error}"))
+            } else {
+                error
+            }
+        })
 }
 
 /// Decode one Responses SSE body into unified events.
@@ -200,6 +210,7 @@ pub(crate) async fn process_response_stream(
     options: &StreamOptions,
     sink: &EventSink,
 ) -> Result<()> {
+    let persistent = uses_persistent_reasoning(model);
     let mut output = new_output_message(model);
     if !sink.start() {
         return Ok(());
@@ -516,6 +527,18 @@ pub(crate) async fn process_response_stream(
                     if let Some(response) = data.get("response") {
                         finalize_response(response, model, &mut output);
                     }
+                    if persistent {
+                        if let Some(items) =
+                            data.pointer("/response/output").and_then(Value::as_array)
+                        {
+                            output.replay_items = Some(items.clone());
+                        } else if output.stop_reason != StopReason::Error {
+                            return Err(InferenceError::NonReplayable(
+                                "Persistent response ended without replayable output items".into(),
+                            ));
+                        }
+                        break 'outer;
+                    }
                 }
 
                 "response.failed" => {
@@ -633,6 +656,16 @@ fn finalize_response(response: &Value, model: &Model, output: &mut AssistantMess
             output.error_message = Some(CONTENT_FILTER_MESSAGE.to_string());
             StopReason::Error
         }
+        Some("incomplete")
+            if response
+                .pointer("/incomplete_details/reason")
+                .and_then(Value::as_str)
+                == Some("reasoning_deadline_exceeded") =>
+        {
+            output.error_message =
+                Some("Persistent reasoning reached its 24-hour deadline.".into());
+            StopReason::Error
+        }
         Some("incomplete") => StopReason::Length,
         Some("failed" | "cancelled") => StopReason::Error,
         // completed / in_progress / queued (the last two are wonky but
@@ -657,6 +690,7 @@ pub(crate) struct OpenAiCompat {
     supports_developer_role: bool,
     supports_long_cache_retention: bool,
     supports_temperature: bool,
+    persistent_reasoning: bool,
     request_model: Option<String>,
     service_tier: Option<String>,
 }
@@ -667,6 +701,7 @@ impl Default for OpenAiCompat {
             supports_developer_role: true,
             supports_long_cache_retention: true,
             supports_temperature: true,
+            persistent_reasoning: false,
             request_model: None,
             service_tier: None,
         }
@@ -691,6 +726,31 @@ impl OpenAiCompat {
     pub(crate) fn service_tier(&self) -> Option<&str> {
         self.service_tier.as_deref()
     }
+}
+
+/// Whether the model uses OpenAI Persistent reasoning instead of a fixed effort.
+#[must_use]
+pub fn uses_persistent_reasoning(model: &Model) -> bool {
+    model.api.as_str() == Api::OPENAI_RESPONSES
+        && model.provider.as_str() == crate::types::Provider::OPENAI
+        && model
+            .compat
+            .as_ref()
+            .is_some_and(|compat| compat.get("persistentReasoning").is_some())
+        && parse_compat::<OpenAiCompat>(model).0.persistent_reasoning
+}
+
+/// Use fixed effort for a maintenance request without changing the model or its billing ID.
+#[must_use]
+pub fn without_persistent_reasoning(model: &Model) -> std::borrow::Cow<'_, Model> {
+    if !uses_persistent_reasoning(model) {
+        return std::borrow::Cow::Borrowed(model);
+    }
+    let mut model = model.clone();
+    if let Some(compat) = model.compat.as_mut().and_then(Value::as_object_mut) {
+        compat.remove("persistentReasoning");
+    }
+    std::borrow::Cow::Owned(model)
 }
 
 /// Parse the knobs once per request, every parse logs the blob's problems, so
@@ -761,7 +821,18 @@ fn build_request_body(model: &Model, context: &Context, options: &StreamOptions)
         );
     }
 
-    if model.reasoning {
+    if uses_persistent_reasoning(model) {
+        if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
+            tools.push(json!({"type": "clock"}));
+        } else {
+            body["tools"] = json!([{"type": "clock"}]);
+        }
+        body["reasoning"] = json!({
+            "experimental": {"persistent": {"deadline": "24h"}},
+            "summary": "auto",
+        });
+        body["include"] = json!(["reasoning.encrypted_content"]);
+    } else if model.reasoning {
         if let Some(effort) = thinking_effort(model, options.reasoning, EffortStyle::OpenAi) {
             body["reasoning"] = json!({"effort": effort, "summary": "auto"});
             // Required in stateless mode so reasoning can be replayed.
@@ -802,6 +873,7 @@ pub(crate) fn convert_items(
 ) -> Vec<Value> {
     let transformed = transform_messages(&context.messages, model, Some(normalize));
     let mut items: Vec<Value> = Vec::new();
+    let persistent = uses_persistent_reasoning(model);
 
     for (msg_index, msg) in transformed.iter().enumerate() {
         match msg {
@@ -830,6 +902,13 @@ pub(crate) fn convert_items(
                 if !content.is_empty() {
                     items.push(json!({"role": "user", "content": content}));
                 }
+            }
+
+            Message::Assistant(AssistantMessage {
+                replay_items: Some(replay),
+                ..
+            }) if persistent => {
+                items.extend(replay.iter().cloned());
             }
 
             Message::Assistant(assistant) => {
@@ -1015,6 +1094,141 @@ mod tests {
             temperature: Some(0.2),
             ..StreamOptions::default()
         }
+    }
+
+    #[tokio::test]
+    async fn persistent_astra_replays_ordered_output_across_a_tool_call() {
+        use crate::providers::tests::capture_request;
+        use crate::types::Tool;
+        use core::fmt::Write as _;
+
+        fn sse(items: &[Value]) -> String {
+            let mut body = String::new();
+            for (index, item) in items.iter().enumerate() {
+                let event = json!({
+                    "type": "response.output_item.done", "output_index": index, "item": item,
+                });
+                writeln!(body, "data: {event}\n").unwrap();
+            }
+            let completed = json!({
+                "type": "response.completed",
+                "response": {"status": "completed", "output": items},
+            });
+            writeln!(body, "data: {completed}\n").unwrap();
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            )
+        }
+
+        let mut model = crate::catalog::builtin_models()
+            .into_iter()
+            .find(|model| model.id == "gpt-6.3-astra-persistent")
+            .expect("Persistent Astra catalog entry");
+        let mut context = context();
+        context.tools = Some(vec![Tool {
+            name: "read".into(),
+            description: "Read the notes".into(),
+            parameters: json!({"type": "object"}),
+        }]);
+        let options = StreamOptions {
+            api_key: Some("fixture".into()),
+            reasoning: Some(ThinkingLevel::Max),
+            timeout_ms: Some(5_000),
+            ..StreamOptions::default()
+        };
+        let output = [
+            json!({"type": "reasoning_deadline", "id": "rd_1", "deadline": "2026-12-12T12:00:00Z", "reason": "activated"}),
+            json!({"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "opaque"}),
+            json!({"type": "clock_call", "id": "cc_1", "call_id": "clock_1"}),
+            json!({"type": "clock_call_output", "id": "cco_1", "call_id": "clock_1", "output": "2026-12-11T12:00:00Z"}),
+            json!({"type": "message", "role": "assistant", "id": "msg_1", "phase": "commentary", "content": [{"type": "output_text", "text": "Reading", "annotations": []}]}),
+            json!({"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "read", "arguments": "{ }", "status": "completed"}),
+        ];
+        let (url, first_request) = capture_request(sse(&output)).await;
+        model.base_url = url;
+        let provider = OpenAiResponsesProvider::new();
+        let assistant = provider
+            .stream(&model, context.clone(), options.clone())
+            .result()
+            .await
+            .unwrap();
+        assert_eq!(assistant.stop_reason, StopReason::ToolUse);
+        let [_, _, AssistantContent::ToolCall(call)] = assistant.content.as_slice() else {
+            panic!("expected reasoning, commentary, and one local tool call");
+        };
+        let tool_call_id = call.id.clone();
+        context.messages.push(Message::Assistant(
+            serde_json::from_slice(&serde_json::to_vec(&assistant).unwrap()).unwrap(),
+        ));
+        context
+            .messages
+            .push(Message::ToolResult(ToolResultMessage {
+                tool_call_id,
+                tool_name: "read".into(),
+                content: vec![ToolResultContent::Text(TextContent::plain("the notes"))],
+                details: None,
+                is_error: false,
+                timestamp: 0,
+            }));
+
+        let (url, second_request) = capture_request(sse(&[json!({
+            "type": "message", "role": "assistant", "id": "msg_2", "phase": "final_answer",
+            "content": [{"type": "output_text", "text": "Done", "annotations": []}],
+        })]))
+        .await;
+        model.base_url = url;
+        let final_message = provider
+            .stream(&model, context.clone(), options)
+            .result()
+            .await
+            .unwrap();
+        assert_eq!(final_message.stop_reason, StopReason::Stop);
+        assert!(
+            matches!(final_message.content.as_slice(), [AssistantContent::Text(text)] if text.text == "Done")
+        );
+
+        let first: Value = serde_json::from_slice(&first_request.await.unwrap()).unwrap();
+        let second: Value = serde_json::from_slice(&second_request.await.unwrap()).unwrap();
+        for request in [&first, &second] {
+            assert_eq!(request["model"], "gpt-6.3-astra");
+            assert_eq!(request["store"], false);
+            assert!(request.get("background").is_none());
+            assert!(request.get("previous_response_id").is_none());
+            assert_eq!(
+                request["reasoning"]["experimental"]["persistent"]["deadline"],
+                "24h"
+            );
+            assert!(request["reasoning"].get("effort").is_none());
+            assert_eq!(request["include"], json!(["reasoning.encrypted_content"]));
+            assert_eq!(request["tools"][0]["name"], "read");
+            assert_eq!(request["tools"][1], json!({"type": "clock"}));
+        }
+        let mut expected = first["input"].as_array().unwrap().clone();
+        expected.extend(output);
+        expected.push(
+            json!({"type": "function_call_output", "call_id": "call_1", "output": "the notes"}),
+        );
+        assert_eq!(second["input"], Value::Array(expected));
+
+        let ordinary = crate::catalog::builtin_models()
+            .into_iter()
+            .find(|model| model.id == "gpt-6.3-astra")
+            .unwrap();
+        let ordinary_body = build_request_body(
+            &ordinary,
+            &context,
+            &with_reasoning(Some(ThinkingLevel::Max)),
+        );
+        assert_eq!(ordinary_body["reasoning"]["effort"], "max");
+        assert_eq!(ordinary_body["tools"].as_array().unwrap().len(), 1);
+        assert!(
+            ordinary_body["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["type"] != "reasoning_deadline")
+        );
     }
 
     #[tokio::test]
