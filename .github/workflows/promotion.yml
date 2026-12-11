@@ -30,7 +30,6 @@ jobs:
   prepare:
     name: Prepare version bump
     needs: verify
-    if: needs.verify.outputs.release_sync_only != 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -237,10 +236,3 @@ jobs:
             gh release upload "$TAG" cupel-*.tar.gz sha256sums.txt --clobber
             gh release edit "$TAG" --draft=false
           fi
-
-  sync_changelog:
-    needs: publish
-    permissions:
-      contents: write
-      pull-requests: write
-    uses: ./.github/workflows/sync-changelog.yml

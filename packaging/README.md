@@ -29,19 +29,10 @@ precedence over patch directives.
 CI bumps from the highest stable tag, or from the workspace version if there is
 no stable tag. It moves unpublished entries under `## [Unreleased]` into the
 versioned section and adds commit subjects since the last version. The release
-tag contains the new `CHANGELOG.md`, `Cargo.toml`, and `Cargo.lock`.
-
-After publication, **Sync published release** opens or updates a PR against
-`main`. The PR syncs `CHANGELOG.md` using the release's UTC publication date.
-It also sets the workspace version in `Cargo.toml` to the published version and
-refreshes `Cargo.lock`. Notes that are not in the release stay under `Unreleased`.
-Approve the PR's workflow runs if GitHub requires it, then merge after the
-required checks pass. Cargo changes run the full checks. If the bot's PR changes
-only `CHANGELOG.md`, CI skips the full checks. The sync does not build or publish
-another release.
-
-To sync a release that already exists, run **Sync published release** from
-`main` in the Actions tab. The workflow uses the latest published release.
+tag contains the new `CHANGELOG.md`, `Cargo.toml`, and `Cargo.lock`. CI builds
+from that tag. It does not update those files on `main`, open a metadata PR, or
+require a separate workflow run. To see the version and changelog for a
+published release, check out its tag from the [release list](https://github.com/rommeld/cupel/releases).
 
 The workflow builds both executables as macOS universal binaries and Linux musl
 binaries. It publishes the archives and `sha256sums.txt` as a full GitHub
