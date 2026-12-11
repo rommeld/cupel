@@ -25,11 +25,13 @@ pub mod openai_codex_responses;
 pub mod openai_completions;
 pub mod openai_responses;
 
+use serde_json::Value;
+
 use crate::error::{InferenceError, Result};
 use crate::event_stream::{AssistantMessageStream, EventSink, assistant_message_channel};
 use crate::model::{clamp_thinking_level, clamp_thinking_level_with};
 use crate::types::{
-    AssistantMessage, ErrorKind, Model, ModelThinkingLevel, StopReason, StreamOptions,
+    Api, AssistantMessage, ErrorKind, Model, ModelThinkingLevel, StopReason, StreamOptions,
     ThinkingLevel, Usage, now_ms,
 };
 
@@ -255,9 +257,37 @@ pub(crate) fn error_message(model: &Model, error: &InferenceError) -> AssistantM
         } else {
             StopReason::Error
         },
-        error_message: Some(error.to_string()),
+        error_message: Some(format!("{error}{}", api_key_hint(&model.api, error))),
         error_kind: Some(kind),
         ..new_output_message(model)
+    }
+}
+
+fn api_key_hint(api: &Api, error: &InferenceError) -> &'static str {
+    if api.as_str() == Api::OPENAI_CODEX_RESPONSES {
+        return "";
+    }
+    const CHECK_KEY: &str = " - check your API key: make sure it is set, correct, and not expired";
+    match error {
+        InferenceError::ApiStatus { status: 401, .. } => CHECK_KEY,
+        InferenceError::ApiStatus { status: 403, .. } => {
+            " - check your API key and its permissions for this model"
+        }
+        InferenceError::ApiStatus { status: 400, body }
+            if api.as_str() == Api::GOOGLE_GENERATIVE_AI
+                && let Ok(response) = serde_json::from_str::<Value>(body)
+                && let Some(details) =
+                    response.pointer("/error/details").and_then(Value::as_array)
+                && details.iter().any(|detail| {
+                    matches!(
+                        detail.get("reason").and_then(Value::as_str),
+                        Some("API_KEY_INVALID" | "API_KEY_EXPIRED")
+                    )
+                }) =>
+        {
+            CHECK_KEY
+        }
+        _ => "",
     }
 }
 
@@ -571,8 +601,38 @@ mod tests {
 
     #[tokio::test]
     async fn http_status_errors_keep_the_body_and_do_not_match_body_digits() {
-        let body = "requested 500429 tokens";
-        for status in [200, 400, 401, 429, 500] {
+        use crate::types::Api;
+
+        let body_with_digits = "requested 500429 tokens";
+        let mut model = reasoning_model();
+        for (api, status, body, expect_hint) in [
+            (Api::OPENAI_RESPONSES, 200, body_with_digits, false),
+            (Api::OPENAI_RESPONSES, 400, body_with_digits, false),
+            (Api::OPENAI_RESPONSES, 401, "unauthorized", true),
+            (Api::OPENAI_RESPONSES, 403, "forbidden", true),
+            (Api::OPENAI_CODEX_RESPONSES, 401, "unauthorized", false),
+            (Api::OPENAI_RESPONSES, 429, body_with_digits, false),
+            (Api::OPENAI_RESPONSES, 500, body_with_digits, false),
+            (
+                Api::GOOGLE_GENERATIVE_AI,
+                400,
+                r#"{"error":{"details":[{"reason":"API_KEY_INVALID"}]}}"#,
+                true,
+            ),
+            (
+                Api::GOOGLE_GENERATIVE_AI,
+                400,
+                r#"{"error":{"details":[{"reason":"API_KEY_EXPIRED"}]}}"#,
+                true,
+            ),
+            (
+                Api::GOOGLE_GENERATIVE_AI,
+                400,
+                r#"{"error":{"details":[{"reason":"INVALID_ARGUMENT"}]}}"#,
+                false,
+            ),
+        ] {
+            model.api = Api::from(api);
             let request = request_for_response(format!(
                 "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -588,7 +648,14 @@ mod tests {
                     panic!("HTTP error");
                 };
                 assert_eq!(actual, body);
-                let message = error_message(&reasoning_model(), &error);
+                let message = error_message(&model, &error);
+                let text = message.error_message.as_deref().unwrap();
+                assert!(text.contains(body), "{text}");
+                assert_eq!(
+                    text.contains("check your API key"),
+                    expect_hint,
+                    "{api}: {text}"
+                );
                 assert_eq!(
                     crate::retry::is_retryable_assistant_error(&message),
                     status == 429 || status == 500

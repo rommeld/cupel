@@ -91,7 +91,7 @@ fn missing_api_key_hint(provider: &str) -> &'static str {
         " - no usable ChatGPT login: retry if the network was down, \
          otherwise run /login openai-codex in the TUI"
     } else {
-        ""
+        " - check that your API key is set"
     }
 }
 
@@ -112,14 +112,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn missing_codex_credentials_point_to_login_without_changing_the_category() {
+    fn missing_credentials_point_to_the_right_fix() {
         let error = InferenceError::MissingApiKey(Provider::OPENAI_CODEX.to_string());
         assert!(error.to_string().contains("/login openai-codex"));
         assert_eq!(error.kind(), ErrorKind::Config);
 
         assert_eq!(
             InferenceError::MissingApiKey(Provider::ANTHROPIC.to_string()).to_string(),
-            "no API key for provider: anthropic"
+            "no API key for provider: anthropic - check that your API key is set"
         );
     }
 
@@ -209,18 +209,21 @@ mod tests {
     #[test]
     fn collecting_a_failed_message_keeps_the_original_category() {
         let model = crate::catalog::builtin_models().remove(0);
-        for error in [
-            InferenceError::ApiStatus {
-                status: 403,
-                body: "denied".into(),
-            },
-            InferenceError::NonReplayable("HTTP transport error: connection lost".into()),
+        for (error, expected) in [
+            (
+                InferenceError::ApiStatus {
+                    status: 403,
+                    body: "denied".into(),
+                },
+                "provider returned HTTP 403: denied - check your API key and its permissions for this model",
+            ),
+            (
+                InferenceError::NonReplayable("HTTP transport error: connection lost".into()),
+                "HTTP transport error: connection lost",
+            ),
         ] {
             let message = crate::providers::error_message(&model, &error);
-            assert_eq!(
-                message.error_message.as_deref(),
-                Some(error.to_string().as_str())
-            );
+            assert_eq!(message.error_message.as_deref(), Some(expected));
             let collected = InferenceError::Stream(MessageStreamError::ProviderError {
                 reason: message.stop_reason,
                 message: Box::new(message),
