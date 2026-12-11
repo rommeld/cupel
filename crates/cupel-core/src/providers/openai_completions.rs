@@ -17,6 +17,7 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::providers::http_client::HttpClient;
 use crate::{
     error::{InferenceError, Result},
     event_stream::{AssistantMessageStream, EventSink},
@@ -94,14 +95,14 @@ fn completions_compat(model: &Model) -> CompletionsCompat {
 }
 
 pub struct OpenAiCompletionsProvider {
-    http: reqwest::Client,
+    http: HttpClient,
 }
 
 impl OpenAiCompletionsProvider {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: HttpClient::new(),
         }
     }
 }
@@ -136,7 +137,7 @@ impl Provider for OpenAiCompletionsProvider {
 
 #[tracing::instrument(name = "openai_completions_request", skip_all, fields(model = %model.id, provider = %model.provider.as_str()))]
 async fn run(
-    http: &reqwest::Client,
+    http: &HttpClient,
     model: &Model,
     context: &Context,
     options: &StreamOptions,
@@ -163,7 +164,7 @@ async fn run(
     let url = format!("{}/chat/completions", model.base_url.trim_end_matches('/'));
 
     let mut req = http
-        .post(&url)
+        .post(&url)?
         .header("content-type", "application/json")
         .header("accept", "application/json");
     if let Some(key) = &api_key {

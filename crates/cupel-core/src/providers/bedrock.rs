@@ -10,17 +10,18 @@
 //! needs, `AWS_BEARER_TOKEN_BEDROCK` replaces signing with
 //! a bearer token in the `Authorization` header, and `AWS_ENDPOINT_URL_BEDROCK_RUNTIME`
 //! points every request at the gateway.
-//!
-//! Intentional first iteration simplifications (documented, not
-//! forgotten), no HTTP proxy override, no GovCloud
-//! schema workaround, no 1h cache TTL (the Rust SDK exposes cache points but
-//! not their TTL yet).
 
 use aws_sdk_bedrockruntime::types as bedrock;
+use aws_smithy_http_client::tls::{Provider as TlsProvider, rustls_provider};
+use aws_smithy_runtime_api::client::dns::{DnsFuture, ResolveDns, ResolveDnsError};
 use aws_smithy_types::Document;
+use aws_types::SdkConfig;
+use aws_types::service_config::ServiceConfigKey;
 use base64::Engine as _;
+use reqwest::Url;
 use serde_json::{Value, json};
 
+use crate::providers::http_client::{Endpoint, LOCALHOST_ADDRESSES};
 use crate::{
     error::{InferenceError, Result, with_causes},
     event_stream::{AssistantMessageStream, EventSink},
@@ -187,7 +188,7 @@ async fn run(
     sink: &EventSink,
 ) -> Result<()> {
     log_compat_problems(model, &parse_compat::<BedrockCompat>(model).1);
-    let client = build_client(model, options).await;
+    let client = with_cancel(options, build_client(model, options)).await??;
     let cache_retention = options.cache_retention.unwrap_or(CacheRetention::Short);
 
     // max_tokens / thinking budget
@@ -487,7 +488,16 @@ async fn consume_stream(
 
 /// Region resolution, in precedence order,
 /// ARN embedded region > env override > SDK default chain > the US East Northern Virginia region.
-async fn build_client(model: &Model, options: &StreamOptions) -> aws_sdk_bedrockruntime::Client {
+async fn build_client(
+    model: &Model,
+    options: &StreamOptions,
+) -> Result<aws_sdk_bedrockruntime::Client> {
+    let model_endpoint = if model.base_url.is_empty() {
+        None
+    } else {
+        let endpoint = Endpoint::parse(&model.base_url)?;
+        (!is_standard_bedrock_endpoint(endpoint.url())).then_some(endpoint)
+    };
     // 1. When the model id is an inference profile ARN
     //    (an ARN containing the region), the region is baked into it.
     let arn_region = model.id.strip_prefix("arn:").and_then(|rest| {
@@ -521,26 +531,60 @@ async fn build_client(model: &Model, options: &StreamOptions) -> aws_sdk_bedrock
     }
 
     let sdk_config = loader.load().await;
+    let endpoint = match model_endpoint {
+        Some(endpoint) => Some(endpoint),
+        None => configured_sdk_endpoint(&sdk_config)?,
+    };
     let mut builder = aws_sdk_bedrockruntime::config::Builder::from(&sdk_config);
-
-    // Custom endpoints (VPC endpoints, proxies) are configured via the
-    // model's base_url. Standard bedrock runtime hosts are left to the SDK
-    // so region config stays authoritative. A row without a base_url keeps
-    // the endpoint the SDK read from AWS_ENDPOINT_URL_BEDROCK_RUNTIME.
-    if !model.base_url.is_empty() && !is_standard_bedrock_endpoint(&model.base_url) {
-        builder = builder.endpoint_url(&model.base_url);
+    builder.set_endpoint_url(endpoint.as_ref().map(|endpoint| endpoint.url().to_string()));
+    if matches!(endpoint, Some(Endpoint::LoopbackHttp(_))) {
+        builder = builder.http_client(
+            aws_smithy_http_client::Builder::new()
+                .tls_provider(TlsProvider::Rustls(rustls_provider::CryptoMode::AwsLc))
+                .build_with_resolver(LoopbackDns),
+        );
     }
-
-    aws_sdk_bedrockruntime::Client::from_conf(builder.build())
+    Ok(aws_sdk_bedrockruntime::Client::from_conf(builder.build()))
 }
 
-fn is_standard_bedrock_endpoint(base_url: &str) -> bool {
-    let host = base_url
-        .trim_start_matches("https://")
-        .trim_start_matches("http://");
-    let host = host.split('/').next().unwrap_or(host).to_lowercase();
-    host.starts_with("bedrock-runtime")
-        && (host.ends_with(".amazonaws.com") || host.ends_with(".amazonaws.com.cn"))
+fn configured_sdk_endpoint(config: &SdkConfig) -> Result<Option<Endpoint>> {
+    let key = ServiceConfigKey::builder()
+        .service_id("Bedrock Runtime")
+        .env("AWS_ENDPOINT_URL")
+        .profile("endpoint_url")
+        .build()
+        .map_err(|error| {
+            InferenceError::Config(format!("could not resolve Bedrock endpoint: {error}"))
+        })?;
+    let service_endpoint = config
+        .service_config()
+        .and_then(|service| service.load_config(key));
+    service_endpoint
+        .as_deref()
+        .or_else(|| config.endpoint_url())
+        .map(Endpoint::parse)
+        .transpose()
+}
+
+#[derive(Clone, Debug)]
+struct LoopbackDns;
+
+impl ResolveDns for LoopbackDns {
+    fn resolve_dns<'a>(&'a self, name: &'a str) -> DnsFuture<'a> {
+        if name == "localhost" {
+            DnsFuture::ready(Ok(LOCALHOST_ADDRESSES.to_vec()))
+        } else {
+            DnsFuture::ready(Err(ResolveDnsError::new("expected a loopback address")))
+        }
+    }
+}
+
+fn is_standard_bedrock_endpoint(url: &Url) -> bool {
+    url.port().is_none()
+        && url.host_str().is_some_and(|host| {
+            host.starts_with("bedrock-runtime")
+                && (host.ends_with(".amazonaws.com") || host.ends_with(".amazonaws.com.cn"))
+        })
 }
 
 /// Classify an AWS SDK failure by what a retry can do about it, the same way

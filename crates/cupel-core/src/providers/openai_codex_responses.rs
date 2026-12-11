@@ -22,6 +22,7 @@
 
 use serde_json::{Value, json};
 
+use crate::providers::http_client::HttpClient;
 use crate::{
     error::{InferenceError, Result},
     event_stream::AssistantMessageStream,
@@ -38,14 +39,14 @@ use crate::{
 };
 
 pub struct OpenAiCodexResponsesProvider {
-    http: reqwest::Client,
+    http: HttpClient,
 }
 
 impl OpenAiCodexResponsesProvider {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: HttpClient::new(),
         }
     }
 }
@@ -82,7 +83,7 @@ impl Provider for OpenAiCodexResponsesProvider {
 
 #[tracing::instrument(name = "openai_codex_request", skip_all, fields(model = %model.id))]
 async fn run(
-    http: &reqwest::Client,
+    http: &HttpClient,
     model: &Model,
     context: &Context,
     options: &StreamOptions,
@@ -106,7 +107,7 @@ async fn run(
     // TRACE only, request bodies contain the user's code and prompts.
     tracing::trace!(body = %body, "request body");
 
-    let mut req = http.post(resolve_codex_url(&model.base_url));
+    let mut req = http.post(&resolve_codex_url(&model.base_url))?;
     for (name, value) in codex_headers(&api_key, &account_id, options.session_id.as_deref()) {
         req = req.header(name, value);
     }

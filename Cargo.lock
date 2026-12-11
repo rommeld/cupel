@@ -1133,7 +1133,10 @@ version = "0.57.0"
 dependencies = [
  "aws-config",
  "aws-sdk-bedrockruntime",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime-api",
  "aws-smithy-types",
+ "aws-types",
  "base64 0.23.1",
  "futures-core",
  "futures-util",

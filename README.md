@@ -182,6 +182,10 @@ session, the environment, then home settings. For Gemini, `GOOGLE_API_KEY` takes
 To sign in without a browser callback, use `/login openai-codex device`. Run
 `/logout openai-codex` to remove a saved login.
 
+Provider requests require HTTPS unless the endpoint uses `localhost` or a loopback IP address.
+Cupel sends loopback HTTP inference requests directly, without a proxy. It does not follow inference
+redirects.
+
 For a gateway such as LiteLLM, use `ANTHROPIC_BASE_URL` with `ANTHROPIC_AUTH_TOKEN`, or set
 `AWS_ENDPOINT_URL_BEDROCK_RUNTIME`, `AWS_BEARER_TOKEN_BEDROCK`, and `AWS_REGION`.
 
