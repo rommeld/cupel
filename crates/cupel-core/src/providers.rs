@@ -239,6 +239,7 @@ pub(crate) fn new_output_message(model: &Model) -> AssistantMessage {
         model: model.id.clone(),
         response_model: None,
         response_id: None,
+        replay_items: None,
         usage: Usage::default(),
         stop_reason: StopReason::Stop,
         error_message: None,
@@ -573,9 +574,16 @@ mod tests {
     }
 
     async fn response_url(response: String) -> String {
+        capture_request(response).await.0
+    }
+
+    pub(crate) async fn capture_request(
+        response: String,
+    ) -> (String, tokio::sync::oneshot::Receiver<Vec<u8>>) {
         use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let mut socket = tokio::io::BufReader::new(socket);
@@ -592,17 +600,16 @@ mod tests {
                 }
                 line.clear();
             }
-            socket
-                .read_exact(&mut vec![0; content_length])
-                .await
-                .unwrap();
+            let mut request_body = vec![0; content_length];
+            socket.read_exact(&mut request_body).await.unwrap();
+            let _ = sender.send(request_body);
             socket
                 .get_mut()
                 .write_all(response.as_bytes())
                 .await
                 .unwrap();
         });
-        format!("http://{address}")
+        (format!("http://{address}"), receiver)
     }
 
     pub(crate) async fn request_for_response(response: String) -> reqwest::RequestBuilder {

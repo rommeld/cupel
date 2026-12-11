@@ -323,6 +323,12 @@ impl Agent {
             .reasoning
     }
 
+    #[must_use]
+    pub fn model_uses_persistent_reasoning(&self) -> bool {
+        let state = self.state.lock().expect("agent state lock poisoned");
+        cupel_core::providers::openai_responses::uses_persistent_reasoning(&state.model)
+    }
+
     pub fn reset(&self) {
         {
             let mut state = self.state.lock().expect("agent state lock poisoned");

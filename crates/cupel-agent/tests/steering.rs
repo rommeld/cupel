@@ -47,6 +47,7 @@ fn message(model: &Model, content: Vec<AssistantContent>, stop: StopReason) -> A
         model: model.id.clone(),
         response_model: None,
         response_id: None,
+        replay_items: None,
         usage: Usage::default(),
         stop_reason: stop,
         error_message: (stop == StopReason::Aborted).then(|| "request was aborted".to_string()),

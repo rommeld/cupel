@@ -549,6 +549,7 @@ mod tests {
             model: "gpt-6-sol".to_string(),
             response_model: None,
             response_id: None,
+            replay_items: None,
             usage: Usage::default(),
             stop_reason: StopReason::Stop,
             error_message: None,

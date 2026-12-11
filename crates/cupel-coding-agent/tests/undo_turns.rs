@@ -58,6 +58,7 @@ impl Provider for Script {
             model: model.id.clone(),
             response_model: None,
             response_id: None,
+            replay_items: None,
             usage: Usage::default(),
             stop_reason: if edit.is_some() {
                 StopReason::ToolUse

@@ -727,9 +727,10 @@ async fn summarize(
         ..StreamOptions::default()
     };
 
+    let model = cupel_core::providers::openai_responses::without_persistent_reasoning(model);
     let response = tokio::select! {
         biased;
-        response = registry.complete(model, summarization_context, options) => response,
+        response = registry.complete(&model, summarization_context, options) => response,
         () = cancel.cancelled() => return Err(CompactionError::Refused("checkpoint cancelled".into())),
     };
     let response = match response {
@@ -807,6 +808,7 @@ mod tests {
                 model: model.id.clone(),
                 response_model: None,
                 response_id: None,
+                replay_items: None,
                 usage: Usage::default(),
                 stop_reason,
                 error_message: None,
@@ -957,6 +959,7 @@ mod tests {
                     model: model.id.clone(),
                     response_model: None,
                     response_id: None,
+                    replay_items: None,
                     usage: cupel_core::types::Usage::default(),
                     stop_reason: cupel_core::types::StopReason::ToolUse,
                     error_message: None,

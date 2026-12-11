@@ -84,6 +84,7 @@ mod tests {
                 model: model.id.clone(),
                 response_model: None,
                 response_id: None,
+                replay_items: None,
                 usage: Usage::default(),
                 stop_reason: reason,
                 error_message: (reason == StopReason::Error).then(|| "fixture failure".into()),

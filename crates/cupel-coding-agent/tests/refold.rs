@@ -127,6 +127,7 @@ mod tests {
                 model: model.id.clone(),
                 response_model: None,
                 response_id: None,
+                replay_items: None,
                 usage: Usage::default(),
                 error_message: None,
                 error_kind: None,

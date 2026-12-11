@@ -4,6 +4,7 @@ Notable user-facing changes by release.
 
 ## [Unreleased]
 
+- Use `/model gpt-6.3-astra-persistent` to opt in to Persistent reasoning with an OpenAI API key. Ordinary Astra and Codex are unchanged.
 - Use `/model` to select GPT-6.3 Astra as `gpt-6.3-astra` with an OpenAI API key or `codex/gpt-6.3-astra` with a Codex subscription that has access. Provider defaults are unchanged.
 - Update OpenRouter price estimates for `deepseek/deepseek-v4-pro-0813` and `tencent/hy4`.
 

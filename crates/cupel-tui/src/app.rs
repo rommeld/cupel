@@ -577,7 +577,8 @@ impl App {
     /// Only "off" can differ (see `effective_thinking_level`), the footer
     /// shows the level that is really used.
     fn note_thinking_level(&mut self) {
-        if self.agent.thinking_level().is_none()
+        if !self.agent.model_uses_persistent_reasoning()
+            && self.agent.thinking_level().is_none()
             && let Some(level) = self.agent.effective_thinking_level()
         {
             let level = cupel_core::types::ModelThinkingLevel::from(level);
@@ -2423,6 +2424,9 @@ impl App {
                         ReloadTarget::Resume(args.to_string())
                     });
                 }
+            }
+            "thinking" if self.agent.model_uses_persistent_reasoning() => {
+                self.notice("Persistent mode does not use a thinking level. Switch to /model gpt-6.3-astra to set one.");
             }
             "thinking" => {
                 let level = match args {

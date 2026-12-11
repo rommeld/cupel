@@ -34,6 +34,7 @@ fn reply(provider: &str, model: &str, input: u64) -> AssistantMessage {
         model: model.to_string(),
         response_model: Some("served-version-do-not-group-by-this".into()),
         response_id: None,
+        replay_items: None,
         usage: Usage {
             input,
             output: 4,
