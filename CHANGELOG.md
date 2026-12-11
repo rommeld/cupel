@@ -4,6 +4,11 @@ Notable user-facing changes by release.
 
 ## [Unreleased]
 
+- Press `Ctrl+F` to search the visible transcript without losing your draft or reading position. Press `Ctrl+End` to jump back to the latest output.
+- Press `Ctrl+G` to edit the draft in `$VISUAL` or `$EDITOR` without sending it. The arrow keys move through wrapped drafts, and `Up` starts history browsing from an empty editor. Submitted prompts display inline code without changing what the agent receives.
+- Tool output and failure reasons appear beside the tool call. Use `Ctrl+T` to switch between previews, one-line headers, and full output.
+- The footer shows what `Enter` will do in the current context, such as send, queue, complete, or answer. Final answer text now matches its heading color.
+
 ## [v0.56.5] - 2026-12-10
 
 - The OpenRouter catalog adds `meta/muse-ember-1.1:free` and updates price estimates for 11 models. OpenRouter no longer serves `particle-ai/particle-1:free` or `tencent/hy4-preview`. If you saved either route, switch to the paid `particle-ai/particle-1` or to `tencent/hy4`, respectively.

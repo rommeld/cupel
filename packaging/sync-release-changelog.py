@@ -3,6 +3,7 @@ from datetime import date
 from pathlib import Path
 import re
 import subprocess
+import tomllib
 
 from changelog import unreleased_notes
 
@@ -11,7 +12,7 @@ DATED_HEADING = re.compile(rf"^## \[({STABLE_TAG})\] - ([0-9]{{4}}-[0-9]{{2}}-[0
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Sync CHANGELOG.md from a published release tag.")
+    parser = argparse.ArgumentParser(description="Sync the changelog and workspace version from a published release tag.")
     parser.add_argument("tag")
     parser.add_argument("published_on", type=date.fromisoformat)
     args = parser.parse_args()
@@ -36,6 +37,12 @@ def main():
         published[heading.start():],
     )
     unreleased = "## [Unreleased]\n\n" + (f"{pending}\n\n" if pending else "")
+    version = args.tag[1:]
+    manifest = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
+    if manifest["workspace"]["package"]["version"] != version:
+        setter = Path(__file__).with_name("set-workspace-version.sh")
+        subprocess.run(["sh", str(setter), version], check=True)
+        subprocess.run(["cargo", "update", "--workspace"], check=True)
     path.write_text(published[:heading.start()] + unreleased + history, encoding="utf-8")
 
 

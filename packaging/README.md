@@ -31,16 +31,16 @@ no stable tag. It moves unpublished entries under `## [Unreleased]` into the
 versioned section and adds commit subjects since the last version. The release
 tag contains the new `CHANGELOG.md`, `Cargo.toml`, and `Cargo.lock`.
 
-After publication, the **Sync release changelog** workflow opens or updates a
-changelog-only PR against `main`. It uses the published version and its UTC
-publication date. Notes that are not in the release stay under `Unreleased`.
+After publication, **Sync published release** opens or updates a PR against
+`main`. The PR syncs `CHANGELOG.md` using the release's UTC publication date.
+It also sets the workspace version in `Cargo.toml` to the published version and
+refreshes `Cargo.lock`. Notes that are not in the release stay under `Unreleased`.
 Approve the PR's workflow runs if GitHub requires it, then merge after the
-required checks pass. CI checks the merge diff before and after the merge.
-If the bot's sync modifies only `CHANGELOG.md`, CI skips the full checks and
-the release builds. The sync does not change `Cargo.toml` or `Cargo.lock`
-on `main` and does not request another release.
+required checks pass. Cargo changes run the full checks. If the bot's PR changes
+only `CHANGELOG.md`, CI skips the full checks. The sync does not build or publish
+another release.
 
-To sync a release that already exists, run **Sync release changelog** from
+To sync a release that already exists, run **Sync published release** from
 `main` in the Actions tab. The workflow uses the latest published release.
 
 The workflow builds both executables as macOS universal binaries and Linux musl

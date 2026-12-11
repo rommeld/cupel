@@ -7,15 +7,15 @@ on:
         type: string
         required: true
     outputs:
-      changelog_only:
-        value: ${{ jobs.changes.outputs.changelog_only }}
+      release_sync_only:
+        value: ${{ jobs.changes.outputs.release_sync_only }}
 
 permissions:
   contents: read
 
 jobs:
   changes:
-    name: Check changelog sync diff
+    name: Check release sync diff
     if: >-
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.head.ref == 'automation/published-changelog' &&
@@ -24,6 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       changelog_only: ${{ steps.diff.outputs.changelog_only }}
+      release_sync_only: ${{ steps.diff.outputs.release_sync_only }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -37,13 +38,20 @@ jobs:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           changelog_only=false
+          release_sync_only=false
           if parent=$(git rev-parse --verify --quiet HEAD^2) && [[ "$parent" == "$PR_HEAD" ]]; then
             files=$(git diff --name-status --no-renames --ignore-submodules=none HEAD^1 HEAD --)
-            if [[ "$files" == $'M\tCHANGELOG.md' ]]; then
-              changelog_only=true
-            fi
+            case "$files" in
+              $'M\tCHANGELOG.md')
+                changelog_only=true
+                release_sync_only=true
+                ;;
+              $'M\tCargo.lock\nM\tCargo.toml'|$'M\tCHANGELOG.md\nM\tCargo.lock\nM\tCargo.toml')
+                release_sync_only=true
+                ;;
+            esac
           fi
-          printf 'changelog_only=%s\n' "$changelog_only" >> "$GITHUB_OUTPUT"
+          printf 'changelog_only=%s\nrelease_sync_only=%s\n' "$changelog_only" "$release_sync_only" >> "$GITHUB_OUTPUT"
 
   audit:
     name: Format and audit
