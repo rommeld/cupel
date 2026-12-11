@@ -49,6 +49,7 @@ version pinned in CI, then run:
 
 ```sh
 cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo clippy --workspace --lib --bins --locked -- -D clippy::unwrap_used
 cargo nextest run --workspace --locked
 cargo test --workspace --locked --doc
 cargo build --workspace --locked
@@ -64,7 +65,7 @@ python3 -m unittest discover -s packaging -p 'test_*.py' -v
 
 CI runs the full packaging suite on Linux and repeats the installer tests
 (`test_release.py`) on macOS, where the installer uses `lockf` instead of `flock`.
-Clippy, workspace tests, and the pinned MCP worker tests run on both platforms.
+On each platform, both Clippy checks must pass before tests and builds start.
 To reproduce the worker tests, create a temporary virtual environment:
 
 ```sh
