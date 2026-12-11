@@ -2,11 +2,32 @@
 
 Notable user-facing changes by release.
 
-## [Unreleased]
+## [v0.58.1] - 2026-12-11
 
 - Use `/model gpt-6.3-astra-persistent` for Persistent reasoning with an OpenAI API key or `/model codex/gpt-6.3-astra-persistent` for experimental support with a Codex subscription.
+
+- Add experimental Persistent mode for GPT-6.3 Astra on Codex
+- Fix ReFold checkpoint resume and accounting (DEN-37)
+- Add opt-in Persistent mode for GPT-6.3 Astra
+
+## [v0.58.0] - 2026-12-11
+
 - Use `/model` to select GPT-6.3 Astra as `gpt-6.3-astra` with an OpenAI API key or `codex/gpt-6.3-astra` with a Codex subscription that has access. Provider defaults are unchanged.
 - Update OpenRouter price estimates for `deepseek/deepseek-v4-pro-0813` and `tencent/hy4`.
+
+- Add GPT-6.3 Astra to OpenAI and Codex
+- Implement reversible context folding (DEN-37)
+- Run CI on pushes to main
+- Update rustls to 0.23.48
+- Document hybrid TLS negotiation on public routes
+- Remove redundant Bedrock comments
+- Require HTTPS for remote provider inference
+- Keep release metadata on tags and run CI for every PR
+- Avoid release builds for verified bot syncs
+- Run Clippy before tests on each CI runner
+- Restore the required PR audit check name
+- Gate CI on dependency security checks
+- Show API key hints for failed model calls
 
 ## [v0.57.0] - 2026-12-11
 
