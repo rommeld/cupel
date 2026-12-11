@@ -320,6 +320,7 @@ pub const PROVIDERS: &[CuratedProvider] = &[
             openai("gpt-6-luna", None),
             openai("gpt-6.2-sol", None),
             openai("gpt-6.2-astra", None),
+            openai("gpt-6.3-astra", None),
         ],
     },
     CuratedProvider {
@@ -797,6 +798,21 @@ pub const OPENAI_CODEX_MODELS: &[PinnedCodex] = &[
         vision: true,
         cost: (8.0, 40.0, 0.4, 10.0),
         long_context_tier: false,
+        context_window: 272_000,
+        max_context_window: Some(872_000),
+        levels: CODEX_LEVELS_TO_MAX,
+        temperature: false,
+    },
+    // Codex documents its own limits. Costs are API-equivalent estimates,
+    // including the long-context tier, not subscription usage rates.
+    // https://developers.openai.com/codex/models
+    // https://developers.openai.com/api/docs/models/gpt-6.3-astra
+    PinnedCodex {
+        id: "gpt-6.3-astra",
+        name: "GPT-6.3 Astra",
+        vision: true,
+        cost: (8.0, 40.0, 0.4, 10.0),
+        long_context_tier: true,
         context_window: 272_000,
         max_context_window: Some(872_000),
         levels: CODEX_LEVELS_TO_MAX,

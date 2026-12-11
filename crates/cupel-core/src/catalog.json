@@ -568,6 +568,43 @@
     }
   },
   {
+    "id": "gpt-6.3-astra",
+    "name": "GPT-6.3 Astra",
+    "api": "openai-responses",
+    "provider": "openai",
+    "baseUrl": "https://api.openai.com/v1",
+    "reasoning": true,
+    "thinkingLevelMap": {
+      "minimal": null,
+      "off": null
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "cost": {
+      "input": 8.0,
+      "output": 40.0,
+      "cachedRead": 0.4,
+      "cachedWrite": 10.0,
+      "tiers": [
+        {
+          "contextOver": 272000,
+          "input": 16.0,
+          "output": 60.0,
+          "cachedRead": 0.8,
+          "cachedWrite": 20.0
+        }
+      ]
+    },
+    "contextWindow": 272000,
+    "maxContextWindow": 922000,
+    "maxTokens": 128000,
+    "compat": {
+      "supportsTemperature": false
+    }
+  },
+  {
     "id": "gemini-4-carbon",
     "name": "Gemini 4 Carbon",
     "api": "google-generative-ai",
@@ -2430,9 +2467,9 @@
       "text"
     ],
     "cost": {
-      "input": 0.1259,
-      "output": 4.4,
-      "cachedRead": 0.13,
+      "input": 0.55,
+      "output": 2.0,
+      "cachedRead": 0.3,
       "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
@@ -4923,9 +4960,9 @@
       "image"
     ],
     "cost": {
-      "input": 0.834,
-      "output": 2.501,
-      "cachedRead": 0.042,
+      "input": 0.417,
+      "output": 1.2505,
+      "cachedRead": 0.021,
       "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
@@ -6055,6 +6092,44 @@
     "compat": {
       "requestModel": "gpt-6.2-astra",
       "serviceTier": "ultrafast",
+      "supportsTemperature": false
+    }
+  },
+  {
+    "id": "codex/gpt-6.3-astra",
+    "name": "GPT-6.3 Astra",
+    "api": "openai-codex-responses",
+    "provider": "openai-codex",
+    "baseUrl": "https://chatgpt.com/backend-api",
+    "reasoning": true,
+    "thinkingLevelMap": {
+      "minimal": "low",
+      "off": null
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "cost": {
+      "input": 8.0,
+      "output": 40.0,
+      "cachedRead": 0.4,
+      "cachedWrite": 10.0,
+      "tiers": [
+        {
+          "contextOver": 272000,
+          "input": 16.0,
+          "output": 60.0,
+          "cachedRead": 0.8,
+          "cachedWrite": 20.0
+        }
+      ]
+    },
+    "contextWindow": 272000,
+    "maxContextWindow": 872000,
+    "maxTokens": 128000,
+    "compat": {
+      "requestModel": "gpt-6.3-astra",
       "supportsTemperature": false
     }
   }
