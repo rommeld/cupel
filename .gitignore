@@ -62,8 +62,10 @@
 !/themes/README.md
 
 !/docs/
-!/docs/mcp-run.md
+!/docs/check-tls-negotiation.md
 !/docs/coding-guidelines.md
+!/docs/mcp-run.md
+!/docs/tls-negotiation-results.md
 
 
 !/.cupel/skills/

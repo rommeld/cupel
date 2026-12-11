@@ -53,6 +53,8 @@ calls them with `call`. This works without installing the Python code-mode worke
 Direct calls return the MCP content and structured data, and supported images reach vision models
 as images.
 
+To audit a hosted MCP route, [check the negotiated TLS group on each hop](check-tls-negotiation.md).
+
 ## Python code mode for reads
 
 `mcp.run` executes a short Python script in a fresh Monty subprocess. Each run can call approved read tools on one selected MCP server. Cupel validates arguments and structured results against the server's schemas. It rechecks the current home configuration and tool definition before each remote call.
