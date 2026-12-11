@@ -190,7 +190,7 @@ awk -F '"' '/^version = / { print $2; exit }' Cargo.toml > Cargo.lock
         self.git("switch", "--detach", self.head)
         self.assertEqual(self.prepare_merge(3, body), "")
 
-    def test_published_changelog_keeps_only_newer_unreleased_notes(self):
+    def test_published_release_sync_updates_workspace_and_keeps_newer_notes(self):
         notes = self.work / "CHANGELOG.md"
         shipped = "- A released entry\n  with a continuation.\n"
         pending = "- A newer entry\n  with its own continuation.\n"
@@ -218,9 +218,12 @@ awk -F '"' '/^version = / { print $2; exit }' Cargo.toml > Cargo.lock
         self.assertIn(shipped, released)
         self.assertNotIn(pending, released)
         self.assertIn("## [v0.33.10] - 2026-10-27", released)
-        self.assertEqual(self.git("status", "--porcelain"), "M CHANGELOG.md")
+        self.assertEqual((self.work / "Cargo.toml").read_text(), '[workspace.package]\nversion = "0.33.11"\n')
+        self.assertEqual((self.work / "Cargo.lock").read_text(), "0.33.11\n")
+        self.assertEqual(self.git("diff", "--name-only").splitlines(), ["CHANGELOG.md", "Cargo.lock", "Cargo.toml"])
+        self.git("commit", "-am", "changelog: refresh unreleased")
         sync()
-        self.assertEqual(notes.read_text(), updated)
+        self.assertEqual(self.git("status", "--porcelain"), "")
 
     def test_unreleased_refresh_replaces_the_preview_since_the_latest_stable_tag(self):
         self.assertEqual(self.prepare().returncode, 0)
