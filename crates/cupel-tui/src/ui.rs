@@ -718,7 +718,7 @@ fn render_input(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &Theme)
         && app.login.is_none()
         && app.pending_prompt.is_none()
         && app.status() == crate::app::Status::New
-        && app.agent.with_messages(|messages| messages.is_empty()) == Ok(true)
+        && app.agent.with_messages(<[_]>::is_empty) == Ok(true)
     {
         let hint = "Ask about the code, or describe a change…";
         frame.render_widget(Paragraph::new(hint).style(theme.chrome), inner);
