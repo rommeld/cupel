@@ -10,11 +10,6 @@
 //! needs, `AWS_BEARER_TOKEN_BEDROCK` replaces signing with
 //! a bearer token in the `Authorization` header, and `AWS_ENDPOINT_URL_BEDROCK_RUNTIME`
 //! points every request at the gateway.
-//!
-//! Intentional first iteration simplifications (documented, not
-//! forgotten), no GovCloud
-//! schema workaround, no 1h cache TTL (the Rust SDK exposes cache points but
-//! not their TTL yet).
 
 use aws_sdk_bedrockruntime::types as bedrock;
 use aws_smithy_http_client::tls::{Provider as TlsProvider, rustls_provider};
@@ -541,7 +536,6 @@ async fn build_client(
         None => configured_sdk_endpoint(&sdk_config)?,
     };
     let mut builder = aws_sdk_bedrockruntime::config::Builder::from(&sdk_config);
-    // Install only the override we validated. With no override, the SDK resolves a regional HTTPS endpoint.
     builder.set_endpoint_url(endpoint.as_ref().map(|endpoint| endpoint.url().to_string()));
     if matches!(endpoint, Some(Endpoint::LoopbackHttp(_))) {
         builder = builder.http_client(
@@ -554,7 +548,6 @@ async fn build_client(
 }
 
 fn configured_sdk_endpoint(config: &SdkConfig) -> Result<Option<Endpoint>> {
-    // Use the SDK's service lookup so both environment and shared AWS profiles keep their precedence.
     let key = ServiceConfigKey::builder()
         .service_id("Bedrock Runtime")
         .env("AWS_ENDPOINT_URL")
