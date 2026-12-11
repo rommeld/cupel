@@ -28,6 +28,7 @@
 
 !Cargo.toml
 !Cargo.lock
+!/deny.toml
 
 !clippy.toml
 !rust-toolchain.toml

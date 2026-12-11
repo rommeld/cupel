@@ -32,14 +32,22 @@ Running an actual agent requires a configured provider or local model.
 
 ### Required CI checks
 
-Use the toolchain pinned in `rust-toolchain.toml`. Install the
-[cargo-nextest](https://nexte.st/docs/installation/pre-built-binaries/) version
-pinned in [CI](.github/workflows/ci.yml), then run:
+Use the toolchain pinned in `rust-toolchain.toml`. Run the dependency checks
+and formatting before Clippy and tests, as [CI](.github/workflows/ci.yml) does:
 
 ```sh
-cargo fmt --all --check
 cargo install cargo-audit --version 0.22.2 --locked
+cargo install cargo-deny --version 0.22.3 --locked
 cargo audit
+cargo deny --locked check
+cargo fmt --all --check
+```
+
+[`deny.toml`](deny.toml) sets the dependency license and source policy.
+Install the [cargo-nextest](https://nexte.st/docs/installation/pre-built-binaries/)
+version pinned in CI, then run:
+
+```sh
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo nextest run --workspace --locked
 cargo test --workspace --locked --doc

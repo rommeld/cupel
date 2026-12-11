@@ -54,7 +54,7 @@ jobs:
           printf 'changelog_only=%s\nrelease_sync_only=%s\n' "$changelog_only" "$release_sync_only" >> "$GITHUB_OUTPUT"
 
   audit:
-    name: Format and audit
+    name: Dependency checks and formatting
     needs: changes
     if: ${{ !cancelled() && !failure() && needs.changes.outputs.changelog_only != 'true' }}
     runs-on: ubuntu-latest
@@ -63,17 +63,22 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
+      - name: Install cargo-audit and cargo-deny
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
+        with:
+          tool: cargo-audit@0.22.2,cargo-deny@0.22.3
+          fallback: none
+      - name: Audit the lockfile
+        run: cargo audit
+      - name: Check dependency policy
+        run: cargo deny --locked check --hide-inclusion-graph
       - name: Check formatting
         run: cargo fmt --all --check
-      - name: Audit dependencies
-        run: |
-          cargo install cargo-audit --version 0.22.2 --locked
-          cargo audit
 
   lint:
     name: Clippy (${{ matrix.os }})
-    needs: changes
-    if: ${{ !cancelled() && !failure() && needs.changes.outputs.changelog_only != 'true' }}
+    needs: audit
+    if: ${{ !cancelled() && needs.audit.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -92,8 +97,8 @@ jobs:
 
   test:
     name: Tests and integration (${{ matrix.os }})
-    needs: changes
-    if: ${{ !cancelled() && !failure() && needs.changes.outputs.changelog_only != 'true' }}
+    needs: audit
+    if: ${{ !cancelled() && needs.audit.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -145,8 +150,8 @@ jobs:
 
   packaging:
     name: Packaging tests (${{ matrix.os }})
-    needs: changes
-    if: ${{ !cancelled() && !failure() && needs.changes.outputs.changelog_only != 'true' }}
+    needs: audit
+    if: ${{ !cancelled() && needs.audit.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
