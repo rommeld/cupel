@@ -63,6 +63,7 @@ finally:
             let StreamOptions {
                 temperature,
                 max_tokens,
+                context_output_limit,
                 api_key,
                 signal,
                 cache_retention,
@@ -83,6 +84,7 @@ finally:
                 "model": model, "context": context,
                 "options": {
                     "temperature": temperature, "max_tokens": max_tokens,
+                    "context_output_limit": context_output_limit,
                     "api_key_present": api_key.is_some(),
                     "signal": signal.as_ref().map(|signal| json!({"cancelled": signal.is_cancelled()})),
                     "cache_retention": cache_retention, "session_id": session_id,

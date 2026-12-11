@@ -434,6 +434,8 @@ pub struct Model {
 pub struct StreamOptions {
     pub temperature: Option<f64>,
     pub max_tokens: Option<u64>,
+    /// Available output room including any provider-added thinking budget.
+    pub context_output_limit: Option<u64>,
     pub api_key: Option<String>,
     pub signal: Option<CancellationToken>,
     pub cache_retention: Option<CacheRetention>,
@@ -453,6 +455,7 @@ impl core::fmt::Debug for StreamOptions {
         f.debug_struct("StreamOptions")
             .field("temperature", &self.temperature)
             .field("max_tokens", &self.max_tokens)
+            .field("context_output_limit", &self.context_output_limit)
             .field("api_key", &self.api_key.as_ref().map(|_| "[redacted]"))
             .field("signal", &self.signal)
             .field("cache_retention", &self.cache_retention)

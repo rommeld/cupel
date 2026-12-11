@@ -210,7 +210,10 @@ async fn run(
             level,
             options.thinking_budgets,
         );
-        let clamped = clamp_max_tokens_to_context(model, context, adjusted.max_tokens);
+        let desired = adjusted
+            .max_tokens
+            .min(options.context_output_limit.unwrap_or(u64::MAX));
+        let clamped = clamp_max_tokens_to_context(model, context, desired);
         max_tokens = Some(clamped);
         thinking_budget_override = Some(adjusted.thinking_budget.min(clamped.saturating_sub(1024)));
     }

@@ -625,6 +625,14 @@ impl AgentHooks for RunHooks {
         self.inner.request_messages().await
     }
 
+    fn refold_checkout(&self) -> Option<&str> {
+        self.inner.refold_checkout()
+    }
+
+    fn preserve_context_records(&self) -> bool {
+        self.inner.preserve_context_records()
+    }
+
     async fn convert_to_llm(&self, messages: &[AgentMessage]) -> Vec<Message> {
         self.inner.convert_to_llm(messages).await
     }

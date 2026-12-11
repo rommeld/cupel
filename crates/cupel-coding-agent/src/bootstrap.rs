@@ -33,6 +33,7 @@ use crate::tools::{
     grep::GrepTool,
     jobs::JobsTool,
     read::ReadTool,
+    restore_history::RestoreHistoryTool,
 };
 use crate::workspace_execution::WorkspaceExecution;
 
@@ -95,6 +96,20 @@ impl Ingredients {
         self.hooks.worker = recorder.worker().cloned();
         self.hooks.undo = Some(undo);
         self.hooks.skill_policy = Some(recorder.remote_skill_policy());
+        self.tools
+            .retain(|tool| tool.name() != cupel_agent::refold::RESTORE_TOOL);
+        self.hooks.refold_checkout = None;
+        if let Some(path) = recorder.transcript()
+            && let Ok(checkout) = cwd.canonicalize()
+            && let Some(checkout) = checkout.to_str()
+        {
+            self.hooks.refold_checkout = Some(checkout.to_owned());
+            self.tools.push(Arc::new(RestoreHistoryTool::new(
+                path,
+                recorder.session_id(),
+                cwd,
+            )));
+        }
         self.plugins.bind(recorder);
     }
 }
@@ -271,16 +286,12 @@ pub(crate) fn workspace_tools(
         Arc::new(reader.with_observations(Arc::clone(observations))),
         Arc::new(BashTool::new(cwd).with_jobs(Arc::clone(jobs))),
         Arc::new(patch),
-        Arc::new(GrepTool::new(cwd, backend)),
+        Arc::new(GrepTool::new(cwd, backend).with_history_identity()),
         Arc::new(JobsTool::new(Arc::clone(jobs))),
     ]
 }
 
-/// The one [`AgentHooks`] object a session runs with, the bash guard and
-/// the loop killer behind a single trait object (`AgentOptions.hooks`
-/// holds exactly one). Fans out only `before_tool_call`, the sole hook
-/// either member cares about, every other AgentHooks method keeps its
-/// trait default. Extend the fan out when a member grwos a new hook.
+/// Session policy for tool calls, credentials, undo, and request history.
 pub struct SessionHooks {
     guard: BashGuard,
     loop_killer: LoopKiller,
@@ -289,6 +300,7 @@ pub struct SessionHooks {
     undo: Option<Arc<crate::undo::UndoJournal>>,
     worker: Option<Arc<crate::workspace_worker::Client>>,
     skill_policy: Option<Arc<SkillPolicy>>,
+    refold_checkout: Option<String>,
 }
 
 impl SessionHooks {
@@ -302,12 +314,21 @@ impl SessionHooks {
             undo: None,
             worker: None,
             skill_policy: None,
+            refold_checkout: None,
         }
     }
 }
 
 #[async_trait]
 impl AgentHooks for SessionHooks {
+    fn refold_checkout(&self) -> Option<&str> {
+        self.refold_checkout.as_deref()
+    }
+
+    fn preserve_context_records(&self) -> bool {
+        true
+    }
+
     async fn on_user_messages(&self, messages: &[cupel_agent::AgentMessage]) {
         if messages.iter().any(|message| {
             matches!(

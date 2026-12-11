@@ -17,11 +17,13 @@ use cupel_core::{
     provider::Registry,
     types::{
         AssistantContent, AssistantMessage, AssistantMessageEvent, Context, ErrorKind, Message,
-        StopReason, StreamOptions, Tool, ToolCall, ToolResultMessage, now_ms,
+        StopReason, StreamOptions, ToolCall, ToolResultMessage, now_ms,
     },
 };
 
 use crate::compaction;
+use crate::refold;
+use crate::request::{self, RequestBudget};
 use crate::types::{
     AgentContext, AgentEvent, AgentHooks, AgentLoopConfig, AgentMessage, AgentTool,
     AgentToolResult, CompactionReason, ToolExecutionMode, ToolUpdateFn,
@@ -126,13 +128,19 @@ async fn run_loop(
     cancel: CancellationToken,
     sink: &AgentEventSink,
 ) {
-    let mut first_turn = true;
+    let budget = RequestBudget::new(&config);
+    let checkout = hooks
+        .refold_checkout()
+        .filter(|_| config.compaction.enabled);
+    let mut closed_prefix = None;
+    let mut turns_since_rebuild = refold::CHUNK_TURNS;
     // Consecutive transient failure retries so far, any successful response
     // resets it.
     let mut retry_attempt: u32 = 0;
     // Guard for reactive overflow compaction, at most once per failure
     // episode, or a provider that keeps rejecting would loop forever.
-    let mut overflow_compacted = false;
+    let mut overflow_retry = false;
+    let mut recovery_limit = None;
     // Same guard for stripping stale thinking blocks (see below).
     let mut thinking_stripped = false;
     // The user may have queued steering input while the previous run wound
@@ -147,10 +155,6 @@ async fn run_loop(
         // Inner loop, one iteration = one "turn" (assistant response plus
         // its tool executions).
         while has_more_tool_calls || !pending_messages.is_empty() {
-            if first_turn {
-                first_turn = false;
-            }
-
             // TODO, Cost reducition due to `.clone()`
             // Inject queued messages before the next assistant response.
             if !pending_messages.is_empty() {
@@ -162,49 +166,52 @@ async fn run_loop(
                 sink.emit(AgentEvent::MessageEnd { message });
             }
 
-            // Compact before the request that would overflow, not after it
-            // fails, cheaper (no wasted request) and invisible to the model.
             let request_messages = hooks.request_messages().await;
-            let estimate = compaction::estimate_request_tokens(&context, &request_messages);
-            let mut private_config = config.clone();
-            if config.model.context_window > 0 {
-                let reserved: u64 = request_messages
-                    .iter()
-                    .map(compaction::estimate_message_tokens)
-                    .sum();
-                private_config.model.context_window =
-                    config.model.context_window.saturating_sub(reserved).max(1);
-            }
-            if compaction::should_compact(estimate, config.model.context_window, &config.compaction)
-            {
-                run_compaction(
-                    &mut context,
-                    &private_config,
-                    &hooks,
-                    &registry,
-                    &cancel,
-                    sink,
-                    CompactionReason::Threshold,
-                )
+            let retry_limit = recovery_limit.take();
+            let scopes = RequestScope {
+                config: &config,
+                hooks: hooks.as_ref(),
+                registry: &registry,
+                cancel: &cancel,
+                sink,
+                extra: &request_messages,
+                budget: &budget,
+                checkout,
+            };
+            let scheduled = turns_since_rebuild >= refold::CHUNK_TURNS;
+            let request = scopes
+                .prepare(&mut context, &mut closed_prefix, retry_limit, scheduled)
                 .await;
+            if scheduled {
+                turns_since_rebuild = 0;
             }
-
             sink.emit(AgentEvent::TurnStart);
 
             // This reply's own token. A child token is cancelled with its parent (Esc
             // still stops everything) but can also be cancelled alone. Steering does
             // that, and the run goes on.
             let turn = cancel.child_token();
-            let message = stream_assistant_response(
-                &mut context,
-                &config,
-                &hooks,
-                &registry,
-                &turn,
-                sink,
-                &request_messages,
-            )
-            .await;
+            let (message, dispatched_tokens) = match request {
+                Ok(request) => {
+                    let tokens = request::estimate(&request);
+                    (
+                        stream_assistant_response(
+                            &mut context,
+                            &scopes,
+                            request,
+                            &turn,
+                            budget.output_room(tokens),
+                        )
+                        .await,
+                        Some(tokens),
+                    )
+                }
+                Err(error) => {
+                    let message = error_assistant_message(&config, &error);
+                    emit_final_message(&mut context, sink, message.clone(), false);
+                    (message, None)
+                }
+            };
             new_messages.push(AgentMessage::Llm(Message::Assistant(message.clone())));
 
             // Steering cut this reply short. The partial reply stays in the transcript
@@ -244,27 +251,18 @@ async fn run_loop(
                 // request could never succeed. Compact, then re request
                 // immediately (no backoff, the failure wasn't load related).
                 if cupel_core::overflow::is_context_overflow(&message, config.model.context_window)
-                    && config.compaction.enabled
-                    && !overflow_compacted
-                    && !cancel.is_cancelled()
                 {
-                    let compacted = run_compaction(
-                        &mut context,
-                        &private_config,
-                        &hooks,
-                        &registry,
-                        &cancel,
-                        sink,
-                        CompactionReason::Overflow,
-                    )
-                    .await;
-                    if compacted {
-                        overflow_compacted = true;
+                    if let Some(tokens) = dispatched_tokens
+                        && config.compaction.enabled
+                        && !overflow_retry
+                        && !cancel.is_cancelled()
+                    {
+                        overflow_retry = true;
+                        recovery_limit = Some(tokens);
                         has_more_tool_calls = true;
                         continue;
                     }
-                    // Compaction failed or found nothing to cut, fall through
-                    // to normal error handling.
+                    return;
                 }
 
                 // Preserved thinking, a thinking block is only valid in the
@@ -344,8 +342,9 @@ async fn run_loop(
             );
             // A successful response closes the retry/overflow episode.
             retry_attempt = 0;
-            overflow_compacted = false;
+            overflow_retry = false;
             thinking_stripped = false;
+            turns_since_rebuild += 1;
 
             let tool_calls: Vec<ToolCall> = message
                 .content
@@ -400,69 +399,221 @@ async fn run_loop(
     }
 }
 
-/// Run one compaction attempt, emitting start/end events. Returns whether
-/// the transcript actually shrank. Failures are reported on the event
-/// stream but never abort the run. A failed compaction just means the next
-/// request goes out as is (and its error, if any, reaches the user).
-/// Nothing to cut is a silent no op, not a failed attempt.
-async fn run_compaction(
-    context: &mut AgentContext,
-    config: &AgentLoopConfig,
-    hooks: &Arc<dyn AgentHooks>,
-    registry: &Arc<Registry>,
-    cancel: &CancellationToken,
-    sink: &AgentEventSink,
-    reason: CompactionReason,
-) -> bool {
-    if compaction::cut_index(context, config.model.context_window, &config.compaction).is_none() {
-        return false;
+struct RequestScope<'a> {
+    config: &'a AgentLoopConfig,
+    hooks: &'a dyn AgentHooks,
+    registry: &'a Arc<Registry>,
+    cancel: &'a CancellationToken,
+    sink: &'a AgentEventSink,
+    extra: &'a [AgentMessage],
+    budget: &'a RequestBudget,
+    checkout: Option<&'a str>,
+}
+
+impl RequestScope<'_> {
+    async fn render(&self, context: &AgentContext, prefix: Option<&refold::Prefix>) -> Context {
+        request::render(context, self.hooks, self.extra, prefix).await
     }
 
-    sink.emit(AgentEvent::CompactionStart { reason });
-    let tokens_before = compaction::estimate_context_tokens(context);
+    fn prefix(&self, context: &AgentContext) -> Option<refold::Prefix> {
+        self.checkout
+            .map(|checkout| refold::Prefix::new(&context.messages, checkout))
+    }
 
-    match compaction::compact_with_hooks(
-        context,
-        registry,
-        &config.model,
-        config.api_key.clone(),
-        &config.compaction,
-        cancel,
-        hooks.as_ref(),
-    )
-    .await
-    {
-        Ok(outcome) => {
-            tracing::info!(
-                ?reason,
-                tokens_before = outcome.tokens_before,
-                tokens_after = outcome.tokens_after,
-                summarized_messages = outcome.summarized_messages,
-                pruned_tool_results = outcome.pruned_tool_results,
-                "context compacted"
-            );
-            sink.emit(AgentEvent::CompactionEnd {
-                tokens_before: outcome.tokens_before,
-                tokens_after: outcome.tokens_after,
-                error: None,
-                summary: outcome.summary,
-                usage: outcome.usage,
-                messages: context.messages.clone(),
-            });
-            true
+    async fn prepare(
+        &self,
+        context: &mut AgentContext,
+        prefix: &mut Option<refold::Prefix>,
+        retry_limit: Option<u64>,
+        scheduled: bool,
+    ) -> Result<Context, InferenceError> {
+        if self.cancel.is_cancelled() {
+            return Err(InferenceError::Aborted);
         }
-        Err(err) => {
-            tracing::warn!(?reason, error = %err, "compaction failed");
-            sink.emit(AgentEvent::CompactionEnd {
-                tokens_before,
-                tokens_after: compaction::estimate_context_tokens(context),
-                error: Some(err.to_string()),
-                summary: None,
-                usage: err.usage().cloned(),
-                messages: context.messages.clone(),
-            });
-            false
+        let acceptable =
+            |tokens| self.budget.fits(tokens) && retry_limit.is_none_or(|limit| tokens < limit);
+        if scheduled {
+            *prefix = self.prefix(context);
         }
+        let mut request = self.render(context, prefix.as_ref()).await;
+        let mut tokens = request::estimate(&request);
+        let forced = !acceptable(tokens);
+        let mut rebuilt = false;
+        if let Some(checkout) = self.checkout
+            && (scheduled || forced)
+        {
+            if !scheduled {
+                *prefix = self.prefix(context);
+                request = self.render(context, prefix.as_ref()).await;
+                tokens = request::estimate(&request);
+            }
+            rebuilt = true;
+            if let Some(messages) = prefix
+                .as_ref()
+                .and_then(|prefix| refold::fold(&context.messages, prefix.end, checkout))
+            {
+                let candidate = AgentContext {
+                    messages,
+                    ..context.clone()
+                };
+                let candidate_prefix = self.prefix(&candidate);
+                let folded = self.render(&candidate, candidate_prefix.as_ref()).await;
+                let folded_tokens = request::estimate(&folded);
+                if folded_tokens < tokens {
+                    *context = candidate;
+                    *prefix = candidate_prefix;
+                    request = folded;
+                    tokens = folded_tokens;
+                }
+            }
+        }
+        if acceptable(tokens) && (!forced || !rebuilt || self.budget.target(tokens)) {
+            return Ok(request);
+        }
+        let protected = self.protected_tokens(context, &request, tokens).await;
+        if self.config.compaction.enabled
+            && acceptable(protected.unwrap_or_else(|| request::estimate_fixed(&request)))
+        {
+            let reason = if retry_limit.is_some() {
+                CompactionReason::Overflow
+            } else {
+                CompactionReason::Threshold
+            };
+            if let Some(compacted) = self
+                .checkpoint(context, prefix, tokens, reason, retry_limit)
+                .await
+            {
+                tokens = request::estimate(&compacted);
+                request = compacted;
+            }
+        }
+        if self.cancel.is_cancelled() {
+            return Err(InferenceError::Aborted);
+        }
+        if acceptable(tokens) {
+            Ok(request)
+        } else if retry_limit.is_some() {
+            Err(InferenceError::Config(format!(
+                "provider rejected the context and no smaller fitting request is available; {}",
+                self.budget.problem(&request, protected)
+            )))
+        } else {
+            Err(InferenceError::Config(
+                self.budget.problem(&request, protected),
+            ))
+        }
+    }
+
+    async fn protected_tokens(
+        &self,
+        context: &AgentContext,
+        request: &Context,
+        tokens: u64,
+    ) -> Option<u64> {
+        let Some(checkout) = self.checkout else {
+            return self.hooks.preserve_context_records().then_some(tokens);
+        };
+        let batches = refold::eligible(
+            &context.messages,
+            refold::closed_prefix(&context.messages),
+            checkout,
+        );
+        if batches.is_empty() {
+            return Some(request::estimate(request));
+        }
+        let mut protected = context.clone();
+        for batch in batches.into_iter().rev() {
+            protected.messages.drain(batch.range);
+        }
+        protected
+            .messages
+            .retain(|message| refold::checkpoint_text(message).is_none());
+        Some(request::estimate(&self.render(&protected, None).await))
+    }
+
+    async fn checkpoint(
+        &self,
+        context: &mut AgentContext,
+        prefix: &mut Option<refold::Prefix>,
+        before: u64,
+        reason: CompactionReason,
+        retry_limit: Option<u64>,
+    ) -> Option<Context> {
+        if let Some(checkout) = self.checkout {
+            if refold::eligible(
+                &context.messages,
+                refold::closed_prefix(&context.messages),
+                checkout,
+            )
+            .is_empty()
+            {
+                return None;
+            }
+        } else if self.hooks.preserve_context_records()
+            || compaction::cut_index(
+                context,
+                self.config.model.context_window,
+                &self.config.compaction,
+            )
+            .is_none()
+        {
+            return None;
+        }
+        self.sink.emit(AgentEvent::CompactionStart { reason });
+        let mut candidate = context.clone();
+        let config = self.config;
+        let outcome = if let Some(checkout) = self.checkout {
+            compaction::checkpoint_refold(
+                &mut candidate,
+                self.registry,
+                config,
+                self.cancel,
+                self.hooks,
+                checkout,
+            )
+            .await
+        } else {
+            compaction::compact_with_hooks(
+                &mut candidate,
+                self.registry,
+                &config.model,
+                config.api_key.clone(),
+                &config.compaction,
+                self.cancel,
+                self.hooks,
+            )
+            .await
+        };
+        let candidate_prefix = self.prefix(&candidate);
+        let request = self.render(&candidate, candidate_prefix.as_ref()).await;
+        let after = request::estimate(&request);
+        let reduced = !self.cancel.is_cancelled() && after < before;
+        let (error, summary, usage) = match outcome {
+            Ok(outcome) if reduced => {
+                let fits = self.budget.fits(after) && retry_limit.is_none_or(|limit| after < limit);
+                let error = (!fits).then(|| format!("partial reduction ({before} to {after} estimated tokens); the request still does not fit"));
+                (error, outcome.summary, outcome.usage)
+            }
+            Ok(outcome) => (
+                Some("checkpoint did not reduce the rendered request".into()),
+                None,
+                outcome.usage,
+            ),
+            Err(error) => (Some(error.to_string()), None, error.usage().cloned()),
+        };
+        if reduced {
+            *context = candidate;
+            *prefix = candidate_prefix;
+        }
+        self.sink.emit(AgentEvent::CompactionEnd {
+            tokens_before: before,
+            tokens_after: if reduced { after } else { before },
+            error,
+            summary,
+            usage,
+            messages: context.messages.clone(),
+        });
+        reduced.then_some(request)
     }
 }
 
@@ -487,55 +638,31 @@ fn strip_thinking_blocks(context: &mut AgentContext) -> bool {
         })
 }
 
-/// Stream one assistant response. This is the only place `AgentMessage`s are
-/// converted to provider [`Message`]s.
+/// Stream one assistant response from the validated request.
 ///
 /// Failures never propagate as `Err`, they come back as an
 /// [`AssistantMessage`] with `stop_reason` set to `Error` or `Aborted`.
 async fn stream_assistant_response(
     context: &mut AgentContext,
-    config: &AgentLoopConfig,
-    hooks: &Arc<dyn AgentHooks>,
-    registry: &Registry,
+    scope: &RequestScope<'_>,
+    llm_context: Context,
     cancel: &CancellationToken,
-    sink: &AgentEventSink,
-    request_messages: &[AgentMessage],
+    output_room: Option<u64>,
 ) -> AssistantMessage {
+    let RequestScope {
+        config,
+        hooks,
+        registry,
+        sink,
+        ..
+    } = *scope;
+
+    // A checkpoint may have changed the session's inference allowance.
     if let Some(problem) = hooks.model_request_problem().await {
         let message = error_assistant_message(config, &InferenceError::Config(problem));
         emit_final_message(context, sink, message.clone(), false);
         return message;
     }
-    // AgentMessage[] → (transform hook) → convert → Message[]
-    let mut transformed = hooks.transform_context(context.messages.clone()).await;
-    if !request_messages.is_empty() {
-        compaction::invalidate_usage_anchors(&mut transformed);
-        // Supplemental state is background for the current assignment. Appending
-        // it after tool results creates a new user turn and can restart old work.
-        // Keep the assignment and every subsequent call/result pair together.
-        let assignment = transformed
-            .iter()
-            .rposition(|message| matches!(message, AgentMessage::Llm(Message::User(_))))
-            .unwrap_or(0);
-        drop(transformed.splice(assignment..assignment, request_messages.iter().cloned()));
-    }
-    let llm_messages = hooks.convert_to_llm(&transformed).await;
-
-    let llm_context = Context {
-        system_prompt: (!context.system_prompt.is_empty()).then(|| context.system_prompt.clone()),
-        messages: llm_messages,
-        tools: (!context.tools.is_empty()).then(|| {
-            context
-                .tools
-                .iter()
-                .map(|tool| Tool {
-                    name: tool.name().to_string(),
-                    description: tool.description().to_string(),
-                    parameters: tool.parameters(),
-                })
-                .collect()
-        }),
-    };
 
     // Resolve the API key fresh for every call (expiring OAuth tokens).
     let api_key = tokio::select! {
@@ -550,7 +677,16 @@ async fn stream_assistant_response(
 
     let options = StreamOptions {
         temperature: config.temperature,
-        max_tokens: config.max_tokens,
+        max_tokens: output_room.map_or(config.max_tokens, |room| {
+            Some(
+                config
+                    .max_tokens
+                    .unwrap_or(config.model.max_tokens)
+                    .min(room)
+                    .max(1),
+            )
+        }),
+        context_output_limit: output_room,
         api_key,
         signal: Some(cancel.clone()),
         session_id: config.session_id.clone(),

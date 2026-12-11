@@ -240,6 +240,18 @@ pub trait AgentHooks: Send + Sync {
         Vec::new()
     }
 
+    /// Canonical worktree identity for sessions with durable history and a
+    /// same-session `restore_history` tool. Other agents keep legacy compaction.
+    fn refold_checkout(&self) -> Option<&str> {
+        None
+    }
+
+    /// State can still require verbatim protection when exact restoration is
+    /// unavailable (for example, in a coding session with persistence off).
+    fn preserve_context_records(&self) -> bool {
+        self.refold_checkout().is_some()
+    }
+
     /// Convert agent messages to LLM messages before each provider call.
     /// The default keeps LLM messages and drops custom ones.
     async fn convert_to_llm(&self, messages: &[AgentMessage]) -> Vec<Message> {

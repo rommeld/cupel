@@ -14,8 +14,8 @@ use cupel_agent::{Agent, AgentEvent, AgentMessage, AgentOptions, AgentToolResult
 use cupel_core::event_stream::{self, AssistantMessageStream};
 use cupel_core::provider::{Provider, Registry as ProviderRegistry};
 use cupel_core::types::{
-    AssistantContent, AssistantMessage, Context, Model, StopReason, StreamOptions, TextContent,
-    ToolCall, ToolResultContent, Usage,
+    AssistantContent, AssistantMessage, Context, Message, Model, StopReason, StreamOptions,
+    TextContent, ToolCall, ToolResultContent, ToolResultMessage, Usage,
 };
 
 use crate::bootstrap::{self, Frontend, Ingredients};
@@ -681,7 +681,8 @@ async fn skill_activation_blocks_batched_and_post_compaction_shell_and_resume() 
         let first = vec![tool_call("activate", "mcp", skill_args(TOP)), tool_call("batched", "bash", json!({"command": "touch ran-in-batch"}))];
         let after = vec![tool_call("later", "bash", json!({"command": "touch ran-after-compaction"}))];
         let provider = ScriptedProvider::new([
-            (false, first, StopReason::ToolUse, 4000),
+            (false, first, StopReason::ToolUse, 0),
+            (false, Vec::new(), StopReason::Error, 0),
             (true, vec![AssistantContent::Text(TextContent::plain("Checkpoint"))], StopReason::Stop, 0),
             (false, after, StopReason::ToolUse, 0),
             (false, vec![AssistantContent::Text(TextContent::plain("Done"))], StopReason::Stop, 0),
@@ -694,9 +695,25 @@ async fn skill_activation_blocks_batched_and_post_compaction_shell_and_resume() 
         ingredients.bind_session(&recorder, &root.0);
         let mut model = cupel_core::catalog::builtin_models().remove(0);
         model.api = "mcp-skill-fixture".into();
-        model.context_window = 4096;
+        model.context_window = 32_768;
+        let checkout = root.0.canonicalize().unwrap();
+        let history = ["old", "current"].into_iter().flat_map(|revision| {
+            let id = format!("read-{revision}");
+            let assistant = AssistantMessage {
+                content: vec![tool_call(&id, "read", json!({"path":"draft"}))],
+                api: model.api.clone(), provider: model.provider.clone(), model: model.id.clone(),
+                response_model: None, response_id: None, usage: Usage::default(),
+                stop_reason: StopReason::ToolUse, error_message: None, error_kind: None, timestamp: 0,
+            };
+            let result = ToolResultMessage {
+                tool_call_id: id, tool_name: "read".into(), is_error: false, timestamp: 0,
+                details: Some(json!({"checkout":checkout,"path":"draft","revision":revision,"observation":revision})),
+                content: vec![ToolResultContent::Text(TextContent::plain(format!("[Observation: {revision}]\n\n{}", "draft text\n".repeat(200))))],
+            };
+            [AgentMessage::Llm(Message::Assistant(assistant)), AgentMessage::Llm(Message::ToolResult(result))]
+        }).collect();
         let mut options = AgentOptions::new(model, Arc::new(providers));
-        options.compaction.keep_recent_tokens = 1;
+        options.messages = history;
         options.tools = ingredients.tools;
         options.hooks = Arc::new(ingredients.hooks);
         let mut agent = Agent::new(options);
@@ -714,7 +731,7 @@ async fn skill_activation_blocks_batched_and_post_compaction_shell_and_resume() 
                     event = events.next() => match event {
                         Some(AgentEvent::MessageEnd { message }) => recorder.record(&message),
                         Some(AgentEvent::CompactionEnd { error: None, summary: Some(_), messages, .. }) => {
-                            assert!(!messages.iter().any(crate::mcp::is_remote_skill_result), "test must compact the original skill out of model context");
+                            assert!(messages.iter().any(crate::mcp::is_remote_skill_result), "the approved skill must remain verbatim during compaction");
                             compacted = true;
                         }
                         Some(AgentEvent::ToolExecutionEnd { tool_call_id, tool_name, result, is_error }) if tool_name == "bash" => {
@@ -995,25 +1012,28 @@ impl Provider for ScriptedProvider {
                 == Some(cupel_agent::compaction::SUMMARIZATION_SYSTEM_PROMPT)
         );
         let (stream, sink) = event_stream::assistant_message_channel();
-        assert!(sink.done(
+        let message = AssistantMessage {
+            content,
             stop_reason,
-            AssistantMessage {
-                content,
-                stop_reason,
-                usage: Usage {
-                    input,
-                    ..Usage::default()
-                },
-                api: model.api.clone(),
-                provider: model.provider.clone(),
-                model: model.id.clone(),
-                response_id: None,
-                response_model: None,
-                error_message: None,
-                error_kind: None,
-                timestamp: cupel_core::types::now_ms(),
-            }
-        ));
+            usage: Usage {
+                input,
+                ..Usage::default()
+            },
+            api: model.api.clone(),
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            response_id: None,
+            response_model: None,
+            error_message: (stop_reason == StopReason::Error)
+                .then(|| "context length exceeded".into()),
+            error_kind: None,
+            timestamp: cupel_core::types::now_ms(),
+        };
+        if stop_reason == StopReason::Error {
+            assert!(sink.error(stop_reason, message));
+        } else {
+            assert!(sink.done(stop_reason, message));
+        }
         stream
     }
 }
