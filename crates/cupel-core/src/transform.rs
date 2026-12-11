@@ -316,10 +316,12 @@ fn transform_assistant(
         })
         .collect();
 
-    AssistantMessage {
-        content,
-        ..assistant.clone()
+    let mut assistant = assistant.clone();
+    assistant.content = content;
+    if !is_same_model {
+        assistant.replay_items = None;
     }
+    assistant
 }
 
 #[cfg(test)]
@@ -358,6 +360,7 @@ mod tests {
             model: "m1".into(),
             response_model: None,
             response_id: None,
+            replay_items: None,
             usage: Usage::default(),
             stop_reason,
             error_message: None,

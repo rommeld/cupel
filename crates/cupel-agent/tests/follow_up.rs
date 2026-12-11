@@ -44,6 +44,7 @@ impl Provider for NumberingProvider {
             model: model.id.clone(),
             response_model: None,
             response_id: None,
+            replay_items: None,
             usage: Usage::default(),
             stop_reason: StopReason::Stop,
             error_message: None,

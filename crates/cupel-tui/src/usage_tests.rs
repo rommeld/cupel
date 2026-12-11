@@ -33,6 +33,7 @@ fn reply(model: &str, input: u64, reason: StopReason) -> AgentMessage {
         model: model.to_string(),
         response_model: None,
         response_id: None,
+        replay_items: None,
         usage: Usage {
             input,
             output: 4,

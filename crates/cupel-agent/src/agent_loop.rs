@@ -617,10 +617,9 @@ impl RequestScope<'_> {
     }
 }
 
-/// Remove every thinking block from the assistant turns in `context`,
-/// returns whether there was anything to remove. The caller emits the
-/// updated context so future runs keep the removal, the session log still
-/// retains the original blocks recorded via `MessageEnd`.
+/// Remove thinking blocks from assistant turns without an exact replay history.
+/// Return whether any blocks were removed. The caller emits the updated context.
+/// The session log retains the original blocks recorded via `MessageEnd`.
 fn strip_thinking_blocks(context: &mut AgentContext) -> bool {
     context
         .messages
@@ -629,6 +628,7 @@ fn strip_thinking_blocks(context: &mut AgentContext) -> bool {
             AgentMessage::Llm(Message::Assistant(assistant)) => Some(assistant),
             _ => None,
         })
+        .filter(|assistant| assistant.replay_items.is_none())
         .fold(false, |stripped, assistant| {
             let before = assistant.content.len();
             assistant
@@ -763,6 +763,7 @@ fn error_shell(config: &AgentLoopConfig) -> AssistantMessage {
         model: config.model.id.clone(),
         response_model: None,
         response_id: None,
+        replay_items: None,
         usage: cupel_core::types::Usage::default(),
         stop_reason: StopReason::Stop,
         error_message: None,

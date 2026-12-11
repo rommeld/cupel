@@ -116,6 +116,7 @@ fn generate(raw: &str) -> Result<(Vec<Model>, String), String> {
     // (not inside build_models) so the join stays a pure function of the
     // curation table.
     models.extend(openai_codex_models());
+    insert_persistent_astra(&mut models)?;
     let mut models = with_ultrafast_twins(models, ULTRAFAST_BASES)?;
     // JSON valued fields must keep their historical ordering even when another
     // workspace member enables serde_json/preserve_order.
@@ -293,6 +294,26 @@ fn openai_codex_models() -> Vec<Model> {
             }
         })
         .collect()
+}
+
+fn insert_persistent_astra(models: &mut Vec<Model>) -> Result<(), String> {
+    let Some(index) = models.iter().position(|model| model.id == "gpt-6.3-astra") else {
+        return Err("Persistent Astra requires the direct OpenAI base model".into());
+    };
+    let base = &models[index];
+    let mut compat = base.compat.clone().unwrap_or_else(|| serde_json::json!({}));
+    compat["requestModel"] = serde_json::json!(base.id);
+    compat["persistentReasoning"] = serde_json::json!(true);
+    models.insert(
+        index + 1,
+        Model {
+            id: format!("{}-persistent", base.id),
+            name: format!("{} Persistent", base.name),
+            compat: Some(compat),
+            ..base.clone()
+        },
+    );
+    Ok(())
 }
 
 /// Put an Ultrafast twin right behind every row named in `bases`, so /model lists both
@@ -634,6 +655,7 @@ mod tests {
             PROVIDERS.iter().map(|p| p.models.len()).sum::<usize>()
                 + OPENAI_CODEX_MODELS.len()
                 + ULTRAFAST_BASES.len()
+                + 1 // Persistent Astra
         );
         assert_eq!(
             json,

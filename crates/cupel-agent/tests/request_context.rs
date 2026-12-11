@@ -88,6 +88,7 @@ impl Provider for Capture {
                 model: model.id.clone(),
                 response_model: None,
                 response_id: None,
+                replay_items: None,
                 usage: Usage::default(),
                 stop_reason: reason,
                 error_message: None,

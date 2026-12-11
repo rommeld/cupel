@@ -702,7 +702,7 @@ async fn skill_activation_blocks_batched_and_post_compaction_shell_and_resume() 
             let assistant = AssistantMessage {
                 content: vec![tool_call(&id, "read", json!({"path":"draft"}))],
                 api: model.api.clone(), provider: model.provider.clone(), model: model.id.clone(),
-                response_model: None, response_id: None, usage: Usage::default(),
+                response_model: None, response_id: None, replay_items: None, usage: Usage::default(),
                 stop_reason: StopReason::ToolUse, error_message: None, error_kind: None, timestamp: 0,
             };
             let result = ToolResultMessage {
@@ -1023,6 +1023,7 @@ impl Provider for ScriptedProvider {
             provider: model.provider.clone(),
             model: model.id.clone(),
             response_id: None,
+            replay_items: None,
             response_model: None,
             error_message: (stop_reason == StopReason::Error)
                 .then(|| "context length exceeded".into()),

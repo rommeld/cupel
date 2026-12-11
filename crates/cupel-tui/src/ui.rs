@@ -758,14 +758,15 @@ fn render_input(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &Theme)
 fn render_model_status(frame: &mut Frame<'_>, app: &App, area: Rect, theme: &Theme) {
     // Only reasoning models show effort, keep "thinking" even for "off" so
     // the level never reads like part of the model name.
-    let thinking_segment = if app.agent.model_supports_reasoning() {
-        match app.agent.effective_thinking_level() {
-            None => " | thinking off".to_string(),
-            Some(level) => format!(" | thinking {}", thinking_level_name(level)),
-        }
-    } else {
-        String::new()
-    };
+    let thinking_segment =
+        if app.agent.model_supports_reasoning() && !app.agent.model_uses_persistent_reasoning() {
+            match app.agent.effective_thinking_level() {
+                None => " | thinking off".to_string(),
+                Some(level) => format!(" | thinking {}", thinking_level_name(level)),
+            }
+        } else {
+            String::new()
+        };
     let model = Line::from(vec![
         Span::styled(
             &app.meta.model_name,
@@ -3794,6 +3795,7 @@ pub(crate) mod tests {
             model: "mock".into(),
             response_model: None,
             response_id: None,
+            replay_items: None,
             usage: Usage::default(),
             stop_reason: StopReason::Stop,
             error_message: None,
@@ -4061,6 +4063,7 @@ pub(crate) mod tests {
                 model: "mock".into(),
                 response_model: None,
                 response_id: None,
+                replay_items: None,
                 usage: Usage {
                     total_tokens,
                     ..Usage::default()
@@ -7057,6 +7060,7 @@ pub(crate) mod tests {
                 model: "test-model".to_string(),
                 response_model: None,
                 response_id: None,
+                replay_items: None,
                 usage: Usage::default(),
                 stop_reason,
                 error_message: error_message.map(str::to_string),
