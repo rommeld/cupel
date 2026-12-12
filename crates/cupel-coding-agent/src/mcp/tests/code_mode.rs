@@ -103,7 +103,8 @@ async fn output_types_work_for_open_and_closed_schemas() {
             let origin_name = name(origin);
             let double_name = name(double);
             assert_eq!(run(&session, origin, format!("{origin_name}({{}})['data']['n'] + 1")).await.unwrap(), 5);
-            let result = run(&session, origin, format!("n = {origin_name}({{}})['data']['n']\n{double_name}({{'n':n}})['data']")).await.unwrap();
+            let select = if closed { "data" } else { "{'n': data['n'], 'extra': data.get('extra')}" };
+            let result = run(&session, origin, format!("n = {origin_name}({{}})['data']['n']\ndata = {double_name}({{'n':n}})['data']\n{select}")).await.unwrap();
             assert_eq!(result, if closed { json!({"n":8}) } else { json!({"n":8,"extra":"kept"}) });
         }).await;
         let calls: Vec<_> = tool_calls(&requests)
@@ -137,10 +138,13 @@ async fn schema_less_data_can_be_narrowed_before_use() {
 #[ignore = "requires the pinned Monty runtime binary in CUPEL_TEST_MONTY"]
 async fn discovery_explains_generic_input_declarations() {
     let small = json!({"type":"object", "required":["query"], "properties":{
-        "query":{"type":"string", "minLength":1},
+        "query":{"type":"string", "minLength":1, "enum":["keyword"]},
         "order":{"type":"string", "enum":["asc", "desc"], "default":"asc"}
     }});
     let mut large = small.clone();
+    large["$defs"] =
+        json!({"QueryAlias":{"$ref":"#/$defs/Query"}, "Query":small["properties"]["query"]});
+    large["properties"]["query"] = json!({"$ref":"#/$defs/QueryAlias"});
     for field in 0..64 {
         large["properties"][format!("z_optional_{field:02}")] =
             json!({"type":"string", "description":"x".repeat(64)});
@@ -173,7 +177,8 @@ async fn discovery_explains_generic_input_declarations() {
                 let error = run(&session, tool, format!("{read}({invalid})")).await.unwrap_err();
                 assert!(error.to_string().contains("input schema"), "{error}");
             }
-            let args = json!({ schema["required"][0].as_str().unwrap(): "keyword", "order": schema["properties"]["order"]["default"] });
+            let key = schema["required"][0].as_str().unwrap();
+            let args = json!({ key: schema["properties"][key]["enum"][0], "order": schema["properties"]["order"]["default"] });
             assert_eq!(run(&session, tool, format!("{read}({args})['data']")).await.unwrap(), args);
         }
     }).await;
@@ -297,9 +302,11 @@ async fn script_diagnostics_preserve_call_counts_without_revealing_data() {
         let session = start(registry, &["read"]).await;
         let tool = &describe(&session, "read").await["tools"][0];
         let read = name(tool);
+        let padding = "\n".repeat(10);
         for (code, diagnostic) in [
             ("if 'script-secret'\n    pass".into(), "syntax error at line 1"),
-            ("'script-secret' + 1".into(), "type check failed"),
+            (format!("{padding}if 'script-secret'\n    pass"), "syntax error at line 11"),
+            (format!("{padding}'script-secret' + 1"), "type check failed at line 11"),
             (format!("value = {read}({{}})['data']\nprint('stdout-secret')\nraise ValueError(value)"), "runtime error"),
         ] {
             let error = run(&session, tool, code).await.unwrap_err().to_string();

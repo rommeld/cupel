@@ -412,17 +412,7 @@ impl Connection {
         args: Value,
         outcomes: &CallOutcomes,
     ) -> Result<Value, RunError> {
-        self.call_if(name, args, outcomes, || true).await
-    }
-
-    pub(super) async fn call_if(
-        &self,
-        name: &str,
-        args: Value,
-        outcomes: &CallOutcomes,
-        permits: impl Fn() -> bool,
-    ) -> Result<Value, RunError> {
-        self.call_at_revision(name, args, None, outcomes, permits)
+        self.call_at_revision(name, args, None, outcomes, || true)
             .await
     }
 

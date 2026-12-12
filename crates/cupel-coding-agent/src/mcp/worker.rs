@@ -284,7 +284,7 @@ fn script_event(
             let syntax = diagnostic_location(&diagnostics, "error[invalid-syntax]: ");
             let location = syntax.or_else(|| diagnostic_location(&diagnostics, "error["));
             let line = location
-                .and_then(|location| location.strip_prefix(" --> "))
+                .and_then(|location| location.trim_start().strip_prefix("--> "))
                 .and_then(|location| location.split_once(':'))
                 .filter(|(file, _)| *file == SCRIPT_NAME)
                 .and_then(|(_, location)| location.split_once(':'))

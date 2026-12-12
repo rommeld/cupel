@@ -260,7 +260,7 @@ fn input_hint(schema: &Value) -> Value {
         .chain(properties.keys().map(String::as_str))
         .take(MAX_HINT_FIELDS);
     for key in fields {
-        let Some(field) = properties.get(key) else {
+        let Some(property) = properties.get(key) else {
             continue;
         };
         if hint["properties"].get(key).is_some() {
@@ -295,7 +295,10 @@ fn input_hint(schema: &Value) -> Value {
             "properties",
             "additionalProperties",
         ] {
-            if let Some(value) = field.get(constraint)
+            let mut schemas =
+                std::iter::successors(Some(property), |field| local_reference(field, schema))
+                    .take(MAX_TYPE_DEPTH);
+            if let Some(value) = schemas.find_map(|field| field.get(constraint))
                 && fits_input_hint(value)
             {
                 hint["properties"][key][constraint] = value.clone();
@@ -308,6 +311,14 @@ fn input_hint(schema: &Value) -> Value {
         }
     }
     hint
+}
+
+fn local_reference<'a>(schema: &Value, root: &'a Value) -> Option<&'a Value> {
+    let pointer = schema["$ref"].as_str()?.strip_prefix('#')?;
+    if !pointer.starts_with('/') {
+        return None;
+    }
+    root.pointer(pointer)
 }
 
 fn bounded_label(text: &str, limit: usize) -> String {
@@ -359,15 +370,11 @@ impl PythonTypes {
             return "JsonValue".to_owned();
         }
         self.remaining -= 1;
-        if let Some(reference) = schema["$ref"].as_str() {
-            return reference
-                .strip_prefix('#')
-                .filter(|pointer| pointer.starts_with('/'))
-                .and_then(|pointer| root.pointer(pointer))
-                .map_or_else(
-                    || "JsonValue".to_owned(),
-                    |target| self.schema_type(target, root, depth + 1),
-                );
+        if schema["$ref"].is_string() {
+            return local_reference(schema, root).map_or_else(
+                || "JsonValue".to_owned(),
+                |target| self.schema_type(target, root, depth + 1),
+            );
         }
         match &schema["type"] {
             Value::String(kind) => self.kind(kind, schema, root, depth),

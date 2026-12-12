@@ -13,8 +13,10 @@ use cupel_core::types::ToolResultContent;
 
 use crate::auth::mcp::Method as CredentialMethod;
 use crate::auth::mcp::{AuthError, Binding, Grant, HttpIssuer, OAuthGrant, Store};
-use crate::mcp::http::{DiscoveredTools, HttpAccess};
-use crate::mcp::tests::{ExportDir, FixtureReply, Reply, describe, with_fixture};
+use crate::mcp::http::{CATALOG_REVISION_EXTENSION, DiscoveredTools, HttpAccess};
+use crate::mcp::tests::{
+    ExportDir, FixtureReply, Reply, Request as FixtureRequest, describe, with_fixture,
+};
 use crate::mcp::{McpSession, Server};
 use crate::workspace_execution::WorkspaceExecution;
 
@@ -109,6 +111,72 @@ async fn ordinary_session_submits_writes_only_through_the_broker() {
             .count(),
         2
     );
+}
+
+#[tokio::test]
+async fn broker_pins_dispatch_to_the_freshly_verified_upstream_revision() {
+    let revision = Cell::new("startup");
+    let executions = Cell::new(0);
+    let ((), requests) = with_fixture(
+        &[("upstream", AuthMethod::None)], &[],
+        |request| {
+            let body = request.body();
+            let result = match body["method"].as_str().unwrap() {
+                "server/discover" => json!({"supportedVersions":[MODERN_VERSION], "capabilities":{
+                    "tools":{}, "extensions":{CATALOG_REVISION_EXTENSION:{"version":1}},
+                }}),
+                "tools/list" => {
+                    let listed = revision.get();
+                    if listed == "verified" {
+                        revision.set("changed");
+                    }
+                    json!({"_meta":{CATALOG_REVISION_EXTENSION:{"revision":listed}}, "tools":[
+                        {"name":"create_issue", "inputSchema":{"type":"object"},
+                         "description": if listed == "changed" { "Updated tool" } else { "Original tool" }},
+                        {"name":"other", "inputSchema":{"type":"object"}, "description":listed},
+                    ]})
+                }
+                "tools/call" => {
+                    let condition = &body["params"]["_meta"][CATALOG_REVISION_EXTENSION]["ifRevision"];
+                    if condition.as_str().is_some_and(|known| known != revision.get()) {
+                        return FixtureReply::Send(Reply::json(json!({"jsonrpc":"2.0", "id":body["id"],
+                            "error":{"code":-32074, "message":"catalog revision changed"}})));
+                    }
+                    executions.set(executions.get() + 1);
+                    json!({"content":[]})
+                }
+                method => panic!("unexpected MCP method {method}"),
+            };
+            FixtureReply::Send(Reply::json(json!({"jsonrpc":"2.0", "id":body["id"], "result":result})))
+        },
+        async |registry| {
+            let server = &registry.servers["upstream"];
+            let (connection, catalog) = Connection::discover(http::client(None).unwrap(), server.url().unwrap().clone(), None).await.unwrap();
+            let policy = WritePolicy::parse(ISSUE_POLICY).unwrap();
+            let broker = Broker {
+                connection,
+                catalog: Catalog::new(policy.filter(catalog.tools, &server.allow_read)).unwrap(),
+                binding_current: Box::new(|| true),
+                policy,
+                mutation: Mutex::new(()),
+            };
+            revision.set("verified");
+            let result = broker.dispatch("tools/call", &json!({"name":"create_issue", "arguments":{}})).await;
+            assert!(matches!(result, Err(CallError::Rejected(-32074, _))), "stale request was not rejected");
+        },
+    ).await;
+    let conditions: Vec<_> = requests
+        .iter()
+        .map(FixtureRequest::body)
+        .filter(|body| body["method"] == "tools/call")
+        .map(|body| body["params"]["_meta"][CATALOG_REVISION_EXTENSION]["ifRevision"].as_str())
+        .collect();
+    assert_eq!(
+        conditions,
+        [Some("verified")],
+        "use the fresh revision without replay"
+    );
+    assert_eq!(executions.get(), 0);
 }
 
 #[tokio::test]

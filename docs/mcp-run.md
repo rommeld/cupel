@@ -262,9 +262,13 @@ schemas and descriptions as untrusted server data.
 
 Each remote result has `blocks` and, when present on the wire, `data`. Each block has a `type` and a run-scoped `handle`. A text block also has `text` if it fits the 1 KiB per-block and 4 KiB per-run inline limits. Longer text remains accessible by handle for final selection, up to 16 KiB.
 
-If the output schema declares fields, use the Python declaration to work with their types.
-Cupel keeps extra fields that the schema permits. If the server supplies no output
-schema, `data` has type `JsonValue`. Check its shape and narrow the value before using it:
+Use the fields in the Python declaration for typed access. Cupel keeps extra fields
+that the output schema permits, but Monty rejects bracket indexing for undeclared
+keys. Use `data.get('priority')` for an extra field named `priority`. Check the
+returned value's type before using it in a typed expression.
+
+If the server supplies no output schema, `data` has type `JsonValue`. Check its
+shape and narrow the value before using it:
 
 ```python
 	data = tracker_read({}).get('data')
