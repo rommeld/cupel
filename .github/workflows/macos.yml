@@ -54,7 +54,8 @@ jobs:
           for binary in cupel cupel-acp; do
             lipo -create "target/aarch64-apple-darwin/release/$binary" \
               "target/x86_64-apple-darwin/release/$binary" -output "$binary"
-            lipo "$binary" -verify_arch arm64 x86_64
+            lipo "$binary" -verify_arch arm64
+            lipo "$binary" -verify_arch x86_64
             chmod +x "$binary"
           done
       - uses: ./.github/actions/release-archive
