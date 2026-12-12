@@ -46,16 +46,26 @@ For an existing registration, set `all_tools = true` in its `[mcp.servers.<id>]`
 the home `config.toml` and run `/hot-reload`. By default the TUI asks before every hosted
 call in this mode. **Cancel** is the default choice.
 
-If the server marks a tool as read-only and Cupel can validate its schemas, the final
-review page offers **Allow for this session**. The agent can then call that tool with
-different arguments without asking again. The approval applies only to direct calls
-on the same registration, endpoint, and account. A new or resumed session, a reconnect,
-or a catalog change requires fresh approval. Cupel doesn't save this choice or change
-`allow_read`.
+### Approve repeated reads in the TUI
 
-To permit a verified read without a prompt, list its exact tool name in
-`allow_read`. The server must also declare it read-only. Plain mode and ACP can use these
-reads. Hosted tools requiring a confirmation are available in the TUI.
+If the server marks a tool as read-only and Cupel can validate its schemas, the final
+review page offers reusable approvals. Verify that the tool only reads data before you
+approve it. The server's hint is not proof.
+
+- **Send this operation once** approves only the arguments shown. It does not enable Python access.
+- **Allow for this session** permits direct and Python calls with different arguments.
+  Cupel forgets this approval on reconnect, a catalog change, or a new or resumed session.
+- **Always allow this read tool in this project** permits direct and Python calls across
+  sessions. This requires a private Cupel home outside the project. Cupel cannot save
+  approvals for tokens from the environment.
+
+Both reusable choices apply only in the TUI, to the same project, registration, endpoint,
+account, and tool definition. Neither changes `allow_read` or grants write access.
+
+To inspect project approvals, open `/plugin` and press **Ctrl+G**. Select a read and
+press **Delete** to revoke all saved versions for that target. **Read + allow_read** means
+the home configuration also lists the tool. Remove its name from `allow_read` to remove
+that independent permission.
 
 The agent discovers tools by name and input schema with `mcp`'s `describe` operation and
 calls them with `call`. This works without installing the Python code-mode worker.
@@ -66,11 +76,17 @@ To audit a hosted MCP route, [check the negotiated TLS group on each hop](check-
 
 ## Python code mode for reads
 
-`mcp.run` executes a short Python script in a fresh Monty subprocess. Each run can call approved read tools on one selected MCP server. Cupel validates arguments and structured results against the server's schemas. It rechecks the current home configuration and tool definition before each remote call.
+`mcp.run` executes a short Python script in a fresh Monty subprocess. Each run can call
+approved read tools on one selected MCP server. Cupel validates arguments and structured
+results against the server's schemas. Cupel checks the tool definition before each call.
+It checks read permissions before sending a request and before returning results. If a
+previous read loses permission, Cupel stops the run before sending another request.
 
 ### Authorize read tools
 
-Add exact MCP wire tool names to `allow_read` in the Cupel home `config.toml`:
+Use a [reusable TUI approval](#approve-repeated-reads-in-the-tui) or list exact MCP wire
+tool names in `allow_read` in the Cupel home `config.toml`. Configured reads also work in
+plain mode and ACP. This example enables direct calls and permits two reads from Python:
 
 ```toml
 [mcp]
@@ -79,10 +95,13 @@ default = ["tracker"]
 [mcp.servers.tracker]
 url = "https://tracker.example/mcp"
 auth = "none"
+all_tools = true
 allow_read = ["list_issues", "get_owners"]
 ```
 
-Use only operations you have verified are read-only. Cupel also requires the server to declare `readOnlyHint: true`, but that claim is not proof. Omitting `allow_read` grants no calls from Python. There is no cross-server dispatch.
+Omit `all_tools` if you do not need direct calls. Cupel requires `readOnlyHint: true` and
+supported schemas for all Python calls. Python cannot call writes, local programs, or tools
+on another server.
 
 For an anonymous server or a broker with a private certificate authority, set `tls_ca_pem` in its registration to the trusted CA certificate in PEM format. Use a TOML multiline string. Cupel uses only that CA for this registration and still checks the HTTPS hostname. The setting does not affect other registrations or system trust. Editing the endpoint or authentication method in `/plugin` clears the CA.
 
@@ -231,7 +250,10 @@ Release archives include the version of Monty that Cupel expects. The installer 
 
 For source builds, put the trusted Monty runtime beside the Cupel executable. Use the version in `Cargo.lock` and name the file `cupel-monty-<version>`. If the worker is missing or incompatible, `describe` remains available but `run` does not. Cupel never falls back to system Python or `bash`.
 
-The `describe` operation returns Python names and a `revision` for eligible tools. Pass the server ID, that revision, and the script as `server`, `revision`, and `code` in a `run` request. If the catalog changes, describe again before running.
+Run `describe` after approving a read. When Monty is available, approved reads include a
+`revision`. On an `all_tools` registration, `name` is the wire name for direct calls and
+`python_name` is the alias for Python. Otherwise, use `name` in Python. Pass `server`,
+`revision`, and `code` in a `run` request. If the catalog changes, run `describe` again.
 
 Each remote result has `blocks` and, when present on the wire, `data`. Each block has a `type` and a run-scoped `handle`. A text block also has `text` if it fits the 1 KiB per-block and 4 KiB per-run inline limits. Longer text remains accessible by handle for final selection, up to 16 KiB.
 

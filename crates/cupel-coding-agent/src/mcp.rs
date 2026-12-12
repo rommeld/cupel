@@ -28,10 +28,10 @@ pub use account::{AccountAction, AccountError};
 pub use artifacts::ArtifactExportError;
 pub(crate) use artifacts::ArtifactStore;
 pub use broker::{BrokerError, serve_broker};
-pub use grants::{WriteGrant, WriteGrantError};
+pub use grants::{Grant as WriteGrant, GrantError};
 pub use plugins::{
     AccountStatus, PluginChange, PluginEdit, PluginEditError, PluginRow, PluginView, Plugins,
-    SessionOverrides, register_server,
+    ReadGrant, SessionOverrides, register_server,
 };
 pub use session::ServerStatus;
 pub(crate) use session::{McpSession, StartupError};

@@ -42,3 +42,4 @@ runs:
         log="$RUNNER_TEMP/mcp-test.log"
         cargo test --locked -p cupel-coding-agent --lib mcp::tests:: -- --ignored --format pretty --color never | tee "$log"
         grep -Fxq 'test mcp::tests::code_mode_joins_dependent_reads_and_only_returns_the_selection ... ok' "$log"
+        grep -Fxq 'test mcp::tests::hosted_python_reads_follow_live_approvals ... ok' "$log"

@@ -98,7 +98,15 @@ pub enum Answer {
 pub enum McpReview {
     OnceOnly,
     SessionRead,
+    ProjectRead,
     ProjectWrite,
+}
+
+impl McpReview {
+    #[must_use]
+    pub fn is_read(self) -> bool {
+        matches!(self, Self::SessionRead | Self::ProjectRead)
+    }
 }
 
 /// A question on its way to the user, with the channel its answer goes back on.
@@ -156,16 +164,23 @@ impl PendingQuestion {
             ],
         });
         pending.mcp_review = Some(scope);
-        let label = match scope {
-            McpReview::OnceOnly => return (pending, reply),
-            McpReview::SessionRead => "Allow for this session",
-            McpReview::ProjectWrite => "Always allow this tool in this project",
+        let reusable: &[_] = match scope {
+            McpReview::OnceOnly => &[],
+            McpReview::SessionRead => &["Allow for this session"],
+            McpReview::ProjectRead => &[
+                "Allow for this session",
+                "Always allow this read tool in this project",
+            ],
+            McpReview::ProjectWrite => &["Always allow this tool in this project"],
         };
-        pending.question.options.push(Choice {
-            label: label.into(),
-            description: String::new(),
-            recommended: false,
-        });
+        pending
+            .question
+            .options
+            .extend(reusable.iter().map(|&label| Choice {
+                label: label.into(),
+                description: String::new(),
+                recommended: false,
+            }));
         (pending, reply)
     }
 

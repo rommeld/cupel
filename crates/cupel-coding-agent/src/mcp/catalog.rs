@@ -63,7 +63,7 @@ impl CatalogTool {
         } else {
             None
         };
-        let (name, declaration) = if server.all_tools() {
+        let (name, declaration) = if server.all_tools() && validators.is_none() {
             (wire.name.clone(), String::new())
         } else {
             let name = python_alias(id, &wire.name);
@@ -126,6 +126,8 @@ struct Match<'tool> {
     #[serde(skip_serializing_if = "Option::is_none")]
     revision: Option<&'tool str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    python_name: Option<&'tool str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     call: Option<DirectCall>,
     #[serde(rename = "inputSchema", skip_serializing_if = "Option::is_none")]
     input_schema: Option<&'tool Value>,
@@ -140,9 +142,9 @@ pub(super) enum DirectCall {
     Unavailable,
 }
 
-pub(super) enum ToolAccess<'tool> {
-    Python(Option<&'tool str>),
-    Direct(DirectCall),
+pub(super) struct ToolAccess<'tool> {
+    pub call: Option<DirectCall>,
+    pub revision: Option<&'tool str>,
 }
 
 #[derive(Serialize)]
@@ -179,8 +181,9 @@ pub(super) fn describe<'tool>(
             skipped += 1;
             continue;
         }
+        let python = access.call.is_none() || access.revision.is_some();
         if result.tools.len() == MAX_MATCHES
-            || (matches!(access, ToolAccess::Python(_))
+            || (python
                 && result.python.len() + tool.declaration.len() + PYTHON_HEADER.len()
                     > MAX_PYTHON_BYTES)
         {
@@ -188,29 +191,25 @@ pub(super) fn describe<'tool>(
             result.next_offset = Some(skipped + result.tools.len());
             break;
         }
-        let (name, revision, call, input_schema) = match access {
-            ToolAccess::Direct(call) => (
-                tool.wire.name.as_str(),
-                None,
-                Some(call),
-                Some(&tool.wire.input_schema),
-            ),
-            ToolAccess::Python(revision) => {
-                if result.python.is_empty() {
-                    result.python.push_str(PYTHON_HEADER);
-                }
-                result.python.push_str(&tool.declaration);
-                (tool.alias(), revision, None, None)
+        if python {
+            if result.python.is_empty() {
+                result.python.push_str(PYTHON_HEADER);
             }
-        };
+            result.python.push_str(&tool.declaration);
+        }
         result.tools.push(Match {
             server,
             server_label: bounded_label(server, 96),
-            name,
+            name: if access.call.is_some() {
+                &tool.wire.name
+            } else {
+                tool.alias()
+            },
             description,
-            revision,
-            call,
-            input_schema,
+            revision: access.revision,
+            python_name: access.call.and(access.revision).map(|_| tool.alias()),
+            call: access.call,
+            input_schema: access.call.map(|_| &tool.wire.input_schema),
         });
     }
     result

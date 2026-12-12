@@ -154,7 +154,7 @@ impl CallReview {
         match choice {
             0 => true,
             1 => self.can_approve,
-            2 => self.can_remember,
+            2 | 3 => self.can_remember,
             _ => false,
         }
     }
