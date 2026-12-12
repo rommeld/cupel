@@ -136,11 +136,11 @@ pub struct TranscriptAnchor {
 pub struct OpenQuestion {
     pub pending: PendingQuestion,
     pub selected: usize,
-    pub mutation_review: MutationReview,
+    pub call_review: CallReview,
 }
 
 #[derive(Default)]
-pub struct MutationReview {
+pub struct CallReview {
     pub viewport: Rect,
     pub offset: usize,
     pub page_rows: usize,
@@ -148,7 +148,7 @@ pub struct MutationReview {
     pub can_remember: bool,
 }
 
-impl MutationReview {
+impl CallReview {
     #[must_use]
     pub fn allows(&self, choice: usize) -> bool {
         match choice {
@@ -505,10 +505,11 @@ impl App {
         self.usage_popup.is_none()
             && self.plugin_popup.is_none()
             && self.plugin_account.is_none()
-            && !self
+            && self
                 .question
                 .as_ref()
-                .is_some_and(|open| open.pending.is_mutation_approval())
+                .and_then(|open| open.pending.mcp_review())
+                .is_none()
     }
 
     pub(crate) fn plugin_account_prompt(&self) -> Option<String> {
@@ -757,7 +758,7 @@ impl App {
             return;
         }
         if let Some(open) = &mut self.question
-            && open.pending.is_mutation_approval()
+            && open.pending.mcp_review().is_some()
         {
             if let Event::Key(key) = event
                 && key.kind == KeyEventKind::Press
@@ -772,7 +773,7 @@ impl App {
                             (open.selected + 1).min(open.pending.question().options.len() - 1);
                     }
                     (KeyCode::PageUp | KeyCode::PageDown, KeyModifiers::NONE) => {
-                        let review = &mut open.mutation_review;
+                        let review = &mut open.call_review;
                         let page_rows = std::mem::take(&mut review.page_rows);
                         review.offset = if key.code == KeyCode::PageUp {
                             review.offset.saturating_sub(page_rows)
@@ -782,7 +783,7 @@ impl App {
                         review.can_remember = false;
                     }
                     (KeyCode::Enter, KeyModifiers::NONE)
-                        if open.mutation_review.allows(open.selected) =>
+                        if open.call_review.allows(open.selected) =>
                     {
                         if let Some(open) = self.question.take() {
                             open.pending.answer(Answer::Picked(open.selected));
@@ -792,7 +793,7 @@ impl App {
                     _ => {}
                 }
             } else if matches!(event, Event::Resize(..)) {
-                open.mutation_review = MutationReview::default();
+                open.call_review = CallReview::default();
             }
             return;
         }
@@ -2606,7 +2607,7 @@ impl App {
         self.question = Some(OpenQuestion {
             pending,
             selected,
-            mutation_review: MutationReview::default(),
+            call_review: CallReview::default(),
         });
         // The question builds on what the agent just wrote, show the end.
         if self.search.is_none() {

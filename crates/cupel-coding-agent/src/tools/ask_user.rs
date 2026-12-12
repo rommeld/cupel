@@ -93,12 +93,20 @@ pub enum Answer {
     Typed(String),
 }
 
+/// Which reusable approval, if any, the host can offer for this MCP call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum McpReview {
+    OnceOnly,
+    SessionRead,
+    ProjectWrite,
+}
+
 /// A question on its way to the user, with the channel its answer goes back on.
 pub struct PendingQuestion {
     question: Question,
     reply: oneshot::Sender<Answer>,
     host_approval: bool,
-    mutation_approval: bool,
+    mcp_review: Option<McpReview>,
 }
 
 impl PendingQuestion {
@@ -112,7 +120,7 @@ impl PendingQuestion {
                 question,
                 reply,
                 host_approval: false,
-                mutation_approval: false,
+                mcp_review: None,
             },
             answer,
         )
@@ -131,7 +139,7 @@ impl PendingQuestion {
     }
 
     #[must_use]
-    pub fn mutation(review: String, remember: bool) -> (Self, oneshot::Receiver<Answer>) {
+    pub fn mcp(review: String, scope: McpReview) -> (Self, oneshot::Receiver<Answer>) {
         let (mut pending, reply) = Self::approval(Question {
             question: review,
             options: vec![
@@ -147,20 +155,23 @@ impl PendingQuestion {
                 },
             ],
         });
-        pending.mutation_approval = true;
-        if remember {
-            pending.question.options.push(Choice {
-                label: "Always allow this tool in this project".into(),
-                description: String::new(),
-                recommended: false,
-            });
-        }
+        pending.mcp_review = Some(scope);
+        let label = match scope {
+            McpReview::OnceOnly => return (pending, reply),
+            McpReview::SessionRead => "Allow for this session",
+            McpReview::ProjectWrite => "Always allow this tool in this project",
+        };
+        pending.question.options.push(Choice {
+            label: label.into(),
+            description: String::new(),
+            recommended: false,
+        });
         (pending, reply)
     }
 
     #[must_use]
-    pub fn is_mutation_approval(&self) -> bool {
-        self.mutation_approval
+    pub fn mcp_review(&self) -> Option<McpReview> {
+        self.mcp_review
     }
 
     /// The question, for the frontend to show.
