@@ -110,6 +110,54 @@ async fn uncertain_fuzzy_indentation_rejects_the_patch_before_any_writes() {
 }
 
 #[tokio::test]
+async fn replacing_a_blank_line_requires_a_match_before_any_writes() {
+    let project = Project::new("missing-blank-line");
+    let patcher = ApplyPatchTool::new(&project.0);
+    for eof in ["", "*** End of File\n"] {
+        project.write("f", "a\nb\n");
+        let input = format!(
+            "*** Begin Patch\n*** Add File: created.txt\n+created\n*** Update File: f\n@@\n-\n+X\n{eof}*** End Patch"
+        );
+        let error = execute(&patcher, json!({"input": input}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("Failed to find expected lines in f:"),
+            "{error}"
+        );
+        assert_eq!(project.read("f"), "a\nb\n");
+        assert!(!project.0.join("created.txt").exists());
+
+        project.write("f", "a\nb\n\n");
+        execute(&patcher, json!({"input": input})).await.unwrap();
+        assert_eq!(project.read("f"), "a\nb\nX\n");
+        std::fs::remove_file(project.0.join("created.txt")).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn patch_preserves_trailing_blank_lines_and_appends_after_original_lines() {
+    let project = Project::new("trailing-blank-lines");
+    let patcher = ApplyPatchTool::new(&project.0);
+    for (original, hunks, expected) in [
+        ("a\n\n", "@@\n-a\n+A\n", "A\n\n"),
+        ("a\n\n\n", "@@\n+X\n", "a\n\n\nX\n"),
+        (
+            "a\n\n",
+            "@@\n+X\n@@\n-a\n-\n+A\n*** End of File\n",
+            "A\nX\n",
+        ),
+        ("a\n", "@@\n-a\n+A\n+\n", "A\n\n"),
+    ] {
+        project.write("f", original);
+        let input = format!("*** Begin Patch\n*** Update File: f\n{hunks}*** End Patch");
+        execute(&patcher, json!({"input": input})).await.unwrap();
+        assert_eq!(project.read("f"), expected, "hunks: {hunks}");
+    }
+}
+
+#[tokio::test]
 async fn unknown_arguments_are_rejected_before_tools_run() {
     let project = Project::new("unknown-arguments");
     let tools = bootstrap::coding_tools(&project.0);
@@ -357,6 +405,69 @@ async fn preconditions_also_protect_deletes_overwrites_and_move_destinations() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn patch_rejects_a_fifo_before_reading_or_writing_files() {
+    const PROJECT_ENV: &str = "CUPEL_TEST_PATCH_FIFO_PROJECT";
+    if let Some(root) = std::env::var_os(PROJECT_ENV) {
+        let root = PathBuf::from(root);
+        let tools = bootstrap::coding_tools(&root);
+        let patcher = tool(&tools, "apply_patch");
+        std::fs::write(root.join("stable"), "old\n").unwrap();
+        std::fs::write(root.join("pipe"), "before\nold\n").unwrap();
+        let id = observe(tool(&tools, "read"), "pipe").await;
+        std::fs::remove_file(root.join("pipe")).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(root.join("pipe"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        for (section, ids) in [
+            ("*** Update File: pipe\n@@\n-old\n+new\n", vec![]),
+            ("*** Add File: pipe\n+new\n", vec![id]),
+        ] {
+            let input = format!(
+                "*** Begin Patch\n*** Update File: stable\n@@\n-old\n+new\n{section}*** End Patch"
+            );
+            let error = execute(
+                patcher,
+                json!({"input": input, "expectedObservations": ids}),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.contains("not a regular file") && error.contains("pipe"),
+                "{error}"
+            );
+            assert_eq!(std::fs::read(root.join("stable")).unwrap(), b"old\n");
+        }
+        return;
+    }
+
+    let project = Project::new("patch-fifo");
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+    child
+        .args([
+            "--exact",
+            "patch_rejects_a_fifo_before_reading_or_writing_files",
+        ])
+        .env(PROJECT_ENV, &project.0)
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(5), child.output())
+        .await
+        .expect("patch blocked on a FIFO with no writer")
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[tokio::test]
 async fn unknown_unrelated_duplicate_and_wrong_checkout_observations_fail_closed() {
     let project = Project::new("bad-references");
@@ -494,6 +605,7 @@ async fn new_destination_keys_follow_parent_symlinks_before_dot_dot() {
     let tools = bootstrap::coding_tools(&project.0);
     for (destination, alias) in [
         ("actual/destination.txt", "link/../destination.txt"),
+        ("actual/new/destination.txt", "link/../new/destination.txt"),
         ("actual/deep/destination.txt", "link/destination.txt"),
     ] {
         let input = format!(
@@ -516,4 +628,35 @@ async fn new_destination_keys_follow_parent_symlinks_before_dot_dot() {
     .unwrap();
     assert_eq!(project.read("destination.txt"), "top\n");
     assert_eq!(project.read("actual/destination.txt"), "nested\n");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn aliases_with_missing_parents_reject_conflicting_add_and_move_destinations() {
+    let project = Project::new("missing-parent-aliases");
+    std::fs::create_dir_all(project.0.join("real")).unwrap();
+    std::os::unix::fs::symlink("real", project.0.join("alias")).unwrap();
+    project.write("source.txt", "old\n");
+    let patcher = ApplyPatchTool::new(&project.0);
+    let first = "*** Add File: real/new/f\n+first\n";
+    for (alias, expected_error) in [
+        ("alias/new/f", "multiple operations target "),
+        ("alias/new/other/../f", "unresolved parent traversal"),
+    ] {
+        for second in [
+            format!("*** Add File: {alias}\n+second\n"),
+            format!("*** Update File: source.txt\n*** Move to: {alias}\n@@\n-old\n+second\n"),
+        ] {
+            for sections in [format!("{first}{second}"), format!("{second}{first}")] {
+                let input = format!("*** Begin Patch\n{sections}*** End Patch");
+                let error = execute(&patcher, json!({"input": input}))
+                    .await
+                    .expect_err(&sections)
+                    .to_string();
+                assert!(error.contains(expected_error), "{sections}: {error}");
+                assert!(!project.0.join("real/new").exists(), "{sections}");
+                assert_eq!(project.read("source.txt"), "old\n", "{sections}");
+            }
+        }
+    }
 }

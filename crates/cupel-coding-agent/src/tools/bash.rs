@@ -164,12 +164,16 @@ impl OutputAccumulator {
         if !was_over_limits {
             self.pending.extend_from_slice(data);
             if self.over_limits() {
-                self.spill = Spill::start();
-                let pending = std::mem::take(&mut self.pending);
-                return self.spill.as_ref().map(|spill| spill.chunk(pending));
+                return self.spill_pending();
             }
         }
         None
+    }
+
+    fn spill_pending(&mut self) -> Option<SpillChunk> {
+        self.spill = Spill::start();
+        let pending = std::mem::take(&mut self.pending);
+        self.spill.as_ref().map(|spill| spill.chunk(pending))
     }
 
     fn over_limits(&self) -> bool {
@@ -194,7 +198,7 @@ impl OutputAccumulator {
             },
         );
         // Overlay the real totals, the tail buffer only saw part of it all.
-        truncation.truncated = self.over_limits();
+        truncation.truncated |= self.over_limits();
         truncation.total_lines = self.total_lines();
         truncation.total_bytes = self.total_bytes;
         if truncation.truncated && truncation.truncated_by.is_none() {
@@ -624,6 +628,12 @@ async fn finish_output(
     jobs: Option<&Jobs>,
 ) -> Result<AgentToolResult, ToolError> {
     let (content, truncation) = output.snapshot();
+    if truncation.truncated
+        && !output.over_limits()
+        && let Some(mut chunk) = output.spill_pending()
+    {
+        chunk.send().await;
+    }
     // A path returned to the caller outlives the accumulator. An undisclosed
     // spill (for example, when a command yields) is deleted on drop.
     let full_output_path = if let Some(spill) = output.spill.take() {
@@ -645,10 +655,14 @@ async fn finish_output(
             .as_ref()
             .map_or_else(String::new, |p| format!(" Full output: {}", p.display()));
         let notice = if truncation.last_line_partial {
+            let line_size = if output.current_line_bytes > truncation.output_bytes {
+                format!(" (raw line is {})", format_size(output.current_line_bytes))
+            } else {
+                String::new()
+            };
             format!(
-                "[Showing last {} of line {end_line} (line is {}).{path_note}]",
+                "[Showing last {} of line {end_line}{line_size}.{path_note}]",
                 format_size(truncation.output_bytes),
-                format_size(output.current_line_bytes),
             )
         } else if truncation.truncated_by == Some(TruncatedBy::Lines) {
             format!(
@@ -968,5 +982,49 @@ mod tests {
         assert_eq!(data.lines().count(), 3000);
         assert!(data.starts_with("1\n2\n") && data.ends_with("2999\n3000\n"));
         assert!(!Path::new(path).exists());
+    }
+
+    #[tokio::test]
+    async fn decoded_output_truncation_reports_and_saves_original_bytes() {
+        let jobs = Jobs::default();
+        let mut raw = b"prefix: ".to_vec();
+        raw.extend(std::iter::repeat_n(0xff, 20_000));
+        assert!(raw.len() < DEFAULT_MAX_BYTES);
+        let mut output = OutputAccumulator::new();
+        assert!(output.append(&raw).is_none());
+        let result = finish_output(output, RunOutcome::Exited(Some(0)), None, None, Some(&jobs))
+            .await
+            .unwrap();
+        let details = result
+            .details
+            .expect("decoded text exceeds the display limit");
+        assert_eq!(details["truncated"], true);
+        assert_eq!(details["totalLines"], 1);
+        let path = details["fullOutputPath"].as_str().expect("full log path");
+        assert_eq!(std::fs::read(path).unwrap(), raw);
+        let ToolResultContent::Text(text) = &result.content[0] else {
+            panic!("expected text output");
+        };
+        let (display, notice) = text.text.split_once("\n\n[Showing ").unwrap();
+        assert_eq!(display, "\u{fffd}".repeat(DEFAULT_MAX_BYTES / 3));
+        assert!(notice.contains(&format!("Full output: {path}")));
+    }
+
+    #[tokio::test]
+    async fn valid_utf8_split_across_chunks_is_unchanged() {
+        let prefix = "x".repeat(DEFAULT_MAX_BYTES - 2);
+        let mut first_chunk = prefix.as_bytes().to_vec();
+        first_chunk.push(0xc3);
+        let mut output = OutputAccumulator::new();
+        assert!(output.append(&first_chunk).is_none());
+        assert!(output.append(b"\xa9").is_none());
+        let result = finish_output(output, RunOutcome::Exited(Some(0)), None, None, None)
+            .await
+            .unwrap();
+        assert!(result.details.is_none());
+        let ToolResultContent::Text(text) = &result.content[0] else {
+            panic!("expected text output");
+        };
+        assert_eq!(text.text, format!("{prefix}é"));
     }
 }

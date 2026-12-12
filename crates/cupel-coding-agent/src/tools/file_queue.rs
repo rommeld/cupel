@@ -7,10 +7,11 @@
 //!
 //! One `Mutex` per file provides this guarantee, lock, do the work,
 //! drop the guard. Files are keyed by their *canonical* path so `./src/a.rs`
-//! and `src/a.rs` (or a symlink) share a lock. New files use their canonical
-//! parent plus filename when the parent exists, otherwise the supplied path.
+//! and `src/a.rs` (or a symlink) share a lock. New files use their nearest
+//! canonical ancestor plus the missing suffix.
 
 use std::collections::HashMap;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
@@ -30,16 +31,23 @@ fn registry() -> &'static StdMutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>> {
 
 /// Shared identity for mutation locks and duplicate patch targets.
 pub(crate) async fn queue_key(path: &Path) -> PathBuf {
-    if let Ok(canonical) = tokio::fs::canonicalize(path).await {
-        return canonical;
-    }
-    // A missing leaf still has a stable identity when its parent exists.
-    // Canonicalize the parent rather than collapsing `..` across symlinks.
-    if let Some(parent) = path.parent()
-        && let Some(name) = path.file_name()
-        && let Ok(parent) = tokio::fs::canonicalize(parent).await
-    {
-        return parent.join(name);
+    for ancestor in path.ancestors() {
+        let lookup = if ancestor.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            ancestor
+        };
+        match tokio::fs::canonicalize(lookup).await {
+            Ok(mut resolved) => {
+                if let Ok(suffix) = path.strip_prefix(ancestor) {
+                    resolved.extend(suffix.components());
+                    return resolved;
+                }
+                break;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => break,
+        }
     }
     path.to_path_buf()
 }
@@ -75,21 +83,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("nested")).unwrap();
         let root = root.canonicalize().unwrap();
-        let path = root.join("new.txt");
-        let alias = root.join("nested/../new.txt");
-        let guard = lock_file_for_mutation(&alias).await;
-        let key_before_creation = queue_key(&path).await;
-        assert_eq!(key_before_creation, queue_key(&alias).await);
-        let mut other = Box::pin(lock_mutation_key(key_before_creation.clone()));
-        assert!(
-            other.as_mut().now_or_never().is_none(),
-            "aliases of a new file must share a lock"
-        );
-        std::fs::write(&path, "created\n").unwrap();
-        assert_eq!(queue_key(&path).await, key_before_creation);
-        assert!(other.as_mut().now_or_never().is_none());
-        drop(guard);
-        assert!(other.now_or_never().is_some());
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("nested", root.join("alias")).unwrap();
+        for (path, alias) in [
+            ("new.txt", "nested/../new.txt"),
+            #[cfg(unix)]
+            ("nested/new/deep/f", "alias/new/deep/f"),
+        ] {
+            let (path, alias) = (root.join(path), root.join(alias));
+            let guard = lock_file_for_mutation(&alias).await;
+            let key_before_creation = queue_key(&path).await;
+            assert_eq!(key_before_creation, queue_key(&alias).await);
+            let mut other = Box::pin(lock_mutation_key(key_before_creation.clone()));
+            assert!(
+                other.as_mut().now_or_never().is_none(),
+                "aliases of a new file must share a lock"
+            );
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            assert_eq!(queue_key(&alias).await, key_before_creation);
+            std::fs::write(&path, "created\n").unwrap();
+            let mut after_creation = Box::pin(lock_mutation_key(queue_key(&path).await));
+            assert!(after_creation.as_mut().now_or_never().is_none());
+            assert_eq!(queue_key(&alias).await, key_before_creation);
+            drop(after_creation);
+            drop(guard);
+            assert!(other.now_or_never().is_some());
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

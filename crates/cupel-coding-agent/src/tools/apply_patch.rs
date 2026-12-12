@@ -16,7 +16,9 @@
 //! Every file the patch touches is locked for the whole verify and apply cycle.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::fs::Metadata;
+use std::io;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -185,6 +187,17 @@ impl ApplyPatchTool {
         Ok(expected)
     }
 
+    async fn target_lock_key(&self, path: &str) -> Result<PathBuf, ToolError> {
+        let key = queue_key(&resolve_to_root(path, &self.cwd)).await;
+        if key
+            .components()
+            .any(|component| component == Component::ParentDir)
+        {
+            return Err(format!("unresolved parent traversal in {path}: use a path without '..' through missing directories").into());
+        }
+        Ok(key)
+    }
+
     /// Every absolute path the patch writes or removes, deduplicated with
     /// the file queue's identity key and sorted. Two hunks on one file are refused up front, as
     /// in Codex, applying them in sequence would make the second one
@@ -197,7 +210,7 @@ impl ApplyPatchTool {
                 | Hunk::DeleteFile { path }
                 | Hunk::UpdateFile { path, .. } => path,
             };
-            let target = queue_key(&resolve_to_root(source, &self.cwd)).await;
+            let target = self.target_lock_key(source).await?;
             if targets.contains(&target) {
                 return Err(format!("multiple operations target {source}").into());
             }
@@ -207,7 +220,7 @@ impl ApplyPatchTool {
                 ..
             } = hunk
             {
-                let destination_key = queue_key(&resolve_to_root(destination, &self.cwd)).await;
+                let destination_key = self.target_lock_key(destination).await?;
                 if destination_key != target {
                     if targets.contains(&destination_key) {
                         return Err(format!("multiple operations target {destination}").into());
@@ -257,7 +270,7 @@ impl ApplyPatchTool {
                 chunks,
             } => {
                 let absolute = resolve_to_root(path, &self.cwd);
-                let bytes = tokio::fs::read(&absolute)
+                let (bytes, metadata) = read_regular_file(&absolute)
                     .await
                     .map_err(|error| expected.get(&absolute).map_or_else(
                         || format!("Failed to read file to update {path}: {error}"),
@@ -269,12 +282,6 @@ impl ApplyPatchTool {
                 if let Some(destination) = move_path {
                     check_expected(&resolve_to_root(destination, &self.cwd), None, expected)
                         .await?;
-                }
-                let metadata = tokio::fs::metadata(&absolute)
-                    .await
-                    .map_err(|error| format!("cannot inspect {path}: {error}"))?;
-                if !metadata.is_file() {
-                    return Err(format!("not a regular file: {path}").into());
                 }
                 // Match in BOM free, LF normalized space, restore both on
                 // write.
@@ -610,12 +617,20 @@ async fn check_expected(
     let raw = match raw {
         Some(raw) => raw,
         None => {
-            bytes = tokio::fs::read(path).await.map_err(unavailable)?;
+            (bytes, _) = read_regular_file(path).await.map_err(unavailable)?;
             &bytes
         }
     };
     observation.check(&identity, raw)?;
     Ok(())
+}
+
+async fn read_regular_file(path: &Path) -> io::Result<(Vec<u8>, Metadata)> {
+    let metadata = tokio::fs::metadata(path).await?;
+    if !metadata.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    Ok((tokio::fs::read(path).await?, metadata))
 }
 
 type FileLocks = Vec<tokio::sync::OwnedMutexGuard<()>>;
