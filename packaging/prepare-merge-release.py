@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tomllib
 
-from changelog import unreleased_notes
+from changelog import stable_version, unreleased_notes
 
 
 def git(*args):
@@ -33,8 +33,7 @@ def stable_tags():
     fields = "--format=%(refname:lstrip=2) %(objecttype) %(contents:subject)"
     for line in git("tag", "--list", "v*", fields).splitlines():
         tag, kind, subject = line.split(" ", 2)
-        if re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
-            version = tuple(map(int, tag[1:].split(".")))
+        if (version := stable_version(tag)) is not None:
             yield version, tag, subject if kind == "tag" else ""
 
 
@@ -46,17 +45,40 @@ def is_ancestor(ancestor, descendant):
     return True
 
 
-def prepare(pr):
-    marker = f"Release PR #{pr['number']}"
-    tags = list(stable_tags())
+def existing_tag(tags, number):
+    marker = f"Release PR #{number}"
     for _, tag, subject in tags:
         if subject == marker:
             return tag
+    return None
 
-    bump = release_bump(pr)
+
+def candidate(pages, repository, sha):
+    for page in pages:
+        for pr in page:
+            head = pr["head"]
+            if (not pr["merged_at"] or pr["merge_commit_sha"] != sha
+                    or pr["base"]["ref"] != "main" or (head["repo"] or {}).get("full_name") != repository
+                    or head["ref"] == "automation/published-changelog"):
+                continue
+            bump = release_bump(pr)
+            if bump or existing_tag(stable_tags(), pr["number"]):
+                return {"sha": sha, "number": pr["number"], "bump": bump}
+    return None
+
+
+def prepare(release):
+    sha, number, bump = release["sha"], release["number"], release["bump"]
+    if git("rev-parse", "HEAD").strip() != sha:
+        raise SystemExit("Release checkout does not match the checked merge SHA")
+    tags = list(stable_tags())
+    if tag := existing_tag(tags, number):
+        if git("rev-parse", f"refs/tags/{tag}^").strip() != sha:
+            raise SystemExit(f"Release tag {tag} does not descend directly from the checked merge SHA")
+        return tag
+
     if bump is None:
-        print("No eligible changelog directive in the PR description; skipping release", file=sys.stderr)
-        return ""
+        raise SystemExit(f"Missing release tag for PR #{number}")
 
     changelog = Path("CHANGELOG.md")
     source = changelog.read_text(encoding="utf-8")
@@ -86,10 +108,16 @@ def prepare(pr):
         changelog.write_text(rendered, encoding="utf-8")
     git("add", "--", "Cargo.toml", "Cargo.lock", "CHANGELOG.md")
     git("commit", "-m", f"changelog: {tag}")
-    git("tag", "-a", tag, "-m", marker)
+    git("tag", "-a", tag, "-m", f"Release PR #{number}")
     return tag
 
 
 if __name__ == "__main__":
-    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
-    print(prepare(event["pull_request"]))
+    data = json.load(sys.stdin)
+    if sys.argv[1:] == ["candidate"]:
+        release = candidate(data, os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_SHA"])
+        print(json.dumps(release) if release else "")
+    elif sys.argv[1:] == ["prepare"]:
+        print(prepare(data))
+    else:
+        raise SystemExit("usage: prepare-merge-release.py candidate|prepare")

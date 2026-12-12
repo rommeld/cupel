@@ -1,13 +1,14 @@
 name: Rust checks
 
 on:
-  push:
-    branches: [main]
+  schedule:
+    - cron: '37 3 * * *'
+  workflow_dispatch:
   workflow_call:
     inputs:
-      ref:
-        type: string
-        required: true
+      run_macos:
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -19,7 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ inputs.ref || github.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Install cargo-audit and cargo-deny
         uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
@@ -34,102 +35,63 @@ jobs:
         run: cargo fmt --all --check
 
   test:
-    name: Tests and integration (${{ matrix.os }})
+    name: Tests and integration (Linux)
     needs: audit
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            runner: ubuntu-latest
-          - os: macos-latest
-            runner: macos-26
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ inputs.ref || github.sha }}
+          ref: ${{ github.sha }}
           fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
           persist-credentials: false
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Run Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Reject unwrap in production targets
-        run: cargo clippy --workspace --lib --bins --locked -- -D clippy::unwrap_used
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
-        with:
-          tool: cargo-nextest@0.9.152
-          fallback: none
-      - name: Run workspace tests with nextest
-        run: cargo nextest run --workspace --locked
-      - name: Run workspace doctests
-        run: cargo test --workspace --locked --doc
-      - name: Build the workspace
-        if: github.event.action != 'closed'
-        run: cargo build --workspace --locked
+      - uses: ./.github/actions/rust-checks
       - name: Check new Rust comments and blanket lint suppressions
-        if: runner.os == 'Linux'
+        if: github.event_name == 'push' || github.event_name == 'pull_request'
         env:
           BASE: ${{ github.event_name == 'push' && !github.event.created && github.event.before || 'HEAD^1' }}
         run: cargo run --locked -p no-new-comments -- --base "$BASE" --head HEAD --github-actions --deny-blanket-allows
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
-        with:
-          python-version: '3.13'
-      - name: Test MCP code mode with the pinned worker
-        shell: bash
-        run: |
-          venv="$RUNNER_TEMP/cupel-monty-test"
-          python3 -m venv "$venv"
-          "$venv/bin/python" -m pip --isolated install --require-hashes --only-binary=:all: --no-deps \
-            --index-url https://pypi.org/simple -r .github/requirements/mcp-worker.txt
-          export CUPEL_TEST_MONTY="$venv/bin/monty"
-          test -x "$CUPEL_TEST_MONTY"
-          expected=$(python3 -c 'import tomllib; print(next(p["version"] for p in tomllib.load(open("Cargo.lock", "rb"))["package"] if p["name"] == "monty-types"))')
-          test "$("$CUPEL_TEST_MONTY" --version)" = "monty-runtime $expected"
-          log="$RUNNER_TEMP/mcp-test.log"
-          cargo test --locked -p cupel-coding-agent --lib mcp::tests:: -- --ignored --format pretty --color never | tee "$log"
-          grep -Fxq 'test mcp::tests::code_mode_joins_dependent_reads_and_only_returns_the_selection ... ok' "$log"
 
   packaging:
-    name: Packaging tests (${{ matrix.os }})
+    name: Packaging tests (Linux)
     needs: audit
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            pattern: 'test_*.py'
-          - os: macos-latest
-            pattern: 'test_release.py'
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ inputs.ref || github.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.13'
       - name: Test release scripts and installers
-        run: python3 -m unittest discover -s packaging -p '${{ matrix.pattern }}' -v
+        run: python3 -m unittest discover -s packaging -p 'test_*.py' -v
+
+  macos:
+    name: Native macOS checks
+    needs: audit
+    if: github.event_name != 'push' || inputs.run_macos
+    uses: ./.github/workflows/macos.yml
 
   conclusion:
     name: CI passed
-    needs: [audit, test, packaging]
+    needs: [audit, test, packaging, macos]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - name: Require all checks to pass
         env:
           RESULTS: ${{ toJSON(needs) }}
-        run: jq -e 'all(.[]; .result == "success")' <<< "$RESULTS"
+          MACOS_RESULT: ${{ github.event_name == 'push' && !inputs.run_macos && 'skipped' || 'success' }}
+        run: |
+          jq -e --arg macos "$MACOS_RESULT" '
+            .macos.result == $macos and ([.audit, .test, .packaging] | all(.result == "success"))
+          ' <<< "$RESULTS"
 
   # Keep the existing required contexts until the main ruleset requires Check PR / CI passed instead.
   legacy_test_checks:
     name: Clippy, tests, and integration (${{ matrix.os }})
     needs: conclusion
-    if: ${{ !cancelled() && github.event.action != 'closed' }}
+    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
     strategy:
       fail-fast: false
       matrix:

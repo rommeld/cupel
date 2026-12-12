@@ -32,8 +32,17 @@ Running an actual agent requires a configured provider or local model.
 
 ### Required CI checks
 
-Use the toolchain pinned in `rust-toolchain.toml`. Run the dependency checks
-and formatting before Clippy and tests, as [CI](.github/workflows/ci.yml) does:
+On a PR, open **Checks** and select **Pull request**. The format and audit check
+and **Check PR / CI passed** must pass. Open a job to see its logs. To retry a
+failure, open the run under **Actions** and select **Re-run failed jobs** if you
+have write access. GitHub hosts the Linux and macOS runners. You do not need a Mac.
+
+Pushes to `main` run **Main CI and release**. To run the same checks outside a
+PR, open **Actions**, select **Rust checks**, and select **Run workflow**.
+**Rust checks** also runs nightly. Neither a nightly nor a manual run can publish.
+
+Local checks are optional. To reproduce them, use the toolchain pinned in
+`rust-toolchain.toml` and run the dependency checks and formatting first:
 
 ```sh
 cargo install cargo-audit --version 0.22.2 --locked
@@ -63,8 +72,9 @@ Run the packaging suite with Python 3.13:
 python3 -m unittest discover -s packaging -p 'test_*.py' -v
 ```
 
-CI runs the full packaging suite on Linux and repeats the installer tests
-(`test_release.py`) on macOS, where the installer uses `lockf` instead of `flock`.
+CI runs the full packaging suite on Linux. On the same Mac as the workspace
+tests for process management and authentication, CI also runs `test_release.py`.
+The macOS installer uses `lockf` instead of `flock`.
 On each platform, both Clippy checks must pass before tests and builds start.
 To reproduce the worker tests, create a temporary virtual environment:
 

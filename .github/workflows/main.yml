@@ -1,0 +1,71 @@
+name: Main CI and release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: main-release
+  queue: max
+
+jobs:
+  candidate:
+    name: Identify release PR
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      release: ${{ steps.candidate.outputs.release }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+      - name: Match the PR to the checked commit
+        id: candidate
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          release=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" |
+            python3 packaging/prepare-merge-release.py candidate)
+          printf 'release=%s\n' "$release" >> "$GITHUB_OUTPUT"
+
+  checks:
+    name: Check main
+    needs: candidate
+    uses: ./.github/workflows/ci.yml
+    with:
+      run_macos: ${{ needs.candidate.outputs.release == '' }}
+
+  prepare:
+    name: Native macOS checks and release archive
+    needs: [candidate, checks]
+    if: needs.candidate.outputs.release != ''
+    permissions:
+      contents: write
+    uses: ./.github/workflows/macos.yml
+    with:
+      release: ${{ needs.candidate.outputs.release }}
+
+  release:
+    name: Release
+    needs: prepare
+    if: needs.prepare.outputs.tag != ''
+    permissions:
+      contents: write
+      pull-requests: write
+    uses: ./.github/workflows/promotion.yml
+    with:
+      tag: ${{ needs.prepare.outputs.tag }}
+      ref: ${{ needs.prepare.outputs.ref }}
+    secrets:
+      sync_token: ${{ secrets.RELEASE_SYNC_TOKEN }}
