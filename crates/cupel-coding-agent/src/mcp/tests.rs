@@ -684,6 +684,179 @@ async fn interrupted_synthetic_writes_preserve_outcomes_without_replay() {
 
 #[tokio::test]
 #[ignore = "requires the pinned Monty runtime binary in CUPEL_TEST_MONTY"]
+async fn hosted_python_reads_follow_live_approvals() {
+    use std::cell::Cell;
+    use std::fs::{self, DirBuilder};
+    use std::os::unix::fs::DirBuilderExt as _;
+    use std::sync::Arc;
+
+    use tokio::sync::Barrier;
+
+    use crate::mcp::{PluginConfig, Plugins, SessionOverrides};
+    use crate::tools::ask_user::Answer;
+
+    let root = ExportDir::new();
+    let home = root.path().join("home");
+    let project = root.path().join("project");
+    let other_project = root.path().join("other-project");
+    DirBuilder::new().mode(0o700).create(&home).unwrap();
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(&other_project).unwrap();
+    let gate = Arc::new(Barrier::new(2));
+    let pause_next_list = Cell::new(false);
+    let output = json!({"type":"object", "additionalProperties":false, "required":["id"],
+        "properties":{"id":{"type":"integer"}}});
+    let ((), requests) = with_fixture(&[("tracker", AuthMethod::None)], &["tracker"], |request| {
+        let method = request.body["method"].as_str().unwrap();
+        let result = match method {
+            "server/discover" => json!({"supportedVersions": ["2026-07-28"], "capabilities": {"tools": {}}}),
+            "tools/list" => json!({"tools": [
+                {"name":"issue", "annotations":{"readOnlyHint":true}, "inputSchema":{"type":"object"}, "outputSchema":output},
+                {"name":"owner", "annotations":{"readOnlyHint":true}, "inputSchema":{"type":"object"}, "outputSchema":output},
+                {"name":"peek", "annotations":{"readOnlyHint":true}, "inputSchema":{"type":"object"}},
+                {"name":"rename", "inputSchema":{"type":"object"}}
+            ]}),
+            "tools/call" => {
+                let args = &request.body["params"]["arguments"];
+                pause_next_list.set(args["pause"] == true);
+                json!({"content":[], "structuredContent":{"id":args["id"].as_u64().unwrap_or(42)}})
+            }
+            method => panic!("unexpected MCP method {method}"),
+        };
+        let reply = Reply::json(json!({"jsonrpc":"2.0", "id":request.body["id"], "result":result}));
+        if method == "tools/list" && pause_next_list.replace(false) {
+            return FixtureReply::Paused(reply, Arc::clone(&gate));
+        }
+        FixtureReply::Send(reply)
+    }, async |mut registry| {
+        registry.servers.get_mut("tracker").unwrap().all_tools = true;
+        let connect = async |project: &Path, registry: Registry, tui: bool| {
+            let mut session = McpSession::connect(PluginConfig {
+                registry: registry.clone(), project: project.canonicalize().unwrap(),
+                project_settings: None, home: Some(home.clone()), overrides: SessionOverrides::default(),
+            }, WorkspaceExecution::open()).await.unwrap();
+            session.track_registry(move || Ok(registry.clone()));
+            session.set_worker_path(Some(std::env::var_os("CUPEL_TEST_MONTY").unwrap().into())).await;
+            let (sender, questions) = tokio::sync::mpsc::unbounded_channel();
+            session.configure_skills(&mut Vec::new(), tui.then_some(sender)).await;
+            (session, questions)
+        };
+        let (session, mut questions) = connect(&project, registry.clone(), true).await;
+        let operations = || session.parameters()["properties"]["operation"]["enum"].clone();
+        assert_eq!(operations(), json!(["describe", "call"]));
+        let call = async |name| session.execute("approve", json!({
+            "operation":"call", "server":"tracker", "name":name, "arguments":{}
+        }), CancellationToken::new(), None).await;
+        let mut reviewed = async |name, choice| {
+            let review = async {
+                let question = questions.recv().await.unwrap();
+                if choice == 3 {
+                    assert_eq!(question.question().options[3].label, "Always allow this read tool in this project");
+                    assert!(question.question().question.contains("Python"));
+                }
+                question.answer(Answer::Picked(choice));
+            };
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(call(name), review).0 }).await.unwrap()
+        };
+        reviewed("issue", 3).await.unwrap();
+        reviewed("owner", 2).await.unwrap();
+        reviewed("peek", 1).await.unwrap();
+        reviewed("rename", 2).await.unwrap();
+        assert_eq!(operations(), json!(["describe", "call", "run"]));
+        let catalog = describe(&session, "").await;
+        let tools = catalog["tools"].as_array().unwrap();
+        let find = |name| tools.iter().find(|t| t["name"] == name).unwrap();
+        let issue = find("issue")["python_name"].as_str().unwrap();
+        let owner = find("owner")["python_name"].as_str().unwrap();
+        for name in ["peek", "rename"] {
+            assert!(find(name).get("python_name").is_none());
+            assert!(find(name).get("revision").is_none());
+        }
+        let run = async |code: String| session.execute("run", json!({
+            "operation":"run", "server":"tracker", "revision":find("issue")["revision"], "code":code
+        }), CancellationToken::new(), None).await;
+        let dependent = |id, pause| format!("a = {issue}({{'id': {id}, 'pause': {pause}}})\n{owner}({{'id': a['data']['id']}})['data']['id']");
+        for id in [21, 22] {
+            let result = run(dependent(id, "False")).await.unwrap();
+            assert!(matches!(result.content.as_slice(), [ToolResultContent::Text(t)] if t.text == id.to_string()));
+        }
+
+        let (headless, _) = connect(&project, registry.clone(), false).await;
+        assert_eq!(describe(&headless, "issue").await["tools"][0]["call"], "unavailable");
+        let (elsewhere, _other_questions) = connect(&other_project, registry.clone(), true).await;
+        assert_eq!(describe(&elsewhere, "issue").await["tools"][0]["call"], "approval");
+        let (reopened, mut reopened_questions) = connect(&project, registry.clone(), true).await;
+        let restored = describe(&reopened, "issue").await;
+        assert_eq!(restored["tools"][0]["python_name"], issue);
+        assert_eq!(describe(&reopened, "owner").await["tools"][0]["call"], "approval");
+        let run_reopened = || reopened.execute("reopened", json!({
+            "operation":"run", "server":"tracker", "revision":restored["tools"][0]["revision"],
+            "code":format!("{issue}({{'id': 24}})['data']['id']"),
+        }), CancellationToken::new(), None);
+        let result = run_reopened().await.unwrap();
+        assert!(matches!(result.content.as_slice(), [ToolResultContent::Text(t)] if t.text == "24"));
+        assert!(reopened_questions.try_recv().is_err());
+
+        // A configured read on a separate connection exposes the real alias.
+        // Knowing the alias does not let the original session use the one-time approval.
+        registry.servers.get_mut("tracker").unwrap().allow_read.extend(["issue".into(), "peek".into()]);
+        let (peer, _) = connect(&project, registry, false).await;
+        let peek = describe(&peer, "peek").await;
+        let peek = peek["tools"][0]["python_name"].as_str().unwrap();
+        assert!(run(format!("{peek}({{}})")).await.is_err());
+        let peer = Plugins::new(peer);
+        let saved = peer.read_grants().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert!(saved[0].configured());
+        let revoke = async {
+            gate.wait().await;
+            peer.revoke_read_grant(&saved[0]).unwrap();
+            gate.wait().await;
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(run(dependent(23, "True")), revoke)
+        }).await.unwrap();
+        assert!(result.unwrap_err().to_string().contains("not permitted"));
+        assert_eq!(describe(&session, "issue").await["tools"][0]["call"], "approval");
+        assert_eq!(describe(&session, "owner").await["tools"][0]["call"], "read");
+        assert_eq!(peer.write_grants().unwrap().len(), 1);
+        assert_eq!(reopened.parameters()["properties"]["operation"]["enum"], json!(["describe", "call"]));
+        assert!(run_reopened().await.is_err());
+        assert!(questions.try_recv().is_err());
+        drop(questions);
+        assert_eq!(operations(), json!(["describe"]));
+        assert!(run(format!("{owner}({{}})")).await.is_err());
+    }).await;
+    let calls: Vec<_> = requests
+        .iter()
+        .filter(|r| r.body["method"] == "tools/call")
+        .map(|r| {
+            let params = &r.body["params"];
+            (
+                params["name"].as_str().unwrap(),
+                params["arguments"]["id"].as_u64(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            ("issue", None),
+            ("owner", None),
+            ("peek", None),
+            ("rename", None),
+            ("issue", Some(21)),
+            ("owner", Some(21)),
+            ("issue", Some(22)),
+            ("owner", Some(22)),
+            ("issue", Some(24)),
+            ("issue", Some(23)),
+        ]
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned Monty runtime binary in CUPEL_TEST_MONTY"]
 async fn live_binding_and_grant_gate_code_mode_disclosure() {
     use std::sync::{Arc, Mutex};
 

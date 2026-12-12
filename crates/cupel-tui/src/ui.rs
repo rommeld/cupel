@@ -398,7 +398,12 @@ fn render_call_review(
     };
     let question = open.pending.question();
     let choice_count = u16::try_from(question.options.len()).unwrap_or_default();
-    let width = area.width.div_ceil(2).max(28).min(area.width);
+    let min_width = if scope == McpReview::ProjectRead {
+        47
+    } else {
+        28
+    };
+    let width = area.width.div_ceil(2).max(min_width).min(area.width);
     let height = area
         .height
         .div_ceil(2)
@@ -407,7 +412,7 @@ fn render_call_review(
     let area = area.centered(Constraint::Length(width), Constraint::Length(height));
     let framed = width >= 11 && height >= 5;
     let mut block = if framed {
-        Block::bordered().title(if width >= 21 && scope == McpReview::SessionRead {
+        Block::bordered().title(if width >= 21 && scope.is_read() {
             " Review MCP read "
         } else if width >= 27 {
             " Review one MCP mutation "
@@ -479,8 +484,10 @@ fn render_call_review(
             let prefix = if selected { "› " } else { "  " };
             let label = match (index, scope, controls.width) {
                 (1, _, 0..26) => "Approve",
-                (2, McpReview::SessionRead, 0..14) => "Session",
-                (2, McpReview::SessionRead, 14..24) => "This session",
+                (2, McpReview::SessionRead | McpReview::ProjectRead, 0..14) => "Session",
+                (2, McpReview::SessionRead | McpReview::ProjectRead, 14..24) => "This session",
+                (3, McpReview::ProjectRead, 0..25) => "Project",
+                (3, McpReview::ProjectRead, 25..44) => "Allow for this project",
                 (2, McpReview::ProjectWrite, 0..15) => "Remember",
                 (2, McpReview::ProjectWrite, 15..30) => "Always allow",
                 (2, McpReview::ProjectWrite, 30..40) => "Always allow in this project",
@@ -7615,15 +7622,18 @@ pub(crate) mod tests {
     fn reusable_mcp_approval_requires_the_final_page() {
         use tokio::sync::oneshot::error::TryRecvError;
 
-        for (scope, label) in [
-            (McpReview::ProjectWrite, "› Always allow"),
-            (McpReview::SessionRead, "› This session"),
+        for (scope, choice, label) in [
+            (McpReview::ProjectWrite, 2, "› Always allow"),
+            (McpReview::SessionRead, 2, "› This session"),
+            (McpReview::ProjectRead, 3, "› Project"),
         ] {
             let mut app = test_app();
-            let (pending, mut answer) = PendingQuestion::mcp("Start\nEnd of review".into(), scope);
+            let (pending, mut answer) =
+                PendingQuestion::mcp("Start\nScope\nEnd of review".into(), scope);
             app.on_question(Some(pending));
-            press(&mut app, KeyCode::Down);
-            press(&mut app, KeyCode::Down);
+            for _ in 0..choice {
+                press(&mut app, KeyCode::Down);
+            }
             let screen = draw(&mut app, 20, 8);
             assert!(screen.contains(label), "{screen}");
             assert!(!screen.contains("End of review"), "{screen}");
@@ -7631,10 +7641,12 @@ pub(crate) mod tests {
             assert_eq!(answer.try_recv(), Err(TryRecvError::Empty));
 
             press(&mut app, KeyCode::PageDown);
+            draw(&mut app, 20, 8);
+            press(&mut app, KeyCode::PageDown);
             let screen = draw(&mut app, 20, 8);
             assert!(screen.contains("End of review"), "{screen}");
             press(&mut app, KeyCode::Enter);
-            assert_eq!(answer.try_recv(), Ok(Answer::Picked(2)));
+            assert_eq!(answer.try_recv(), Ok(Answer::Picked(choice)));
         }
     }
 

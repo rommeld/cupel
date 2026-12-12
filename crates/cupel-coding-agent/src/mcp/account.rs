@@ -138,7 +138,7 @@ impl Account {
         }
     }
 
-    pub(super) fn write_grant_generation(&self) -> Option<&str> {
+    pub(super) fn grant_generation(&self) -> Option<&str> {
         match &self.credential {
             Credential::Environment(_) => None,
             Credential::Stored(account) => Some(&account.generation),

@@ -2,7 +2,7 @@ use cupel_coding_agent::mcp::{
     AccountAction, AccountStatus, AuthMethod, PluginChange, PluginEdit, PluginRow, PluginView,
     Plugins, SelectionSource,
 };
-use cupel_coding_agent::mcp::{ServerStatus, SessionOverride, WriteGrant};
+use cupel_coding_agent::mcp::{ReadGrant, ServerStatus, SessionOverride, WriteGrant};
 use ratatui::Frame;
 use ratatui::crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::Rect;
@@ -54,8 +54,13 @@ pub(crate) struct Popup {
 }
 
 struct GrantList {
-    entries: Vec<WriteGrant>,
+    entries: Vec<Approval>,
     selected: usize,
+}
+
+enum Approval {
+    Read(ReadGrant),
+    Write(WriteGrant),
 }
 
 pub(crate) enum Action {
@@ -138,7 +143,11 @@ impl Popup {
                     }
                     KeyCode::Delete => {
                         if let Some(grant) = grants.entries.get(grants.selected) {
-                            match plugins.revoke_write_grant(grant) {
+                            let revoked = match grant {
+                                Approval::Read(read) => plugins.revoke_read_grant(read),
+                                Approval::Write(write) => plugins.revoke_write_grant(write),
+                            };
+                            match revoked {
                                 Ok(()) => {
                                     grants.entries.remove(grants.selected);
                                     grants.selected =
@@ -242,15 +251,19 @@ impl Popup {
                     self.registration = Some(RegistrationFlow::register());
                 }
                 KeyCode::Char('g') if key.modifiers == KeyModifiers::CONTROL => {
-                    match plugins.write_grants() {
-                        Ok(entries) => {
-                            self.grants = Some(GrantList {
-                                entries,
-                                selected: 0,
-                            });
-                        }
+                    let mut entries = Vec::new();
+                    match plugins.read_grants() {
+                        Ok(reads) => entries.extend(reads.into_iter().map(Approval::Read)),
                         Err(error) => self.error = Some(error.to_string()),
                     }
+                    match plugins.write_grants() {
+                        Ok(writes) => entries.extend(writes.into_iter().map(Approval::Write)),
+                        Err(error) => self.error = Some(error.to_string()),
+                    }
+                    self.grants = Some(GrantList {
+                        entries,
+                        selected: 0,
+                    });
                 }
                 KeyCode::Up => self.selected = self.selected.saturating_sub(1),
                 KeyCode::Down => {
@@ -306,12 +319,12 @@ impl Popup {
         } else if let Some(registration) = &self.registration {
             registration.render(&mut lines, theme);
         } else if let Some(grants) = &self.grants {
-            lines.push(Line::from("Remembered write approvals"));
+            lines.push(Line::from("Remembered approvals"));
             lines.push(Line::from(
                 "↑/↓ select · Delete revoke all versions · Esc back",
             ));
-            if grants.entries.is_empty() {
-                lines.push(Line::from("No remembered write approvals in this project."));
+            if grants.entries.is_empty() && self.error.is_none() {
+                lines.push(Line::from("No remembered approvals in this project."));
             }
             let window = usize::from(inner.height.saturating_sub(4) / 2).max(1);
             let start = grants.selected.saturating_sub(window - 1);
@@ -321,9 +334,15 @@ impl Popup {
                 } else {
                     theme.popup_row
                 };
-                let (registration, endpoint, tool) = grant.target();
+                let (kind, (registration, endpoint, tool)) = match grant {
+                    Approval::Read(read) if read.configured() => {
+                        ("Read + allow_read", read.target())
+                    }
+                    Approval::Read(read) => ("Read", read.target()),
+                    Approval::Write(write) => ("Write", write.target()),
+                };
                 lines.push(Line::styled(
-                    format!("{} · {}", label(registration), label(tool)),
+                    format!("{kind} · {} · {}", label(registration), label(tool)),
                     style,
                 ));
                 lines.push(Line::styled(format!("  {}", label(endpoint)), style));
@@ -339,7 +358,7 @@ impl Popup {
         } else {
             lines.push(Line::from(format!("Search: {}", self.query)));
             lines.push(Line::from(
-                "↑/↓ select · Enter actions · Ctrl+R register · Ctrl+G write approvals · Esc close",
+                "↑/↓ select · Enter actions · Ctrl+R register · Ctrl+G approvals · Esc close",
             ));
             if !rows.is_empty() {
                 let selected = self.selected.min(rows.len() - 1);

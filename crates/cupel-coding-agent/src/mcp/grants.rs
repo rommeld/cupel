@@ -12,11 +12,14 @@ use crate::auth::file::{self, Create, Directory};
 use crate::mcp::{PluginConfig, Server};
 use crate::settings::SaveError;
 
-const FILE: &str = "mcp-write-grants-v1.json";
-const LOCK: &str = "mcp-write-grants.lock";
+#[derive(Clone, Copy)]
+pub(super) enum Kind {
+    Read,
+    Write,
+}
 
 #[derive(Clone, Deserialize, Serialize)]
-pub struct WriteGrant {
+pub struct Grant {
     id: String,
     project: String,
     registration: String,
@@ -24,7 +27,7 @@ pub struct WriteGrant {
     tool: String,
 }
 
-impl WriteGrant {
+impl Grant {
     #[must_use]
     pub fn target(&self) -> (&str, &str, &str) {
         (&self.registration, &self.endpoint, &self.tool)
@@ -38,12 +41,12 @@ pub(super) enum GrantAccount<'a> {
 }
 
 #[derive(Debug, Error)]
-pub enum WriteGrantError {
+pub enum GrantError {
     #[error("remembered approvals need a private Cupel home outside this project")]
     Unavailable,
-    #[error("could not generate an MCP write grant ID")]
+    #[error("could not generate an MCP grant ID")]
     Random,
-    #[error("could not lock the MCP write grant store: {0}")]
+    #[error("could not lock the MCP grant store: {0}")]
     Lock(#[source] std::io::Error),
     #[error(transparent)]
     Storage(#[from] SaveError),
@@ -53,47 +56,52 @@ pub enum WriteGrantError {
 pub(super) struct Store<'a> {
     home: &'a Path,
     project: &'a str,
+    file: &'static str,
+    lock: &'static str,
 }
 
-type Records = BTreeMap<String, WriteGrant>;
+pub(super) type Records = BTreeMap<String, Grant>;
 
 impl<'a> Store<'a> {
-    pub(super) fn for_project(config: &'a PluginConfig) -> Result<Self, WriteGrantError> {
+    pub(super) fn for_project(config: &'a PluginConfig, kind: Kind) -> Result<Self, GrantError> {
+        let (file, lock) = match kind {
+            Kind::Read => ("mcp-read-grants-v1.json", "mcp-read-grants.lock"),
+            Kind::Write => ("mcp-write-grants-v1.json", "mcp-write-grants.lock"),
+        };
         Ok(Self {
-            home: config.home.as_deref().ok_or(WriteGrantError::Unavailable)?,
-            project: config
-                .project
-                .to_str()
-                .ok_or(WriteGrantError::Unavailable)?,
+            home: config.home.as_deref().ok_or(GrantError::Unavailable)?,
+            project: config.project.to_str().ok_or(GrantError::Unavailable)?,
+            file,
+            lock,
         })
     }
 
-    fn open(self) -> Result<Directory<'a>, WriteGrantError> {
+    fn open(self) -> Result<Directory<'a>, GrantError> {
         let project = Path::new(self.project);
         let home = self
             .home
             .canonicalize()
-            .map_err(|_unresolved| WriteGrantError::Unavailable)?;
+            .map_err(|_unresolved| GrantError::Unavailable)?;
         if project.canonicalize().ok().as_deref() != Some(project) || home.starts_with(project) {
-            return Err(WriteGrantError::Unavailable);
+            return Err(GrantError::Unavailable);
         }
         let directory =
-            Directory::open(self.home, Create::Never)?.ok_or(WriteGrantError::Unavailable)?;
+            Directory::open(self.home, Create::Never)?.ok_or(GrantError::Unavailable)?;
         directory.require_private_home()?;
         Ok(directory)
     }
 
-    fn records(self) -> Result<Records, WriteGrantError> {
-        Ok(self.open()?.read_private_json(FILE)?)
+    pub(super) fn records(self) -> Result<Records, GrantError> {
+        Ok(self.open()?.read_private_json(self.file)?)
     }
 
-    fn edit<T>(self, update: impl FnOnce(&mut Records) -> T) -> Result<T, WriteGrantError> {
+    fn edit<T>(self, update: impl FnOnce(&mut Records) -> T) -> Result<T, GrantError> {
         let directory = self.open()?;
-        let lock = directory.lock_file(LOCK)?;
-        lock.lock().map_err(WriteGrantError::Lock)?;
-        let mut records = directory.read_private_json(FILE)?;
+        let lock = directory.lock_file(self.lock)?;
+        lock.lock().map_err(GrantError::Lock)?;
+        let mut records = directory.read_private_json(self.file)?;
         let result = update(&mut records);
-        directory.replace_json(FILE, &records)?;
+        directory.replace_json(self.file, &records)?;
         Ok(result)
     }
 
@@ -126,7 +134,7 @@ impl<'a> Store<'a> {
         ])))
     }
 
-    pub(super) fn current(self, key: &str) -> Result<Option<String>, WriteGrantError> {
+    pub(super) fn current(self, key: &str) -> Result<Option<String>, GrantError> {
         Ok(self.records()?.remove(key).map(|grant| grant.id))
     }
 
@@ -136,9 +144,9 @@ impl<'a> Store<'a> {
         registration: &str,
         endpoint: &str,
         tool: &str,
-    ) -> Result<String, WriteGrantError> {
-        let id = file::nonce().map_err(|_random| WriteGrantError::Random)?;
-        let grant = WriteGrant {
+    ) -> Result<String, GrantError> {
+        let id = file::nonce().map_err(|_random| GrantError::Random)?;
+        let grant = Grant {
             id: id.clone(),
             project: self.project.to_owned(),
             registration: registration.to_owned(),
@@ -149,7 +157,7 @@ impl<'a> Store<'a> {
         Ok(id)
     }
 
-    pub(super) fn list(self) -> Result<Vec<WriteGrant>, WriteGrantError> {
+    pub(super) fn list(self) -> Result<Vec<Grant>, GrantError> {
         let mut grants: Vec<_> = self
             .records()?
             .into_values()
@@ -160,7 +168,7 @@ impl<'a> Store<'a> {
         Ok(grants)
     }
 
-    pub(super) fn revoke(self, grant: &WriteGrant) -> Result<(), WriteGrantError> {
+    pub(super) fn revoke(self, grant: &Grant) -> Result<(), GrantError> {
         if grant.project != self.project {
             return Ok(());
         }

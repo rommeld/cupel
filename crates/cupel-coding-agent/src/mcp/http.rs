@@ -181,13 +181,11 @@ impl Connection {
         }
     }
 
-    pub(super) fn write_grant_account(&self) -> Option<GrantAccount<'_>> {
+    pub(super) fn grant_account(&self) -> Option<GrantAccount<'_>> {
         let Self::Http(http) = self else { return None };
         match &http.account {
             None => Some(GrantAccount::Anonymous),
-            Some(account) => account
-                .write_grant_generation()
-                .map(GrantAccount::Authenticated),
+            Some(account) => account.grant_generation().map(GrantAccount::Authenticated),
         }
     }
 
@@ -359,6 +357,7 @@ impl Connection {
         Ok(result)
     }
 
+    #[cfg(test)]
     pub(super) async fn call(
         &self,
         name: &str,

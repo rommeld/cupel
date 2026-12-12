@@ -9,11 +9,11 @@ use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value};
 
 use cupel_agent::types::AgentTool;
 
-use crate::mcp::grants::Store as WriteGrants;
+use crate::mcp::grants::{Grant, Kind, Store};
 use crate::mcp::{AccountAction, AccountError, SkillPolicy, account};
 use crate::mcp::{
-    AuthMethod, ConfigError, LoadError, McpSession, PluginConfig, Registry, Selection,
-    SelectionSource, Server, ServerStatus, SessionOverride, WriteGrant, WriteGrantError,
+    AuthMethod, ConfigError, GrantError, LoadError, McpSession, PluginConfig, Registry, Selection,
+    SelectionSource, Server, ServerStatus, SessionOverride, WriteGrant,
 };
 use crate::session::SessionRecorder;
 use crate::skills::Skill;
@@ -110,6 +110,29 @@ pub enum PluginEditError {
 #[derive(Default, Clone)]
 pub struct Plugins(Option<Arc<McpSession>>);
 
+/// A saved project read approval and any independent grant in `allow_read`.
+pub struct ReadGrant {
+    grant: Grant,
+    configured: bool,
+}
+
+impl ReadGrant {
+    pub(super) fn new(grant: Grant, configured: bool) -> Self {
+        Self { grant, configured }
+    }
+
+    /// Whether `allow_read` also lists this tool on the same registration and endpoint.
+    #[must_use]
+    pub fn configured(&self) -> bool {
+        self.configured
+    }
+
+    #[must_use]
+    pub fn target(&self) -> (&str, &str, &str) {
+        self.grant.target()
+    }
+}
+
 pub struct PluginView<'a> {
     config: Option<&'a PluginConfig>,
     statuses: Vec<(&'a str, ServerStatus<'a>)>,
@@ -135,14 +158,29 @@ impl Plugins {
         self.config().map(|config| config.project.as_path())
     }
 
+    fn grant_store(&self, kind: Kind) -> Result<Store<'_>, GrantError> {
+        Store::for_project(self.config().ok_or(GrantError::Unavailable)?, kind)
+    }
+
+    /// Lists one remembered read approval per target in the current project.
+    pub fn read_grants(&self) -> Result<Vec<ReadGrant>, GrantError> {
+        let session = self.0.as_ref().ok_or(GrantError::Unavailable)?;
+        Ok(session.annotate_read_grants(self.grant_store(Kind::Read)?.list()?))
+    }
+
+    /// Revokes all saved versions of this read without changing `allow_read`.
+    pub fn revoke_read_grant(&self, read: &ReadGrant) -> Result<(), GrantError> {
+        self.grant_store(Kind::Read)?.revoke(&read.grant)
+    }
+
     /// Lists one remembered approval per target in the current project.
-    pub fn write_grants(&self) -> Result<Vec<WriteGrant>, WriteGrantError> {
-        WriteGrants::for_project(self.config().ok_or(WriteGrantError::Unavailable)?)?.list()
+    pub fn write_grants(&self) -> Result<Vec<WriteGrant>, GrantError> {
+        self.grant_store(Kind::Write)?.list()
     }
 
     /// Revokes every saved version of this approval in the current project.
-    pub fn revoke_write_grant(&self, grant: &WriteGrant) -> Result<(), WriteGrantError> {
-        WriteGrants::for_project(self.config().ok_or(WriteGrantError::Unavailable)?)?.revoke(grant)
+    pub fn revoke_write_grant(&self, grant: &WriteGrant) -> Result<(), GrantError> {
+        self.grant_store(Kind::Write)?.revoke(grant)
     }
 
     #[must_use]
