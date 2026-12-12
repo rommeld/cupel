@@ -16,6 +16,8 @@
 //! Every file the patch touches is locked for the whole verify and apply cycle.
 
 use std::collections::HashMap;
+use std::fs::Metadata;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -257,7 +259,7 @@ impl ApplyPatchTool {
                 chunks,
             } => {
                 let absolute = resolve_to_root(path, &self.cwd);
-                let bytes = tokio::fs::read(&absolute)
+                let (bytes, metadata) = read_regular_file(&absolute)
                     .await
                     .map_err(|error| expected.get(&absolute).map_or_else(
                         || format!("Failed to read file to update {path}: {error}"),
@@ -269,12 +271,6 @@ impl ApplyPatchTool {
                 if let Some(destination) = move_path {
                     check_expected(&resolve_to_root(destination, &self.cwd), None, expected)
                         .await?;
-                }
-                let metadata = tokio::fs::metadata(&absolute)
-                    .await
-                    .map_err(|error| format!("cannot inspect {path}: {error}"))?;
-                if !metadata.is_file() {
-                    return Err(format!("not a regular file: {path}").into());
                 }
                 // Match in BOM free, LF normalized space, restore both on
                 // write.
@@ -610,12 +606,20 @@ async fn check_expected(
     let raw = match raw {
         Some(raw) => raw,
         None => {
-            bytes = tokio::fs::read(path).await.map_err(unavailable)?;
+            (bytes, _) = read_regular_file(path).await.map_err(unavailable)?;
             &bytes
         }
     };
     observation.check(&identity, raw)?;
     Ok(())
+}
+
+async fn read_regular_file(path: &Path) -> io::Result<(Vec<u8>, Metadata)> {
+    let metadata = tokio::fs::metadata(path).await?;
+    if !metadata.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    Ok((tokio::fs::read(path).await?, metadata))
 }
 
 type FileLocks = Vec<tokio::sync::OwnedMutexGuard<()>>;

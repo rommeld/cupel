@@ -306,7 +306,7 @@ fn replacement_lines(
 /// Rewrite `original` (LF normalize) with `chunks`, `path` only labels error messages.
 ///
 /// Codex semantics, kept deliberately,
-/// * The result always ends with a newline.
+/// * Each line in the result ends with a newline.
 /// * A chunk with no context and no removed lines is appended at the end of the file,
 /// whatever `@@` said.
 /// * `old_lines` may end with an empty line that stands for the file's final newline.
@@ -315,13 +315,10 @@ pub fn apply_chunks(
     chunks: &[UpdateFileChunk],
     path: &str,
 ) -> Result<String, String> {
-    let mut lines: Vec<String> = original.split('\n').map(String::from).collect();
-    if lines.last().is_some_and(String::is_empty) {
-        lines.pop();
-    }
+    let lines: Vec<String> = original.split_terminator('\n').map(String::from).collect();
     let replacements = compute_replacements(&lines, chunks, path)?;
     let mut lines = apply_replacements(lines, &replacements);
-    if !lines.last().is_some_and(String::is_empty) {
+    if !lines.is_empty() {
         lines.push(String::new());
     }
     Ok(lines.join("\n"))
@@ -349,14 +346,7 @@ fn compute_replacements(
         }
 
         if chunk.old_lines.is_empty() {
-            // Nothing to anchor on, append. (Before a trailing empty line if the file
-            // has one, so the blank line stays last.)
-            let insertion = if lines.last().is_some_and(String::is_empty) {
-                lines.len() - 1
-            } else {
-                lines.len()
-            };
-            replacements.push((insertion, 0, chunk.new_lines.clone()));
+            replacements.push((lines.len(), 0, chunk.new_lines.clone()));
             continue;
         }
 
@@ -370,9 +360,7 @@ fn compute_replacements(
             path,
             "target",
         )?;
-        if found.is_none() && pattern.last().is_some_and(String::is_empty) {
-            // The trailing empty line stood for the final newline, which is not a line
-            // of its own after `split`, retry without it.
+        if found.is_none() && pattern.len() > 1 && pattern.last().is_some_and(String::is_empty) {
             pattern = &pattern[..pattern.len() - 1];
             if new_lines.last().is_some_and(String::is_empty) {
                 new_lines = &new_lines[..new_lines.len() - 1];
@@ -411,7 +399,7 @@ fn compute_replacements(
 /// `splice` removes the old range and inserts the new lines in one move of the tail.
 fn apply_replacements(mut lines: Vec<String>, replacements: &[Replacement]) -> Vec<String> {
     for (start, old_len, new_lines) in replacements.iter().rev() {
-        let end = (start + old_len).min(lines.len());
+        let end = start + old_len;
         drop(lines.splice(*start..end, new_lines.iter().cloned()));
     }
     lines
