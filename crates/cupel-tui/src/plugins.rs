@@ -307,7 +307,9 @@ impl Popup {
             registration.render(&mut lines, theme);
         } else if let Some(grants) = &self.grants {
             lines.push(Line::from("Remembered write approvals"));
-            lines.push(Line::from("↑/↓ select · Delete revoke · Esc back"));
+            lines.push(Line::from(
+                "↑/↓ select · Delete revoke all versions · Esc back",
+            ));
             if grants.entries.is_empty() {
                 lines.push(Line::from("No remembered write approvals in this project."));
             }

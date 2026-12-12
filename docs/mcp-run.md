@@ -223,7 +223,7 @@ Choose **Always allow this tool in this project** on the final page of the revie
 
 The approval covers future calls to that tool with different arguments, even after Cupel restarts. For example, Linear's `save_issue` can both create and update issues. A different project, registration, endpoint, sign-in, or tool definition needs fresh approval. Remembered approvals do not enable writes in `mcp.run`, in plain mode, in ACP, or after remote skill activation. They do not change broker policy.
 
-To revoke a grant, open `/plugin` and press **Ctrl+G**. Select the grant and press **Delete**. Open sessions check the updated grants before sending their next write.
+To revoke an approval, open `/plugin` and press **Ctrl+G**. Select the registration, endpoint, and tool, then press **Delete**. Cupel removes all saved versions for that target in this project, including approvals for older sign-ins or tool definitions. Open sessions check the updated approvals before sending their next write.
 
 ## Run the preview
 
