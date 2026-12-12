@@ -199,13 +199,13 @@ struct Catalog {
 
 impl Catalog {
     fn new(tools: Vec<WireTool>) -> Result<Self, BrokerError> {
-        // Pages must fit even with the longest request ID and continuation cursor.
+        // Budget for the longest request ID and the cursor this page will emit.
         let capacity = |next| {
             let envelope = rpc_result(u64::MAX, list_result(&[], next));
             MAX_REPLY_BYTES - envelope.to_string().len()
         };
-        let continued = capacity(Some(tools.len()));
-        let last = capacity(None);
+        let final_capacity = capacity(None);
+        let mut page_capacity = capacity(Some(1));
         let mut pages = Vec::new();
         let mut start = 0;
         let mut used = 0;
@@ -213,18 +213,20 @@ impl Catalog {
             let size = serde_json::to_vec(tool)
                 .map_err(BrokerError::CatalogSerialization)?
                 .len();
-            let capacity = if index + 1 == tools.len() {
-                last
-            } else {
-                continued
-            };
-            if size > capacity {
-                return Err(BrokerError::ToolReplyLimit(tool.name.clone()));
+            let last_tool = index + 1 == tools.len();
+            if last_tool {
+                page_capacity = final_capacity;
             }
-            if index > start && used + 1 + size > capacity {
+            if index > start && used + 1 + size > page_capacity {
                 pages.push(start..index);
                 start = index;
                 used = 0;
+                if !last_tool {
+                    page_capacity = capacity(Some(pages.len() + 1));
+                }
+            }
+            if size > page_capacity {
+                return Err(BrokerError::ToolReplyLimit(tool.name.clone()));
             }
             used += usize::from(index > start) + size;
         }

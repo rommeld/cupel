@@ -245,6 +245,70 @@ async fn broker_discovers_authorized_tools_across_reply_sized_pages() {
     );
 }
 
+#[test]
+fn catalog_checks_the_exact_serialized_page_boundary() {
+    for (count, oversized) in [
+        (10, None),
+        (11, None),
+        (1, None),
+        (0, None),
+        (10, Some(0)),
+        (11, Some(9)),
+        (1, Some(0)),
+    ] {
+        let tools = (0..count)
+            .map(|index| {
+                // Each tool fills a page with the largest request ID and its own cursor.
+                let size = if index + 1 == count {
+                    262_079
+                } else if index + 1 < 10 {
+                    262_062
+                } else {
+                    262_061
+                };
+                let mut tool = WireTool {
+                    name: format!("tool_{index:02}"),
+                    description: Some(String::new()),
+                    input_schema: json!({"type": "object"}),
+                    output_schema: None,
+                    annotations: Value::Null,
+                    definition: String::new(),
+                };
+                let base_size = serde_json::to_vec(&tool).unwrap().len();
+                tool.description =
+                    Some("x".repeat(size + usize::from(oversized == Some(index)) - base_size));
+                tool
+            })
+            .collect();
+        let catalog = Catalog::new(tools);
+        if let Some(index) = oversized {
+            assert!(
+                matches!(catalog, Err(BrokerError::ToolReplyLimit(name)) if name == format!("tool_{index:02}"))
+            );
+            continue;
+        }
+        let catalog = catalog.unwrap_or_else(|error| panic!("{count} tools: {error}"));
+        let mut params = json!({});
+        for index in 0..count.max(1) {
+            let result = catalog.list(&params).ok().expect("catalog page must exist");
+            if count == 0 {
+                assert_eq!(result, json!({"tools": []}));
+                break;
+            }
+            let tools = result["tools"].as_array().unwrap();
+            assert_eq!(tools.len(), 1);
+            assert_eq!(tools[0]["name"], format!("tool_{index:02}"));
+            let next = (index + 1 < count).then(|| json!((index + 1).to_string()));
+            assert_eq!(result.get("nextCursor"), next.as_ref());
+            assert_eq!(
+                rpc_result(u64::MAX, result).to_string().len(),
+                MAX_REPLY_BYTES
+            );
+            params = json!({"cursor": next});
+        }
+    }
+}
+
 const UPSTREAM: &str = "https://tracker.example/mcp";
 const ISSUER: &str = "https://issuer.example/";
 const ISSUE_POLICY: &[u8] = br#"{"allow_write":{"create_issue":{
