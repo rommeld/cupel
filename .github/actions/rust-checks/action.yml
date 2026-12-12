@@ -1,0 +1,44 @@
+name: Rust checks
+description: Run the workspace lints, builds, and tests on the current runner.
+runs:
+  using: composite
+  steps:
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      with:
+        shared-key: ${{ runner.os }}-checks
+    - name: Run Clippy
+      shell: bash
+      run: cargo clippy --workspace --all-targets --locked -- -D warnings
+    - name: Reject unwrap in production targets
+      shell: bash
+      run: cargo clippy --workspace --lib --bins --locked -- -D clippy::unwrap_used
+    - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
+      with:
+        tool: cargo-nextest@0.9.152
+        fallback: none
+    - name: Run workspace tests with nextest
+      shell: bash
+      run: cargo nextest run --workspace --locked
+    - name: Run workspace doctests
+      shell: bash
+      run: cargo test --workspace --locked --doc
+    - name: Build the workspace
+      shell: bash
+      run: cargo build --workspace --locked
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+      with:
+        python-version: '3.13'
+    - name: Test MCP code mode with the pinned worker
+      shell: bash
+      run: |
+        venv="$RUNNER_TEMP/cupel-monty-test"
+        python3 -m venv "$venv"
+        "$venv/bin/python" -m pip --isolated install --require-hashes --only-binary=:all: --no-deps \
+          --index-url https://pypi.org/simple -r .github/requirements/mcp-worker.txt
+        export CUPEL_TEST_MONTY="$venv/bin/monty"
+        test -x "$CUPEL_TEST_MONTY"
+        expected=$(python3 -c 'import tomllib; print(next(p["version"] for p in tomllib.load(open("Cargo.lock", "rb"))["package"] if p["name"] == "monty-types"))')
+        test "$("$CUPEL_TEST_MONTY" --version)" = "monty-runtime $expected"
+        log="$RUNNER_TEMP/mcp-test.log"
+        cargo test --locked -p cupel-coding-agent --lib mcp::tests:: -- --ignored --format pretty --color never | tee "$log"
+        grep -Fxq 'test mcp::tests::code_mode_joins_dependent_reads_and_only_returns_the_selection ... ok' "$log"

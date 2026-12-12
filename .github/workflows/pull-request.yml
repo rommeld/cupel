@@ -15,5 +15,3 @@ jobs:
   checks:
     name: Check PR
     uses: ./.github/workflows/ci.yml
-    with:
-      ref: ${{ github.sha }}

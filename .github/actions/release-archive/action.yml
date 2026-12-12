@@ -1,0 +1,46 @@
+name: Release archive
+description: Build the archive, verify installation and upgrades, and upload the verified files.
+inputs:
+  asset:
+    description: Platform archive name without the extension.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Package the frontends
+      shell: bash
+      env:
+        ASSET: ${{ inputs.asset }}
+      run: |
+        worker=$(python3 packaging/mcp_worker.py "$ASSET")
+        set -- cupel-bundle cupel cupel-acp "$worker" LICENSE-monty LICENSE README.md
+        if [[ "$RUNNER_OS" == Linux ]]; then
+          set -- "$@" packaging/broker
+        fi
+        if [[ "$ASSET" == cupel-linux-x86_64 ]]; then
+          set -- "$@" packaging/protected
+        fi
+        tar -czf "$ASSET.tar.gz" "$@" -C crates/cupel-acp examples
+        shasum -a 256 "$ASSET.tar.gz" > sha256sums.txt
+    - name: Verify the release archive and upgrades
+      shell: bash
+      env:
+        ASSET: ${{ inputs.asset }}
+      run: |
+        previous="$RUNNER_TEMP/$ASSET.tar.gz"
+        curl -fsSL "https://github.com/rommeld/cupel/releases/download/v0.54.0/$ASSET.tar.gz" -o "$previous"
+        python3 packaging/check-release.py "$ASSET.tar.gz" sha256sums.txt "$previous" .github/requirements/cupel-v0.54.0.sha256sums
+        if [[ "$ASSET" == cupel-linux-x86_64 ]]; then
+          bundle=$(mktemp -d)
+          trap 'rm -rf "$bundle"' EXIT
+          tar -xzf "$ASSET.tar.gz" -C "$bundle"
+          sh packaging/check-protected.sh "$bundle" "$previous"
+        fi
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      with:
+        name: ${{ inputs.asset }}
+        path: |
+          ${{ inputs.asset }}.tar.gz
+          sha256sums.txt
+        if-no-files-found: error
+        overwrite: true

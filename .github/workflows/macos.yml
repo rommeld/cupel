@@ -1,0 +1,73 @@
+name: macOS checks
+
+on:
+  workflow_call:
+    inputs:
+      release:
+        type: string
+    outputs:
+      tag:
+        value: ${{ jobs.native.outputs.tag }}
+      ref:
+        value: ${{ jobs.native.outputs.ref }}
+
+jobs:
+  native:
+    name: Test and package on macOS
+    runs-on: macos-26
+    outputs:
+      tag: ${{ steps.metadata.outputs.tag }}
+      ref: ${{ steps.metadata.outputs.ref }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: ${{ inputs.release != '' && '0' || '1' }}
+          persist-credentials: false
+      - uses: ./.github/actions/rust-checks
+      - name: Test the installer with lockf
+        run: |
+          command -v lockf
+          python3 -m unittest discover -s packaging -p test_release.py -v
+      - name: Prepare release metadata
+        if: inputs.release != ''
+        id: metadata
+        shell: bash
+        env:
+          RELEASE: ${{ inputs.release }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          tag=$(python3 packaging/prepare-merge-release.py prepare <<< "$RELEASE")
+          if [[ -n "$tag" ]]; then
+            git switch --detach "refs/tags/$tag"
+            printf 'tag=%s\nref=%s\n' "$tag" "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build and verify both Apple architectures
+        if: steps.metadata.outputs.tag != ''
+        shell: bash
+        run: |
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            rustup target add "$target"
+            cargo build --locked --release -p cupel-tui -p cupel-acp --target "$target"
+          done
+          for binary in cupel cupel-acp; do
+            lipo -create "target/aarch64-apple-darwin/release/$binary" \
+              "target/x86_64-apple-darwin/release/$binary" -output "$binary"
+            lipo "$binary" -verify_arch arm64
+            lipo "$binary" -verify_arch x86_64
+            chmod +x "$binary"
+          done
+      - uses: ./.github/actions/release-archive
+        if: steps.metadata.outputs.tag != ''
+        with:
+          asset: cupel-macos-universal
+      - name: Push the verified release tag
+        if: steps.metadata.outputs.tag != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.metadata.outputs.tag }}
+        run: |
+          gh auth setup-git
+          git push origin "refs/tags/$TAG"

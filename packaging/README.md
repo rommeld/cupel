@@ -17,36 +17,61 @@ put the release directive on its own line:
 | `Changlog: fixed` | Patch |
 | `Changlog: patched` | Patch |
 
-Select **Create a merge commit**. CI tests all PRs into `main` before merge.
-For PRs from branches in this repository, CI checks the merge commit and builds
-the release archives after merge. Without a release directive, CI still runs
-these checks and builds but skips the tag and GitHub release.
+You can use a merge commit, squash merge, or rebase merge. CI tests every PR
+before merge. After a push to `main`, CI checks the pushed SHA once. A release
+requires a merged PR whose GitHub-reported merge result matches that SHA.
+Without an eligible release directive or an existing tag for that PR, CI runs
+the normal checks, including the packaging suite, but skips release archives.
 
-CI reads the description at merge time. The PR author must be a repository
+CI reads the description when it checks the push. The PR author must be a repository
 owner, member, or collaborator. `Changelog:` is also accepted. `added` takes
 precedence over patch directives.
 
 CI bumps from the highest stable tag, or from the workspace version if there is
 no stable tag. It moves unpublished entries under `## [Unreleased]` into the
 versioned section and adds commit subjects since the last version. The release
-tag contains the new `CHANGELOG.md`, `Cargo.toml`, and `Cargo.lock`. CI builds
-from that tag. It does not update those files on `main`, open a metadata PR, or
-require a separate workflow run. To see the version and changelog for a
-published release, check out its tag from the [release list](https://github.com/rommeld/cupel/releases).
+tag adds only `CHANGELOG.md`, `Cargo.toml`, and `Cargo.lock` changes to the
+checked SHA. GitHub release notes use the tagged changelog section and link to
+the previous stable release, if one exists.
 
-The workflow builds both executables as macOS universal binaries and Linux musl
-binaries. It publishes the archives and `sha256sums.txt` as a full GitHub
-Release, not a prerelease. `install.sh` downloads the latest release:
+One hosted Mac runs the native checks, builds both Apple targets from the tag,
+verifies both architectures with `lipo`, and tests the universal archive. The
+Linux runners build and test both musl archives from the same commit. CI
+publishes only after all three archives pass installation and upgrade checks.
+`install.sh` downloads the latest GitHub release:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/rommeld/cupel/main/install.sh | sh
 ```
 
-Release publication is retryable: an interrupted draft resumes its uploads.
-Release runs are serialized.
+Runs on `main` are serialized. If a run fails after pushing the tag, rerun it
+to reuse the same version. An interrupted draft resumes its uploads. A tag push
+alone does not publish an archive or start metadata sync.
 
-If a run fails after pushing the tag, rerun it to reuse the same version. A tag
-push does not start CI.
+### Sync published metadata to main
+
+After publication, CI opens or updates the PR from `automation/published-changelog`.
+It applies the newest published stable version to the current `main` and keeps
+unpublished notes, edits to existing changelog sections, and dependency updates.
+Review the PR and merge it after the required checks pass. The metadata PR does
+not start another release.
+
+If the bot's checks need approval, select **Approve workflows to run** on the PR.
+To start the checks without approval, configure `RELEASE_SYNC_TOKEN` with a bot
+token that can write repository contents and pull requests.
+
+### Verify the CI rollout
+
+On the next PR, non-release merge, and release, open the runs in **Actions**.
+Count the jobs with a macOS runner label. Use the job timestamps to record time
+from workflow creation to the first step, and sum the time spent on macOS
+runners. Compare with the [PR baseline](https://github.com/rommeld/cupel/actions/runs/48862429760),
+the [non-release baseline](https://github.com/rommeld/cupel/actions/runs/48873148720),
+and the [release baseline](https://github.com/rommeld/cupel/actions/runs/48887392123).
+Include the old **Rust checks** push run for each merge. Expect one macOS job
+per new run and no archive jobs on the non-release merge.
+
+## Installing and updating
 
 The installer and `/update` verify the release archive and install the worker
 and both frontends into `${CUPEL_INSTALL_DIR:-${CUPEL_HOME:-$HOME/.cupel}/bin}`.

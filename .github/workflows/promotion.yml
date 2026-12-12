@@ -1,114 +1,25 @@
 name: Release
 
 on:
-  pull_request:
-    branches: [main]
-    types: [closed]
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+      ref:
+        type: string
+        required: true
+    secrets:
+      sync_token:
+        required: false
 
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.event.pull_request.merged && github.event.pull_request.head.repo.full_name == github.repository && 'main-release' || format('skip-release-{0}', github.run_id) }}
-  queue: max
-
-env:
-  MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
-  LEGACY_RELEASE: https://github.com/rommeld/cupel/releases/download/v0.54.0
-  LEGACY_CHECKSUMS: .github/requirements/cupel-v0.54.0.sha256sums
-
 jobs:
-  verify:
-    name: Verify merge
-    if: >-
-      github.event.pull_request.merged == true &&
-      github.event.pull_request.head.repo.full_name == github.repository
-    uses: ./.github/workflows/ci.yml
-    with:
-      ref: ${{ github.event.pull_request.merge_commit_sha }}
-
-  prepare:
-    name: Prepare version bump
-    needs: verify
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    outputs:
-      ref: ${{ steps.metadata.outputs.ref }}
-      tag: ${{ steps.metadata.outputs.tag }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ env.MERGE_SHA }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Require a merge commit
-        env:
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
-        run: |
-          if [[ "$(git rev-parse --verify --quiet HEAD^2)" != "$PR_HEAD" ]]; then
-            echo '::error::Merge into main with Create a merge commit, not squash or rebase.'
-            exit 1
-          fi
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
-        with:
-          python-version: '3.13'
-      - name: Prepare release metadata
-        id: metadata
-        shell: bash
-        run: |
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          tag=$(python3 packaging/prepare-merge-release.py)
-          ref=$MERGE_SHA
-          if [[ -n "$tag" ]]; then
-            ref=$(git rev-parse "refs/tags/$tag^{commit}")
-          fi
-          printf 'tag=%s\nref=%s\n' "$tag" "$ref" >> "$GITHUB_OUTPUT"
-      - name: Push the release tag
-        if: steps.metadata.outputs.tag != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.metadata.outputs.tag }}
-        run: |
-          gh auth setup-git
-          git push origin "refs/tags/$TAG"
-
-  build_macos:
-    name: Build macOS (${{ matrix.target }})
-    needs: prepare
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [aarch64-apple-darwin, x86_64-apple-darwin]
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ needs.prepare.outputs.ref }}
-          persist-credentials: false
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: ${{ matrix.target }}
-      - name: Build the frontends
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-        run: |
-          rustup target add "$TARGET"
-          cargo build --locked --release -p cupel-tui -p cupel-acp --target "$TARGET"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: macos-frontends-${{ matrix.target }}
-          path: |
-            target/${{ matrix.target }}/release/cupel
-            target/${{ matrix.target }}/release/cupel-acp
-          if-no-files-found: error
-          overwrite: true
-
   build_linux:
     name: Build Linux (${{ matrix.target }})
-    needs: prepare
+    if: inputs.tag != ''
     strategy:
       matrix:
         include:
@@ -119,12 +30,10 @@ jobs:
             target: aarch64-unknown-linux-musl
             asset: cupel-linux-aarch64
     runs-on: ${{ matrix.os }}
-    env:
-      ASSET: ${{ matrix.asset }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ needs.prepare.outputs.ref }}
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
@@ -139,100 +48,95 @@ jobs:
           rustup target add "$TARGET"
           cargo build --locked --release -p cupel-tui -p cupel-acp --target "$TARGET"
           cp "target/$TARGET/release/cupel" "target/$TARGET/release/cupel-acp" .
-      - &package_release
-        name: Package the frontends
-        shell: bash
-        run: |
-          worker=$(python3 packaging/mcp_worker.py "$ASSET")
-          set -- cupel-bundle cupel cupel-acp "$worker" LICENSE-monty LICENSE README.md
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            set -- "$@" packaging/broker
-          fi
-          if [[ "$ASSET" == cupel-linux-x86_64 ]]; then
-            set -- "$@" packaging/protected
-          fi
-          tar -czf "$ASSET.tar.gz" "$@" -C crates/cupel-acp examples
-          shasum -a 256 "$ASSET.tar.gz" > sha256sums.txt
-      - &verify_release
-        name: Verify the release archive and upgrades
-        shell: bash
-        run: |
-          previous="$RUNNER_TEMP/$ASSET.tar.gz"
-          curl -fsSL "$LEGACY_RELEASE/$ASSET.tar.gz" -o "$previous"
-          python3 packaging/check-release.py "$ASSET.tar.gz" sha256sums.txt "$previous" "$LEGACY_CHECKSUMS"
-          if [[ "$ASSET" == cupel-linux-x86_64 ]]; then
-            bundle=$(mktemp -d)
-            trap 'rm -rf "$bundle"' EXIT
-            tar -xzf "$ASSET.tar.gz" -C "$bundle"
-            sh packaging/check-protected.sh "$bundle" "$previous"
-          fi
-      - &upload_release
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      - uses: ./.github/actions/release-archive
         with:
-          name: ${{ env.ASSET }}
-          path: |
-            ${{ env.ASSET }}.tar.gz
-            sha256sums.txt
-          if-no-files-found: error
-          overwrite: true
-
-  package_macos:
-    name: Package macOS universal
-    needs: [prepare, build_macos]
-    runs-on: macos-latest
-    env:
-      ASSET: cupel-macos-universal
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ needs.prepare.outputs.ref }}
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
-        with:
-          python-version: '3.13'
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: macos-frontends-*
-          path: ${{ runner.temp }}/macos-frontends
-      - name: Create and verify universal binaries
-        shell: bash
-        run: |
-          builds="$RUNNER_TEMP/macos-frontends"
-          for binary in cupel cupel-acp; do
-            lipo -create "$builds/macos-frontends-aarch64-apple-darwin/$binary" \
-              "$builds/macos-frontends-x86_64-apple-darwin/$binary" -output "$binary"
-            lipo "$binary" -verify_arch arm64
-            lipo "$binary" -verify_arch x86_64
-            chmod +x "$binary"
-          done
-      - *package_release
-      - *verify_release
-      - *upload_release
+          asset: ${{ matrix.asset }}
 
   publish:
-    needs: [prepare, build_linux, package_macos]
-    if: needs.prepare.outputs.tag != ''
+    needs: build_linux
+    if: inputs.tag != ''
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-      TAG: ${{ needs.prepare.outputs.tag }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: cupel-*
           path: dist
       - name: Publish the verified archives
         shell: bash
-        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          REF: ${{ inputs.ref }}
         run: |
-          mv cupel-*/cupel-*.tar.gz .
-          sha256sum cupel-*.tar.gz > sha256sums.txt
+          test "$(git rev-parse HEAD)" = "$REF"
+          python3 packaging/release-notes.py "$TAG" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" > release-notes.md
+          cd dist
+          for asset in cupel-macos-universal cupel-linux-x86_64 cupel-linux-aarch64; do
+            mv "$asset/$asset.tar.gz" .
+            cat "$asset/sha256sums.txt" >> sha256sums.txt
+          done
+          sha256sum --strict --check sha256sums.txt
           if ! draft=$(gh release view "$TAG" --json isDraft --jq .isDraft); then
-            gh release create "$TAG" cupel-*.tar.gz sha256sums.txt --verify-tag --title "cupel $TAG" --generate-notes
+            gh release create "$TAG" cupel-*.tar.gz sha256sums.txt --verify-tag --title "cupel $TAG" --notes-file ../release-notes.md
           elif [[ "$draft" == true ]]; then
             gh release upload "$TAG" cupel-*.tar.gz sha256sums.txt --clobber
-            gh release edit "$TAG" --draft=false
+            gh release edit "$TAG" --notes-file ../release-notes.md --draft=false
+          fi
+
+  sync_metadata:
+    name: Open or update the metadata PR
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      SYNC_BRANCH: automation/published-changelog
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+      - name: Find published releases
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases" > "$RUNNER_TEMP/releases.json"
+      - name: Sync the newest published metadata onto main
+        run: python3 packaging/sync-release-metadata.py < "$RUNNER_TEMP/releases.json"
+      - name: Open or update the metadata PR
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.sync_token || github.token }}
+        run: |
+          if git diff --quiet -- CHANGELOG.md Cargo.toml Cargo.lock; then
+            exit 0
+          fi
+          ref="refs/heads/$SYNC_BRANCH"
+          previous=$(git rev-parse --verify "refs/remotes/origin/$SYNC_BRANCH" 2>/dev/null || true)
+          git add -- CHANGELOG.md Cargo.toml Cargo.lock
+          if [[ -z "$previous" || "$(git rev-parse "$previous^{tree}")" != "$(git write-tree)" ]]; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit -m 'changelog: refresh unreleased'
+            gh auth setup-git
+            git push --force-with-lease="$ref:$previous" origin "HEAD:$ref"
+          fi
+          pr=$(gh pr list --base main --head "$SYNC_BRANCH" --state open --json url --jq '.[0].url // empty')
+          if [[ -z "$pr" ]]; then
+            gh pr create --base main --head "$SYNC_BRANCH" --title 'Sync the published release metadata' \
+              --body 'Copy the published changelog and workspace version to main. Keep unpublished notes and dependency updates.'
+          else
+            printf 'Updated metadata PR: %s\n' "$pr"
           fi
