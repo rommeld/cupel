@@ -179,8 +179,8 @@ async fn revoking_a_grouped_write_approval_prompts_in_an_open_session() {
     let project = root.path().join("project");
     let other_project = root.path().join("other-project");
     DirBuilder::new().mode(0o700).create(&home).unwrap();
-    fs::create_dir(&project).unwrap();
-    fs::create_dir(&other_project).unwrap();
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(&other_project).unwrap();
     let config = "[mcp.servers.tracker]\nurl = 'https://tracker.invalid/mcp'\nauth = 'bearer'\nall_tools = true\n";
     fs::write(home.join("config.toml"), config).unwrap();
     let registry = Registry::load(Some(&home)).unwrap();
