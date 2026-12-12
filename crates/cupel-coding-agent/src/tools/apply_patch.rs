@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 use std::fs::Metadata;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -187,6 +187,17 @@ impl ApplyPatchTool {
         Ok(expected)
     }
 
+    async fn target_lock_key(&self, path: &str) -> Result<PathBuf, ToolError> {
+        let key = queue_key(&resolve_to_root(path, &self.cwd)).await;
+        if key
+            .components()
+            .any(|component| component == Component::ParentDir)
+        {
+            return Err(format!("unresolved parent traversal in {path}: use a path without '..' through missing directories").into());
+        }
+        Ok(key)
+    }
+
     /// Every absolute path the patch writes or removes, deduplicated with
     /// the file queue's identity key and sorted. Two hunks on one file are refused up front, as
     /// in Codex, applying them in sequence would make the second one
@@ -199,7 +210,7 @@ impl ApplyPatchTool {
                 | Hunk::DeleteFile { path }
                 | Hunk::UpdateFile { path, .. } => path,
             };
-            let target = queue_key(&resolve_to_root(source, &self.cwd)).await;
+            let target = self.target_lock_key(source).await?;
             if targets.contains(&target) {
                 return Err(format!("multiple operations target {source}").into());
             }
@@ -209,7 +220,7 @@ impl ApplyPatchTool {
                 ..
             } = hunk
             {
-                let destination_key = queue_key(&resolve_to_root(destination, &self.cwd)).await;
+                let destination_key = self.target_lock_key(destination).await?;
                 if destination_key != target {
                     if targets.contains(&destination_key) {
                         return Err(format!("multiple operations target {destination}").into());

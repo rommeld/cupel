@@ -605,6 +605,7 @@ async fn new_destination_keys_follow_parent_symlinks_before_dot_dot() {
     let tools = bootstrap::coding_tools(&project.0);
     for (destination, alias) in [
         ("actual/destination.txt", "link/../destination.txt"),
+        ("actual/new/destination.txt", "link/../new/destination.txt"),
         ("actual/deep/destination.txt", "link/destination.txt"),
     ] {
         let input = format!(
@@ -631,26 +632,31 @@ async fn new_destination_keys_follow_parent_symlinks_before_dot_dot() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn aliases_with_missing_parents_reject_duplicate_add_and_move_destinations() {
+async fn aliases_with_missing_parents_reject_conflicting_add_and_move_destinations() {
     let project = Project::new("missing-parent-aliases");
     std::fs::create_dir_all(project.0.join("real")).unwrap();
     std::os::unix::fs::symlink("real", project.0.join("alias")).unwrap();
     project.write("source.txt", "old\n");
     let patcher = ApplyPatchTool::new(&project.0);
-    let first = "*** Add File: real/new/deep/f\n+first\n";
-    for second in [
-        "*** Add File: alias/new/deep/f\n+second\n",
-        "*** Update File: source.txt\n*** Move to: alias/new/deep/f\n@@\n-old\n+second\n",
+    let first = "*** Add File: real/new/f\n+first\n";
+    for (alias, expected_error) in [
+        ("alias/new/f", "multiple operations target "),
+        ("alias/new/other/../f", "unresolved parent traversal"),
     ] {
-        for sections in [format!("{first}{second}"), format!("{second}{first}")] {
-            let input = format!("*** Begin Patch\n{sections}*** End Patch");
-            let error = execute(&patcher, json!({"input": input}))
-                .await
-                .unwrap_err()
-                .to_string();
-            assert!(error.starts_with("multiple operations target "), "{error}");
-            assert!(!project.0.join("real/new").exists());
-            assert_eq!(project.read("source.txt"), "old\n");
+        for second in [
+            format!("*** Add File: {alias}\n+second\n"),
+            format!("*** Update File: source.txt\n*** Move to: {alias}\n@@\n-old\n+second\n"),
+        ] {
+            for sections in [format!("{first}{second}"), format!("{second}{first}")] {
+                let input = format!("*** Begin Patch\n{sections}*** End Patch");
+                let error = execute(&patcher, json!({"input": input}))
+                    .await
+                    .expect_err(&sections)
+                    .to_string();
+                assert!(error.contains(expected_error), "{sections}: {error}");
+                assert!(!project.0.join("real/new").exists(), "{sections}");
+                assert_eq!(project.read("source.txt"), "old\n", "{sections}");
+            }
         }
     }
 }
