@@ -31,7 +31,7 @@ use crate::mcp::catalog::{
 };
 use crate::mcp::dispatch::{RunBlocks, Selection as RunSelection, WireValidators};
 use crate::mcp::grants::Store as WriteGrants;
-use crate::mcp::http::{self, Connection, DiscoveredTools, WireTool};
+use crate::mcp::http::{self, Connection, DiscoveredTools, HttpAccess, WireTool};
 use crate::mcp::outcomes::CallOutcomes;
 use crate::mcp::skills::{SkillCatalog, SkillPolicy};
 use crate::mcp::worker::{self, MAX_CODE_BYTES, RunError, VerifiedWorker};
@@ -437,20 +437,16 @@ impl McpSession {
                         } else {
                             None
                         };
-                        let (connection, tools) = Connection::discover_with_access(
-                            client,
-                            endpoint.clone(),
-                            account,
-                            server.all_tools(),
-                        )
-                        .await
-                        .map_err(Unavailable::Connection)?;
-                        if server.auth() == AuthMethod::Broker {
-                            connection
-                                .require_broker()
-                                .map_err(Unavailable::Connection)?;
-                        }
-                        Ok((connection, tools))
+                        let access = if server.auth() == AuthMethod::Broker {
+                            HttpAccess::Broker
+                        } else if server.all_tools() {
+                            HttpAccess::AllTools
+                        } else {
+                            HttpAccess::Limited
+                        };
+                        Connection::discover_with_access(client, endpoint.clone(), account, access)
+                            .await
+                            .map_err(Unavailable::Connection)
                     };
                     let result = match time::timeout_at(deadline, discovery).await {
                         Ok(result) => result,

@@ -83,7 +83,7 @@ pub(super) struct WireTool {
     pub input_schema: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<Value>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Value::is_null")]
     pub annotations: Value,
     #[serde(skip)]
     pub definition: String,
@@ -136,6 +136,13 @@ enum Protocol {
     },
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum HttpAccess {
+    Limited,
+    AllTools,
+    Broker,
+}
+
 pub(super) enum Connection {
     Http(Box<HttpConnection>),
     Stdio {
@@ -148,12 +155,11 @@ pub(super) struct HttpConnection {
     client: Client,
     endpoint: Url,
     account: Option<Account>,
-    all_tools: bool,
+    access: HttpAccess,
     protocol: Protocol,
     next_id: AtomicU32,
     title: Option<String>,
     supports_skills: bool,
-    supports_broker: bool,
 }
 
 impl Connection {
@@ -166,14 +172,6 @@ impl Connection {
 
     pub(super) fn supports_skills(&self) -> bool {
         matches!(self, Self::Http(http) if http.supports_skills)
-    }
-
-    pub(super) fn require_broker(&self) -> Result<(), DiscoveryError> {
-        if matches!(self, Self::Http(http) if http.supports_broker) {
-            Ok(())
-        } else {
-            Err(DiscoveryError::BrokerRequired)
-        }
     }
 
     pub(super) fn account_current(&self) -> bool {
@@ -224,17 +222,17 @@ impl Connection {
         endpoint: Url,
         account: Option<Account>,
     ) -> Result<(Self, DiscoveredTools), DiscoveryError> {
-        Self::discover_with_access(client, endpoint, account, false).await
+        Self::discover_with_access(client, endpoint, account, HttpAccess::Limited).await
     }
 
     pub(super) async fn discover_with_access(
         client: Client,
         endpoint: Url,
         account: Option<Account>,
-        all_tools: bool,
+        access: HttpAccess,
     ) -> Result<(Self, DiscoveredTools), DiscoveryError> {
         let mut connection = HttpConnection::new(client, endpoint, account);
-        connection.all_tools = all_tools;
+        connection.access = access;
         let discovery = connection.open().await?;
         let server_info = match connection.protocol {
             Protocol::Modern => &discovery["_meta"]["io.modelcontextprotocol/serverInfo"],
@@ -244,8 +242,11 @@ impl Connection {
         let Some(capabilities) = discovery.get("capabilities").and_then(Value::as_object) else {
             return Err(DiscoveryError::InvalidReply);
         };
-        connection.supports_broker = matches!(connection.protocol, Protocol::Modern)
+        let supports_broker = matches!(connection.protocol, Protocol::Modern)
             && discovery["capabilities"]["extensions"][BROKER_EXTENSION]["version"] == 1;
+        if matches!(access, HttpAccess::Broker) && !supports_broker {
+            return Err(DiscoveryError::BrokerRequired);
+        }
         connection.supports_skills = matches!(connection.protocol, Protocol::Modern)
             && discovery["capabilities"]["resources"].is_object()
             && discovery["capabilities"]["extensions"]["io.modelcontextprotocol/skills"]
@@ -269,7 +270,14 @@ impl Connection {
         let mut names = BTreeSet::new();
         let mut cursors = BTreeSet::new();
         let mut params = json!({});
-        let direct = !matches!(self, Self::Http(http) if !http.all_tools);
+        let access = match self {
+            Self::Http(http) => http.access,
+            Self::Stdio { .. } => HttpAccess::AllTools,
+        };
+        let direct = matches!(access, HttpAccess::AllTools);
+        let broker = matches!(access, HttpAccess::Broker);
+        // A broker can need more pages to repack a bounded upstream catalog.
+        let page_limit = if broker { MAX_TOOLS } else { MAX_PAGES };
         let mut catalog_bytes = MAX_PAGES * MAX_REPLY_BYTES;
         let mut pages = 0;
         loop {
@@ -281,11 +289,11 @@ impl Connection {
                 }
                 Self::Stdio { transport, .. } => transport.request("tools/list", params).await?,
             };
-            if direct {
-                // A server chooses its page size. Keep the same aggregate data budget
-                // when a trusted registration splits its catalog across more pages.
+            if direct || broker {
+                // Repacking adds broker envelopes and cursors, not tool data.
+                let data = if broker { &result["tools"] } else { &result };
                 catalog_bytes = catalog_bytes
-                    .checked_sub(result.to_string().len())
+                    .checked_sub(data.to_string().len())
                     .ok_or(DiscoveryError::CatalogLimit)?;
             }
             let Ok(page) = serde_json::from_value::<ToolPage>(result) else {
@@ -317,7 +325,7 @@ impl Connection {
             {
                 return Err(DiscoveryError::InvalidReply);
             }
-            if !direct && pages >= MAX_PAGES {
+            if !direct && pages >= page_limit {
                 return Err(DiscoveryError::CatalogLimit);
             }
             params = json!({"cursor": cursor});
@@ -420,12 +428,11 @@ impl HttpConnection {
             client,
             endpoint,
             account,
-            all_tools: false,
+            access: HttpAccess::Limited,
             protocol: Protocol::Modern,
             next_id: AtomicU32::new(1),
             title: None,
             supports_skills: false,
-            supports_broker: false,
         }
     }
 

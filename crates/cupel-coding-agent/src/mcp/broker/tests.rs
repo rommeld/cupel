@@ -14,6 +14,7 @@ use cupel_core::types::ToolResultContent;
 use crate::auth::mcp::Method as CredentialMethod;
 use crate::auth::mcp::{AuthError, Binding, Grant, HttpIssuer, OAuthGrant, Store};
 use crate::mcp::McpSession;
+use crate::mcp::http::HttpAccess;
 use crate::mcp::tests::{ExportDir, FixtureReply, Reply, describe, with_fixture};
 use crate::workspace_execution::WorkspaceExecution;
 
@@ -59,10 +60,10 @@ async fn ordinary_session_submits_writes_only_through_the_broker() {
                 "type":"object", "additionalProperties":false, "required":["team","title"],
                 "properties":{"team":{"const":"test-team"},"title":{"type":"string"}}
             }}}"#).unwrap();
-            let tools = policy.filter(catalog.tools, &BTreeSet::new());
+            let catalog = Catalog::new(policy.filter(catalog.tools, &BTreeSet::new())).unwrap();
             let broker = Arc::new(Broker {
                 connection,
-                tools,
+                catalog,
                 binding_current: Box::new(|| true),
                 policy,
                 mutation: Mutex::new(()),
@@ -107,6 +108,140 @@ async fn ordinary_session_submits_writes_only_through_the_broker() {
             .filter(|request| request.body()["method"] == "tools/call")
             .count(),
         2
+    );
+}
+
+#[tokio::test]
+async fn broker_discovers_authorized_tools_across_reply_sized_pages() {
+    let names: Vec<_> = ['a', 'z']
+        .into_iter()
+        .flat_map(|prefix| (0..8).map(move |index| format!("{prefix}{index}")))
+        .collect();
+    let allow_read = names.iter().cloned().collect();
+    let ((), requests) = with_fixture(
+        &[("upstream", AuthMethod::None)],
+        &[],
+        |request| {
+            let body = request.body();
+            let result = match body["method"].as_str().unwrap() {
+                "server/discover" => {
+                    json!({"supportedVersions": [MODERN_VERSION], "capabilities": {"tools": {}}})
+                }
+                "tools/list" => {
+                    let index: usize = body["params"]["cursor"]
+                        .as_str()
+                        .unwrap_or("0")
+                        .parse()
+                        .unwrap();
+                    let mut page = json!({"tools": [
+                        {"name": format!("z{index}"), "description": "z".repeat(155 * 1024),
+                         "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": true}},
+                        {"name": format!("a{index}"), "description": "a".repeat(95 * 1024),
+                         "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": true}},
+                        {"name": format!("filtered{index}"), "inputSchema": {"type": "object"}},
+                    ]});
+                    if index < 7 {
+                        page["nextCursor"] = json!((index + 1).to_string());
+                    }
+                    page
+                }
+                method => panic!("unexpected method {method}"),
+            };
+            let envelope = json!({"jsonrpc": "2.0", "id": body["id"], "result": result});
+            assert!(envelope.to_string().len() <= http::MAX_REPLY_BYTES);
+            FixtureReply::Send(Reply::json(envelope))
+        },
+        async |registry| {
+            let client = http::client(None).unwrap();
+            let (connection, catalog) = Connection::discover(
+                client.clone(),
+                registry.servers["upstream"].url().unwrap().clone(),
+                None,
+            )
+            .await
+            .unwrap();
+            let policy = WritePolicy::parse(br#"{"allow_write":{}}"#).unwrap();
+            let tools = policy.filter(catalog.tools, &allow_read);
+            assert!(json!(tools).to_string().len() > http::MAX_REPLY_BYTES);
+            let broker = Arc::new(Broker {
+                connection,
+                catalog: Catalog::new(tools).unwrap(),
+                binding_current: Box::new(|| true),
+                policy,
+                mutation: Mutex::new(()),
+            });
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+            let discover = async {
+                let (_, catalog) = Connection::discover_with_access(
+                    client.clone(),
+                    url.parse().unwrap(),
+                    None,
+                    HttpAccess::Broker,
+                )
+                .await
+                .expect("client must discover the paginated broker catalog");
+                let discovered: Vec<_> = catalog.tools.into_iter().map(|tool| tool.name).collect();
+                assert_eq!(discovered, names);
+
+                let list = async |params: Value| {
+                    let bytes = client.post(&url).json(&json!({
+                        "jsonrpc": "2.0", "id": u64::MAX, "method": "tools/list", "params": params,
+                    })).send().await.unwrap().error_for_status().unwrap().bytes().await.unwrap();
+                    assert!(bytes.len() <= http::MAX_REPLY_BYTES);
+                    serde_json::from_slice::<Value>(&bytes).unwrap()
+                };
+                let mut from_pages = Vec::new();
+                let mut params = json!({});
+                let mut pages = 0;
+                loop {
+                    let reply = list(params).await;
+                    let page = &reply["result"];
+                    pages += 1;
+                    assert!(pages <= names.len(), "pagination did not terminate");
+                    from_pages.extend(
+                        page["tools"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|tool| tool["name"].as_str().unwrap().to_owned()),
+                    );
+                    let Some(next) = page.get("nextCursor") else {
+                        break;
+                    };
+                    params = json!({"cursor": next});
+                }
+                assert!(
+                    pages > 8,
+                    "the fixture should exercise repacking beyond the upstream page limit"
+                );
+                assert_eq!(from_pages, names);
+                for cursor in [
+                    json!(""),
+                    json!(1),
+                    json!("0"),
+                    json!("01"),
+                    json!(pages.to_string()),
+                ] {
+                    assert_eq!(
+                        list(json!({"cursor": cursor})).await["error"]["code"],
+                        -32602
+                    );
+                }
+            };
+            tokio::select! {
+                result = time::timeout(Duration::from_secs(5), discover) => result.unwrap(),
+                result = serve(listener, broker) => panic!("broker stopped: {result:?}"),
+            }
+        },
+    )
+    .await;
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|req| req.body()["method"] == "tools/list")
+            .count(),
+        8
     );
 }
 
@@ -241,7 +376,7 @@ async fn broker_rechecks_policy_after_oauth_refresh() {
         let policy = WritePolicy::parse(ISSUE_POLICY).unwrap();
         let broker = Broker {
             connection,
-            tools: policy.filter(catalog.tools, &server.allow_read),
+            catalog: Catalog::new(policy.filter(catalog.tools, &server.allow_read)).unwrap(),
             binding_current: Box::new(move || {
                 read_policy(&snapshot_path).is_ok_and(|bytes| bytes == ISSUE_POLICY)
             }),

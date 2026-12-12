@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Read as _, Write as _};
 use std::net::Ipv4Addr;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,7 +23,9 @@ use tokio::time;
 
 use crate::mcp::account::Account;
 use crate::mcp::dispatch::{WireValidators, validator};
-use crate::mcp::http::{self, BROKER_EXTENSION, Connection, MODERN_VERSION, WireTool};
+use crate::mcp::http::{
+    self, BROKER_EXTENSION, Connection, MAX_REPLY_BYTES, MODERN_VERSION, WireTool,
+};
 use crate::mcp::outcomes::CallOutcomes;
 use crate::mcp::worker::RunError;
 use crate::mcp::{AuthMethod, LoadError, Registry};
@@ -59,6 +62,10 @@ pub enum BrokerError {
     Registry(#[from] LoadError),
     #[error("cannot connect to the upstream MCP endpoint: {0}")]
     Upstream(String),
+    #[error("broker tool {0:?} does not fit within the MCP reply limit")]
+    ToolReplyLimit(String),
+    #[error("cannot serialize the broker tool catalog")]
+    CatalogSerialization(#[source] serde_json::Error),
     #[error("broker I/O failed: {0}")]
     Io(#[from] io::Error),
 }
@@ -102,7 +109,7 @@ pub async fn serve_broker(
     })
     .await
     .map_err(|error| upstream_error(&error))??;
-    let tools = policy.filter(catalog.tools, &upstream.allow_read);
+    let catalog = Catalog::new(policy.filter(catalog.tools, &upstream.allow_read))?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let home = home.to_owned();
     let registration = id.to_owned();
@@ -110,7 +117,7 @@ pub async fn serve_broker(
     let policy_path = policy_path.to_owned();
     let broker = Arc::new(Broker {
         connection,
-        tools,
+        catalog,
         binding_current: Box::new(move || {
             read_policy(&policy_path).is_ok_and(|contents| contents == policy_source)
                 && Registry::load(Some(&home)).is_ok_and(|registry| {
@@ -185,9 +192,76 @@ impl WritePolicy {
     }
 }
 
+struct Catalog {
+    tools: Vec<WireTool>,
+    pages: Vec<Range<usize>>,
+}
+
+impl Catalog {
+    fn new(tools: Vec<WireTool>) -> Result<Self, BrokerError> {
+        // Pages must fit even with the longest request ID and continuation cursor.
+        let capacity = |next| {
+            let envelope = rpc_result(u64::MAX, list_result(&[], next));
+            MAX_REPLY_BYTES - envelope.to_string().len()
+        };
+        let continued = capacity(Some(tools.len()));
+        let last = capacity(None);
+        let mut pages = Vec::new();
+        let mut start = 0;
+        let mut used = 0;
+        for (index, tool) in tools.iter().enumerate() {
+            let size = serde_json::to_vec(tool)
+                .map_err(BrokerError::CatalogSerialization)?
+                .len();
+            let capacity = if index + 1 == tools.len() {
+                last
+            } else {
+                continued
+            };
+            if size > capacity {
+                return Err(BrokerError::ToolReplyLimit(tool.name.clone()));
+            }
+            if index > start && used + 1 + size > capacity {
+                pages.push(start..index);
+                start = index;
+                used = 0;
+            }
+            used += usize::from(index > start) + size;
+        }
+        pages.push(start..tools.len());
+        Ok(Self { tools, pages })
+    }
+
+    fn list(&self, params: &Value) -> Result<Value, CallError> {
+        let invalid = CallError::Rejected(-32602, "invalid catalog cursor");
+        let page = match params.get("cursor") {
+            None => 0,
+            Some(cursor) => {
+                let cursor = cursor.as_str().ok_or(invalid)?;
+                let page: usize = cursor.parse().map_err(|_parse| invalid)?;
+                if page == 0 || page.to_string() != cursor {
+                    return Err(invalid);
+                }
+                page
+            }
+        };
+        let range = self.pages.get(page).ok_or(invalid)?;
+        let next = (page + 1 < self.pages.len()).then_some(page + 1);
+        Ok(list_result(&self.tools[range.clone()], next))
+    }
+}
+
+fn list_result(tools: &[WireTool], next: Option<usize>) -> Value {
+    let mut result = json!({"tools": tools});
+    if let Some(next) = next {
+        result["nextCursor"] = json!(next.to_string());
+    }
+    result
+}
+
 struct Broker {
     connection: Connection,
-    tools: Vec<WireTool>,
+    catalog: Catalog,
     binding_current: Box<dyn Fn() -> bool + Send + Sync>,
     policy: WritePolicy,
     mutation: Mutex<()>,
@@ -211,7 +285,7 @@ impl Broker {
                 "capabilities": {"tools": {}, "extensions": {BROKER_EXTENSION: {"version": 1}}},
                 "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "cupel-broker", "version": env!("CARGO_PKG_VERSION")}},
             })),
-            "tools/list" => Ok(json!({"tools": self.tools})),
+            "tools/list" => self.catalog.list(params),
             "tools/call" => self.call(params).await,
             _ => Err(CallError::Rejected(-32601, "method not found")),
         }
@@ -223,6 +297,7 @@ impl Broker {
         let invalid = CallError::Rejected(-32602, "invalid tool or arguments");
         let name = params["name"].as_str().ok_or(invalid)?;
         let tool = self
+            .catalog
             .tools
             .iter()
             .find(|tool| tool.name == name)
@@ -350,13 +425,17 @@ async fn handle(broker: &Broker, request: Request<Incoming>) -> Response<Full<By
         return respond(StatusCode::BAD_REQUEST, Value::Null);
     }
     let reply = match broker.dispatch(method, &message["params"]).await {
-        Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+        Ok(result) => rpc_result(id, result),
         Err(CallError::Rejected(code, message)) => {
             json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
         }
         Err(CallError::Unknown) => return respond(StatusCode::BAD_GATEWAY, Value::Null),
     };
     respond(StatusCode::OK, reply)
+}
+
+fn rpc_result(id: u64, result: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "result": result})
 }
 
 fn respond(status: StatusCode, body: Value) -> Response<Full<Bytes>> {
