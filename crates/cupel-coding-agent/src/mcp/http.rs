@@ -433,7 +433,12 @@ impl HttpConnection {
         let (id, response) = self.request("server/discover", json!({})).await?;
         let status = response.status();
         if status.is_success() {
-            let discovery = read_reply(response, id).await?;
+            let discovery = match read_reply(response, id).await {
+                Err(DiscoveryError::Rpc(-32601)) if status == StatusCode::OK => {
+                    return self.initialize(LEGACY_VERSIONS[0]).await;
+                }
+                reply => reply?,
+            };
             let supported = discovery["supportedVersions"].as_array();
             if !supported.is_some_and(|versions| versions.iter().any(|v| v == MODERN_VERSION)) {
                 return Err(DiscoveryError::Version);

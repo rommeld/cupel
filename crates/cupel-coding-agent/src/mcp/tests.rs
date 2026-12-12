@@ -1584,55 +1584,129 @@ async fn python_aliases_survive_colliding_tools_and_registrations() {
 
 #[tokio::test]
 async fn legacy_discovery_keeps_session_and_protocol_headers() {
-    let (session, requests) = discover(&[("legacy", AuthMethod::None)], &["legacy"], |request| {
-        let method = request.body["method"].as_str().unwrap();
-        let id = &request.body["id"];
-        let reply = match method {
-            "server/discover" => Reply {
-                status: "400 Bad Request",
-                body: String::new(),
-                ..Reply::json(Value::Null)
-            },
-            "initialize" => Reply {
-                extra_headers: "Mcp-Session-Id: fixture-session\r\n",
-                ..Reply::json(json!({"jsonrpc": "2.0", "id": id, "result": {
-                    "protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
-                }}))
-            },
-            "notifications/initialized" | "tools/list" => {
-                assert_eq!(request.headers["mcp-session-id"], "fixture-session");
-                assert_eq!(request.headers["mcp-protocol-version"], "2025-06-18");
-                if method == "notifications/initialized" {
-                    assert!(request.body.get("id").is_none());
+    for (status, mime) in [
+        ("400 Bad Request", "application/json"),
+        ("404 Not Found", "application/json"),
+        ("200 OK", "application/json"),
+        ("200 OK", "text/event-stream"),
+    ] {
+        let respond = |request: &Request| {
+            let method = request.body["method"].as_str().unwrap();
+            let id = &request.body["id"];
+            let reply = match method {
+                "server/discover" => {
+                    let error = json!({"jsonrpc": "2.0", "id": id, "error": {
+                        "code": -32601, "message": "Method not found",
+                    }});
+                    let body = match (status, mime) {
+                        ("200 OK", "application/json") => error.to_string(),
+                        ("200 OK", "text/event-stream") => format!("data: {error}\r\n\r\n"),
+                        _ => String::new(),
+                    };
                     Reply {
-                        status: "202 Accepted",
-                        body: String::new(),
-                        ..Reply::json(Value::Null)
+                        status,
+                        mime,
+                        body,
+                        extra_headers: "",
                     }
-                } else {
-                    Reply::json(json!({"jsonrpc": "2.0", "id": id, "result": {"tools": [
-                        {"name": "list_issues", "inputSchema": {"type": "object"}},
-                    ]}}))
                 }
-            }
-            method => panic!("unexpected request {method}"),
+                "initialize" => {
+                    assert_eq!(request.body["params"]["protocolVersion"], "2025-11-25");
+                    assert!(!request.headers.contains_key("mcp-session-id"));
+                    Reply {
+                        extra_headers: "Mcp-Session-Id: fixture-session\r\n",
+                        ..Reply::json(json!({"jsonrpc": "2.0", "id": id, "result": {
+                            "protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                        }}))
+                    }
+                }
+                "notifications/initialized" | "tools/list" => {
+                    assert_eq!(request.headers["mcp-session-id"], "fixture-session");
+                    assert_eq!(request.headers["mcp-protocol-version"], "2025-06-18");
+                    if method == "notifications/initialized" {
+                        assert!(request.body.get("id").is_none());
+                        Reply {
+                            status: "202 Accepted",
+                            body: String::new(),
+                            ..Reply::json(Value::Null)
+                        }
+                    } else {
+                        Reply::json(json!({"jsonrpc": "2.0", "id": id, "result": {"tools": [
+                            {"name": "list_issues", "inputSchema": {"type": "object"}},
+                        ]}}))
+                    }
+                }
+                method => panic!("unexpected request {method}"),
+            };
+            FixtureReply::Send(reply)
         };
-        FixtureReply::Send(reply)
-    })
-    .await;
-    let methods: Vec<&str> = requests
-        .iter()
-        .map(|req| req.body["method"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        methods,
-        [
-            "server/discover",
-            "initialize",
-            "notifications/initialized",
-            "tools/list"
-        ]
-    );
-    assert_eq!(session.warnings().count(), 0);
-    assert!(session.has_tools());
+        let (session, requests) =
+            discover(&[("legacy", AuthMethod::None)], &["legacy"], respond).await;
+        let methods: Vec<&str> = requests
+            .iter()
+            .map(|req| req.body["method"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            methods,
+            [
+                "server/discover",
+                "initialize",
+                "notifications/initialized",
+                "tools/list"
+            ],
+            "{status} {mime}"
+        );
+        assert_eq!(session.warnings().count(), 0);
+        assert_eq!(
+            describe(&session, "list_issues").await["tools"][0]["server"],
+            "legacy"
+        );
+    }
+}
+
+#[tokio::test]
+async fn discovery_does_not_initialize_on_other_errors() {
+    for (status, id, code, message, warning) in [
+        (
+            "200 OK",
+            None,
+            -32603,
+            json!("Internal error"),
+            "MCP server rejected the request (JSON-RPC code -32603)",
+        ),
+        (
+            "200 OK",
+            Some(0),
+            -32601,
+            json!("Method not found"),
+            "invalid MCP response",
+        ),
+        ("200 OK", None, -32601, Value::Null, "invalid MCP response"),
+        (
+            "401 Unauthorized",
+            None,
+            -32601,
+            json!("Method not found"),
+            "the MCP endpoint requires sign-in",
+        ),
+    ] {
+        let respond = |request: &Request| {
+            assert_eq!(request.body["method"], "server/discover");
+            let id = id.map_or_else(|| request.body["id"].clone(), |id| json!(id));
+            FixtureReply::Send(Reply {
+                status,
+                ..Reply::json(json!({"jsonrpc": "2.0", "id": id, "error": {
+                    "code": code, "message": message,
+                }}))
+            })
+        };
+        let (session, requests) =
+            discover(&[("legacy", AuthMethod::None)], &["legacy"], respond).await;
+        assert_eq!(requests.len(), 1);
+        assert!(!session.has_tools());
+        assert_eq!(
+            session.warnings().collect::<Vec<_>>(),
+            [format!("MCP server \"legacy\": {warning}")]
+        );
+    }
 }
