@@ -156,12 +156,18 @@ impl<'a> Store<'a> {
             .filter(|grant| grant.project == self.project)
             .collect();
         grants.sort_by(|a, b| a.target().cmp(&b.target()));
+        grants.dedup_by(|a, b| a.target() == b.target());
         Ok(grants)
     }
 
     pub(super) fn revoke(self, grant: &WriteGrant) -> Result<(), WriteGrantError> {
+        if grant.project != self.project {
+            return Ok(());
+        }
         self.edit(|records| {
-            records.retain(|_, current| current.project != self.project || current.id != grant.id);
+            records.retain(|_, current| {
+                current.project != self.project || current.target() != grant.target()
+            });
         })
     }
 }

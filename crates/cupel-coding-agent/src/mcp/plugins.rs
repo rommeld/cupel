@@ -135,10 +135,12 @@ impl Plugins {
         self.config().map(|config| config.project.as_path())
     }
 
+    /// Lists one remembered approval per target in the current project.
     pub fn write_grants(&self) -> Result<Vec<WriteGrant>, WriteGrantError> {
         WriteGrants::for_project(self.config().ok_or(WriteGrantError::Unavailable)?)?.list()
     }
 
+    /// Revokes every saved version of this approval in the current project.
     pub fn revoke_write_grant(&self, grant: &WriteGrant) -> Result<(), WriteGrantError> {
         WriteGrants::for_project(self.config().ok_or(WriteGrantError::Unavailable)?)?.revoke(grant)
     }

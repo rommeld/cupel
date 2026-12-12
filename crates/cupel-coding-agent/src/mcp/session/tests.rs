@@ -1,9 +1,12 @@
 use std::fs::{self, DirBuilder};
 use std::os::unix::fs::DirBuilderExt as _;
+use std::sync::atomic::AtomicUsize;
 
+use crate::auth::mcp::{HttpIssuer, Store};
+use crate::mcp::account;
 use crate::mcp::tests::ExportDir;
 use crate::mcp::{AccountAction, AccountStatus, Plugins, SelectionSource};
-use crate::tools::ask_user::AskUserTool;
+use crate::tools::ask_user::{AskUserTool, QuestionReceiver};
 
 use super::*;
 
@@ -167,4 +170,188 @@ async fn account_actions_are_gated_and_sign_out_invalidates_two_sessions() {
         assert_eq!((row.enabled, row.source), (true, SelectionSource::Global));
     }
     assert_eq!(fs::read_to_string(path).unwrap(), original);
+}
+
+#[tokio::test]
+async fn revoking_a_grouped_write_approval_prompts_in_an_open_session() {
+    let root = ExportDir::new();
+    let home = root.path().join("home");
+    let project = root.path().join("project");
+    let other_project = root.path().join("other-project");
+    DirBuilder::new().mode(0o700).create(&home).unwrap();
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(&other_project).unwrap();
+    let config = "[mcp.servers.tracker]\nurl = 'https://tracker.invalid/mcp'\nauth = 'bearer'\nall_tools = true\n";
+    fs::write(home.join("config.toml"), config).unwrap();
+    let registry = Registry::load(Some(&home)).unwrap();
+    let registration = &registry.servers["tracker"];
+    account::edit(
+        &home,
+        "tracker",
+        registration,
+        AccountAction::SetToken("first-token".into()),
+    )
+    .await
+    .unwrap();
+
+    let revised = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let issuer = HttpIssuer::with_send({
+        let revised = Arc::clone(&revised);
+        let calls = Arc::clone(&calls);
+        move |request| {
+            let body: Value =
+                serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+            let result = match body["method"].as_str().unwrap() {
+                "server/discover" => {
+                    json!({"supportedVersions": [http::MODERN_VERSION], "capabilities": {"tools": {}}})
+                }
+                "tools/list" => {
+                    let description = if revised.load(Ordering::Relaxed) {
+                        "Rename an issue (revised)"
+                    } else {
+                        "Rename an issue"
+                    };
+                    json!({"tools": [
+                        {"name": "issue.rename", "description": description, "inputSchema": {"type": "object"}},
+                        {"name": "issue.archive", "inputSchema": {"type": "object"}},
+                    ]})
+                }
+                "tools/call" => {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    json!({"content": [{"type": "text", "text": "updated"}]})
+                }
+                method => panic!("unexpected MCP method: {method}"),
+            };
+            let reply = json!({"jsonrpc": "2.0", "id": body["id"], "result": result});
+            std::future::ready(Ok(hyper::Response::builder()
+                .header("content-type", "application/json")
+                .body(reply.to_string())
+                .unwrap()
+                .into()))
+        }
+    });
+    let start = async |project: &Path| {
+        let account = Account::connect_with_store(&home, "tracker", registration, || {
+            Store::open_with_http(&home, issuer.clone())
+        })
+        .await
+        .unwrap();
+        let (connection, catalog) = Connection::discover_with_access(
+            http::client(None).unwrap(),
+            registration.url().unwrap().clone(),
+            Some(account),
+            HttpAccess::AllTools,
+        )
+        .await
+        .unwrap();
+        let ready = ReadyServer {
+            connection,
+            catalog: SyncMutex::new(Arc::new(CatalogSnapshot::new(
+                "tracker",
+                catalog,
+                registration,
+            ))),
+            skills: Mutex::default(),
+            skill_warning: None,
+            dispatch: Mutex::default(),
+            registration: registration.clone(),
+            retired: AtomicBool::new(false),
+        };
+        let mut session = McpSession {
+            config: Some(PluginConfig {
+                registry: registry.clone(),
+                project: project.canonicalize().unwrap(),
+                project_settings: None,
+                home: Some(home.clone()),
+                overrides: SessionOverrides::default(),
+            }),
+            servers: BTreeMap::from([(
+                "tracker".into(),
+                Arc::new(ServerState::Ready(Box::new(ready))),
+            )]),
+            workspace: WorkspaceExecution::open(),
+            ..McpSession::default()
+        };
+        let (ask, questions) = AskUserTool::new();
+        session
+            .configure_skills(&mut Vec::new(), Some(ask.sender()))
+            .await;
+        (Plugins::new(session), questions)
+    };
+    let call = async |plugins: &Plugins, name: &str| {
+        plugins
+            .tool()
+            .unwrap()
+            .execute(
+                "write",
+                json!({
+                    "operation": "call", "server": "tracker", "name": name, "arguments": {},
+                }),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+    };
+    let review = async |plugins: &Plugins, questions: &mut QuestionReceiver, name: &str, choice| {
+        let respond = async {
+            let question = questions.recv().await.unwrap();
+            assert_eq!(
+                question.question().options[2].label,
+                "Always allow this tool in this project"
+            );
+            question.answer(Answer::Picked(choice));
+        };
+        time::timeout(Duration::from_secs(5), async {
+            tokio::join!(call(plugins, name), respond).0
+        })
+        .await
+        .expect("write must prompt for approval")
+    };
+
+    let rename = "issue.rename";
+    let archive = "issue.archive";
+    let (first, mut questions) = start(&project).await;
+    review(&first, &mut questions, rename, 2).await.unwrap();
+    first
+        .manage_account(
+            "tracker",
+            AccountAction::SetToken("second-token".into()),
+            |_| panic!("setting a token opened the browser"),
+        )
+        .await
+        .unwrap();
+
+    let (live, mut questions) = start(&project).await;
+    review(&live, &mut questions, rename, 2).await.unwrap();
+    review(&live, &mut questions, archive, 2).await.unwrap();
+    revised.store(true, Ordering::Relaxed);
+    let error = call(&live, rename).await.unwrap_err();
+    assert!(error.to_string().contains("catalog changed"), "{error}");
+    review(&live, &mut questions, rename, 2).await.unwrap();
+
+    let (elsewhere, mut other_questions) = start(&other_project).await;
+    review(&elsewhere, &mut other_questions, rename, 2)
+        .await
+        .unwrap();
+    let grants = live.write_grants().unwrap();
+    let targets: Vec<_> = grants.iter().map(|grant| grant.target().2).collect();
+    assert_eq!(targets, [archive, rename]);
+    live.revoke_write_grant(&grants[1]).unwrap();
+    let remaining = live.write_grants().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].target().2, archive);
+    let before = calls.load(Ordering::Relaxed);
+    assert!(review(&live, &mut questions, rename, 0).await.is_err());
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        before,
+        "a revoked write was sent upstream"
+    );
+    for (plugins, name) in [(&live, archive), (&elsewhere, rename)] {
+        time::timeout(Duration::from_secs(5), call(plugins, name))
+            .await
+            .expect("an unrelated remembered approval was revoked")
+            .unwrap();
+    }
 }

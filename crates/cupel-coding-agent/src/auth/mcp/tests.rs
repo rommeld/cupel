@@ -14,6 +14,20 @@ use super::*;
 #[cfg(test)]
 mod file_process;
 
+impl Store<'_> {
+    pub(crate) fn expire_oauth_grant(&self, registration: &str) {
+        self.edit_record(registration, |record| {
+            let mut record = record.unwrap();
+            let Grant::OAuth(grant) = &mut record.grant else {
+                panic!("expected an OAuth grant");
+            };
+            grant.expires_ms = Some(0);
+            Ok((Some(record), ()))
+        })
+        .unwrap();
+    }
+}
+
 const RESOURCE: &str = "https://mcp.example/api?project_ref=demo&read_only=true";
 const RESOURCE_METADATA: &str = "https://mcp.example/.well-known/oauth-protected-resource/api";
 const ISSUER: &str = "https://issuer.example/tenant";

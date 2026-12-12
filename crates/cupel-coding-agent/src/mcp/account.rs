@@ -52,6 +52,7 @@ struct StoredAccount {
     binding: Binding,
     generation: String,
     oauth: Option<OAuthClient<HttpIssuer>>,
+    http: HttpIssuer,
 }
 
 impl Account {
@@ -60,6 +61,15 @@ impl Account {
         id: &str,
         server: &Server,
     ) -> Result<Self, AccountError> {
+        Self::connect_with_store(home, id, server, || Store::open(home)).await
+    }
+
+    pub(super) async fn connect_with_store<'home>(
+        home: &'home Path,
+        id: &str,
+        server: &Server,
+        open_store: impl FnOnce() -> Result<Store<'home>, AuthError>,
+    ) -> Result<Self, AccountError> {
         let credential = if let Some(name) = server.bearer_token_env_var() {
             let token = std::env::var(name).map_err(|_missing| AccountError::EnvironmentToken)?;
             let (_, header) = Grant::Static { token }
@@ -67,7 +77,7 @@ impl Account {
                 .map_err(|_invalid| AccountError::EnvironmentToken)?;
             Credential::Environment(header)
         } else {
-            let store = Store::open(home)?;
+            let store = open_store()?;
             let binding = binding(&store, id, server)?;
             let generation = store.generation(&binding)?;
             let oauth = if server.auth() == AuthMethod::OAuth {
@@ -79,6 +89,7 @@ impl Account {
                 binding,
                 generation,
                 oauth,
+                http: store.http().clone(),
             }))
         };
         Ok(Self {
@@ -92,7 +103,7 @@ impl Account {
     pub(super) fn current(&self) -> bool {
         match &self.credential {
             Credential::Environment(_) => true,
-            Credential::Stored(account) => Store::open(&self.home)
+            Credential::Stored(account) => Store::open_with_http(&self.home, account.http.clone())
                 .and_then(|store| store.generation(&account.binding))
                 .is_ok_and(|generation| generation == account.generation),
         }
@@ -115,7 +126,7 @@ impl Account {
                 send(request).await
             }
             Credential::Stored(account) => {
-                Store::open(&self.home)?
+                Store::open_with_http(&self.home, account.http.clone())?
                     .dispatch_response(
                         &account.binding,
                         request,

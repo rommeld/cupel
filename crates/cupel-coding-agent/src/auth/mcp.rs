@@ -1,12 +1,14 @@
 use std::fs::{File, TryLockError};
 use std::future::Future;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use futures_util::future::BoxFuture;
 use reqwest::header::{AUTHORIZATION, HeaderName, HeaderValue};
-use reqwest::{Client, Request};
+use reqwest::{Client, Request, Response};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
@@ -133,13 +135,18 @@ pub struct ResourceReply {
 
 impl<'home> Store<'home> {
     pub fn open(home: &'home Path) -> Result<Self, AuthError> {
+        Self::open_with_http(home, HttpIssuer::new()?)
+    }
+
+    pub(crate) fn open_with_http(home: &'home Path, http: HttpIssuer) -> Result<Self, AuthError> {
         let directory = Directory::open(home, Create::IfMissing)?.ok_or(SaveError::NoHome)?;
         directory.require_private_home()?;
         directory.read(ReadMode::Mcp)?;
-        Ok(Self {
-            directory,
-            http: HttpIssuer::new()?,
-        })
+        Ok(Self { directory, http })
+    }
+
+    pub(crate) fn http(&self) -> &HttpIssuer {
+        &self.http
     }
 
     pub async fn discover_oauth(
@@ -323,7 +330,6 @@ impl<'home> Store<'home> {
         };
         let response = self
             .http
-            .0
             .execute(admitted.request)
             .await
             .map_err(|_transport| AuthError::ResponseLost);
@@ -470,32 +476,44 @@ pub trait IssuerTransport {
 
 pub type IssuerReply = ResourceReply;
 
+type HttpSend = dyn Fn(Request) -> BoxFuture<'static, Result<Response, AuthError>> + Send + Sync;
+
 #[derive(Clone)]
-pub struct HttpIssuer(Client);
+pub struct HttpIssuer(Arc<HttpSend>);
 
 impl HttpIssuer {
     fn new() -> Result<Self, AuthError> {
-        Client::builder()
+        let client = Client::builder()
             .https_only(true)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .timeout(Duration::from_secs(15))
             .build()
-            .map(Self)
-            .map_err(|_client| AuthError::IssuerUnavailable)
+            .map_err(|_client| AuthError::IssuerUnavailable)?;
+        Ok(Self::with_send(move |request| {
+            let client = client.clone();
+            async move {
+                client
+                    .execute(request)
+                    .await
+                    .map_err(|_transport| AuthError::IssuerUnavailable)
+            }
+        }))
     }
 
-    async fn execute(&self, request: Request) -> Result<ResourceReply, AuthError> {
-        let response = self
-            .0
-            .execute(request)
-            .await
-            .map_err(|_transport| AuthError::IssuerUnavailable)?;
-        Self::read_response(response).await
+    pub(crate) fn with_send<F>(send: impl Fn(Request) -> F + Send + Sync + 'static) -> Self
+    where
+        F: Future<Output = Result<Response, AuthError>> + Send + 'static,
+    {
+        Self(Arc::new(move |request| Box::pin(send(request))))
     }
 
-    async fn read_response(mut response: reqwest::Response) -> Result<ResourceReply, AuthError> {
+    fn execute(&self, request: Request) -> BoxFuture<'static, Result<Response, AuthError>> {
+        (self.0)(request)
+    }
+
+    async fn read_response(mut response: Response) -> Result<ResourceReply, AuthError> {
         const LIMIT: usize = 256 * 1024;
         let status = response.status();
         let mut body = Vec::new();
@@ -514,7 +532,7 @@ impl HttpIssuer {
 }
 
 impl IssuerTransport for HttpIssuer {
-    fn send(&self, request: Request) -> impl Future<Output = Result<IssuerReply, AuthError>> {
-        self.execute(request)
+    async fn send(&self, request: Request) -> Result<IssuerReply, AuthError> {
+        Self::read_response(self.execute(request).await?).await
     }
 }
