@@ -32,6 +32,8 @@ use crate::mcp::{AuthMethod, LoadError, Registry};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(super) use tests::OAuthUpstream;
 
 const UPSTREAM_BUDGET: Duration = Duration::from_secs(15);
 const BODY_BUDGET: Duration = Duration::from_secs(5);
@@ -332,8 +334,13 @@ impl Broker {
         // The account checks its generation at admission; recheck the broker snapshot there too.
         let result = time::timeout(
             UPSTREAM_BUDGET,
-            self.connection
-                .call_if(name, args.clone(), &outcomes, &self.binding_current),
+            self.connection.call_at_revision(
+                name,
+                args.clone(),
+                catalog.remote_revision.as_deref(),
+                &outcomes,
+                &self.binding_current,
+            ),
         )
         .await
         .map_err(|_expired| CallError::Unknown)?;

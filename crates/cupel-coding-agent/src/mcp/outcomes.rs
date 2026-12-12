@@ -11,6 +11,7 @@ pub(super) const MAX_CALLS: usize = 8;
 #[derive(Debug)]
 enum CallOutcome {
     Completed,
+    NotSent,
     Rejected,
     Failed,
     Unknown,
@@ -20,6 +21,7 @@ impl CallOutcome {
     fn label(&self) -> &'static str {
         match self {
             Self::Completed => "completed",
+            Self::NotSent => "not sent",
             Self::Rejected => "rejected",
             Self::Failed => "failed (server tool error)",
             Self::Unknown => "unknown (dispatched without a confirmed reply)",
@@ -56,6 +58,7 @@ impl CallOutcomes {
             });
         let outcome = match &reply {
             Ok(_) => CallOutcome::Completed,
+            Err(RunError::RequestNotSent) => CallOutcome::NotSent,
             Err(RunError::RemoteRejected(_)) => CallOutcome::Rejected,
             Err(RunError::RemoteTool) => CallOutcome::Failed,
             Err(_) => CallOutcome::Unknown,

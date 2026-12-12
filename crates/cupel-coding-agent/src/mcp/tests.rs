@@ -19,6 +19,7 @@ use crate::mcp::worker::{self, VerifiedWorker};
 use crate::mcp::{AuthMethod, McpSession, Registry, Server, ServerStatus};
 use crate::workspace_execution::WorkspaceExecution;
 
+mod code_mode;
 mod skills;
 mod stdio;
 mod write_grants;
@@ -801,8 +802,18 @@ async fn hosted_python_reads_follow_live_approvals() {
         // Knowing the alias does not let the original session use the one-time approval.
         registry.servers.get_mut("tracker").unwrap().allow_read.extend(["issue".into(), "peek".into()]);
         let (peer, _) = connect(&project, registry, false).await;
-        let peek = describe(&peer, "peek").await;
-        let peek = peek["tools"][0]["python_name"].as_str().unwrap();
+        let configured = describe(&peer, "").await;
+        let entries = configured["tools"].as_array().unwrap();
+        let entry = |name| entries.iter().find(|t| t["name"] == name).unwrap();
+        let granted = entry("issue");
+        assert_eq!(granted["python_name"], issue);
+        assert_eq!(granted["call"], "read");
+        assert_eq!(granted["inputSchema"], json!({"type":"object"}));
+        for name in ["owner", "rename"] {
+            let tool = entry(name);
+            assert!(tool.get("python_name").is_none() && tool.get("revision").is_none());
+        }
+        let peek = entry("peek")["python_name"].as_str().unwrap();
         assert!(run(format!("{peek}({{}})")).await.is_err());
         let peer = Plugins::new(peer);
         let saved = peer.read_grants().unwrap();
@@ -820,6 +831,12 @@ async fn hosted_python_reads_follow_live_approvals() {
         assert_eq!(describe(&session, "issue").await["tools"][0]["call"], "approval");
         assert_eq!(describe(&session, "owner").await["tools"][0]["call"], "read");
         assert_eq!(peer.write_grants().unwrap().len(), 1);
+        let tool = peer.tool().unwrap();
+        let result = tool.execute("configured", json!({
+            "operation":"run", "server":"tracker", "revision":granted["revision"],
+            "code":format!("{issue}({{'id': 25}})['data']['id']"),
+        }), CancellationToken::new(), None).await.unwrap();
+        assert!(matches!(result.content.as_slice(), [ToolResultContent::Text(t)] if t.text == "25"));
         assert_eq!(reopened.parameters()["properties"]["operation"]["enum"], json!(["describe", "call"]));
         assert!(run_reopened().await.is_err());
         assert!(questions.try_recv().is_err());
@@ -851,6 +868,7 @@ async fn hosted_python_reads_follow_live_approvals() {
             ("owner", Some(22)),
             ("issue", Some(24)),
             ("issue", Some(23)),
+            ("issue", Some(25)),
         ]
     );
 }
@@ -1025,6 +1043,8 @@ async fn hosted_direct_calls_use_wire_names_and_review_ungranted_operations() {
         session.configure_skills(&mut Vec::new(), Some(sender)).await;
         let tools = describe(&session, "issue").await;
         assert_eq!(tools["tools"][0]["call"], "read");
+        assert_eq!(session.parameters()["properties"]["operation"]["enum"], json!(["describe", "call"]));
+        assert!(tools["tools"][0].get("revision").is_none());
         let rename = &tools["tools"][1];
         assert_eq!(rename["name"], "issue.rename");
         assert_eq!(rename["inputSchema"]["properties"]["title"]["type"], "string");

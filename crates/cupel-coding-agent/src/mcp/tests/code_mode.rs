@@ -1,0 +1,334 @@
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
+use cupel_agent::types::{AgentTool, ToolError};
+use cupel_core::types::ToolResultContent;
+
+use crate::mcp::http::CATALOG_REVISION_EXTENSION;
+use crate::mcp::tests::{FixtureReply, Reply, Request, describe, with_fixture};
+use crate::mcp::{AuthMethod, McpSession, Registry};
+use crate::workspace_execution::WorkspaceExecution;
+
+async fn start(mut registry: Registry, reads: &[&str]) -> McpSession {
+    registry.servers.get_mut("tracker").unwrap().allow_read =
+        reads.iter().map(|&name| name.to_owned()).collect();
+    let mut session = McpSession::discover(
+        &registry,
+        Path::new("/project"),
+        &BTreeMap::new(),
+        WorkspaceExecution::open(),
+    )
+    .await
+    .unwrap();
+    session
+        .set_worker_path(Some(std::env::var_os("CUPEL_TEST_MONTY").unwrap().into()))
+        .await;
+    session
+}
+
+async fn run(session: &McpSession, tool: &Value, code: String) -> Result<Value, ToolError> {
+    let result = session
+        .execute(
+            "script",
+            json!({
+                "operation":"run", "server":"tracker", "revision":tool["revision"], "code":code,
+            }),
+            CancellationToken::new(),
+            None,
+        )
+        .await?;
+    let [ToolResultContent::Text(text)] = result.content.as_slice() else {
+        panic!("expected a selected JSON value");
+    };
+    Ok(serde_json::from_str(&text.text).unwrap())
+}
+
+fn name(tool: &Value) -> &str {
+    tool["name"].as_str().unwrap()
+}
+
+fn reply(request: &Request, result: Value) -> FixtureReply {
+    FixtureReply::Send(Reply::json(
+        json!({"jsonrpc":"2.0", "id":request.body()["id"], "result":result}),
+    ))
+}
+
+fn tool_calls(requests: &[Request]) -> impl Iterator<Item = &Value> {
+    requests
+        .iter()
+        .map(Request::body)
+        .filter(|body| body["method"] == "tools/call")
+        .map(|body| &body["params"])
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned Monty runtime binary in CUPEL_TEST_MONTY"]
+async fn output_types_work_for_open_and_closed_schemas() {
+    for closed in [false, true] {
+        let mut schema =
+            json!({"type":"object", "required":["n"], "properties":{"n":{"type":"integer"}}});
+        if closed {
+            schema["additionalProperties"] = json!(false);
+        }
+        let ((), requests) = with_fixture(&[("tracker", AuthMethod::None)], &["tracker"], |request| {
+            let body = request.body();
+            let result = match body["method"].as_str().unwrap() {
+                "server/discover" => json!({"supportedVersions":["2026-07-28"], "capabilities":{"tools":{}}}),
+                "tools/list" => json!({"tools":[
+                    {"name":"origin", "annotations":{"readOnlyHint":true}, "inputSchema":{"type":"object"}, "outputSchema":schema},
+                    {"name":"double", "annotations":{"readOnlyHint":true}, "inputSchema":{
+                        "type":"object", "additionalProperties":false, "required":["n"], "properties":{"n":{"type":"integer"}}
+                    }, "outputSchema":schema}
+                ]}),
+                "tools/call" => {
+                    let mut data = match body["params"]["name"].as_str().unwrap() {
+                        "origin" => json!({"n":4}),
+                        "double" => json!({"n":2 * body["params"]["arguments"]["n"].as_i64().unwrap()}),
+                        other => panic!("unexpected call {other}"),
+                    };
+                    if !closed { data["extra"] = json!("kept"); }
+                    json!({"content":[], "structuredContent":data})
+                }
+                method => panic!("unexpected MCP method {method}"),
+            };
+            reply(request, result)
+        }, async |registry| {
+            let session = start(registry, &["origin", "double"]).await;
+            let origin = &describe(&session, "origin").await["tools"][0];
+            let double = &describe(&session, "double").await["tools"][0];
+            let origin_name = name(origin);
+            let double_name = name(double);
+            assert_eq!(run(&session, origin, format!("{origin_name}({{}})['data']['n'] + 1")).await.unwrap(), 5);
+            let select = if closed { "data" } else { "{'n': data['n'], 'extra': data.get('extra')}" };
+            let result = run(&session, origin, format!("n = {origin_name}({{}})['data']['n']\ndata = {double_name}({{'n':n}})['data']\n{select}")).await.unwrap();
+            assert_eq!(result, if closed { json!({"n":8}) } else { json!({"n":8,"extra":"kept"}) });
+        }).await;
+        let calls: Vec<_> = tool_calls(&requests)
+            .map(|p| p["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(calls, ["origin", "origin", "double"]);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned Monty runtime binary in CUPEL_TEST_MONTY"]
+async fn schema_less_data_can_be_narrowed_before_use() {
+    let ((), requests) = with_fixture(&[("tracker", AuthMethod::None)], &["tracker"], |request| {
+        reply(request, match request.body()["method"].as_str().unwrap() {
+            "server/discover" => json!({"supportedVersions":["2026-07-28"], "capabilities":{"tools":{}}}),
+            "tools/list" => json!({"tools":[{"name":"read", "annotations":{"readOnlyHint":true}, "inputSchema":{"type":"object"}}]}),
+            "tools/call" => json!({"content":[], "structuredContent":{"n":6}}),
+            method => panic!("unexpected MCP method {method}"),
+        })
+    }, async |registry| {
+        let session = start(registry, &["read"]).await;
+        let tool = &describe(&session, "read").await["tools"][0];
+        let read = name(tool);
+        let script = format!("data = {read}({{}}).get('data')\nn = data.get('n') if isinstance(data, dict) else None\nn + 1 if isinstance(n, int) else None");
+        assert_eq!(run(&session, tool, script).await.unwrap(), 7);
+    }).await;
+    assert_eq!(tool_calls(&requests).count(), 1);
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned Monty runtime binary in CUPEL_TEST_MONTY"]
+async fn discovery_explains_generic_input_declarations() {
+    let small = json!({"type":"object", "required":["query"], "properties":{
+        "query":{"type":"string", "minLength":1, "enum":["keyword"]},
+        "order":{"type":"string", "enum":["asc", "desc"], "default":"asc"}
+    }});
+    let mut large = small.clone();
+    large["$defs"] =
+        json!({"QueryAlias":{"$ref":"#/$defs/Query"}, "Query":small["properties"]["query"]});
+    large["properties"]["query"] = json!({"$ref":"#/$defs/QueryAlias"});
+    for field in 0..64 {
+        large["properties"][format!("z_optional_{field:02}")] =
+            json!({"type":"string", "description":"x".repeat(64)});
+    }
+    let ((), requests) = with_fixture(&[("tracker", AuthMethod::None)], &["tracker"], |request| {
+        reply(request, match request.body()["method"].as_str().unwrap() {
+            "server/discover" => json!({"supportedVersions":["2026-07-28"], "capabilities":{"tools":{}}}),
+            "tools/list" => json!({"tools":[
+                {"name":"small", "annotations":{"readOnlyHint":true}, "inputSchema":small},
+                {"name":"large", "annotations":{"readOnlyHint":true}, "inputSchema":large},
+            ]}),
+            "tools/call" => json!({"content":[], "structuredContent":request.body()["params"]["arguments"]}),
+            method => panic!("unexpected MCP method {method}"),
+        })
+    }, async |registry| {
+        let session = start(registry, &["small", "large"]).await;
+        for wire in ["small", "large"] {
+            let catalog = describe(&session, wire).await;
+            let tool = &catalog["tools"][0];
+            assert!(catalog["python"].as_str().unwrap().contains("args: dict[str, JsonValue]"));
+            let schema = &tool["inputSchema"];
+            assert_eq!(tool["inputSchemaPartial"].as_bool(), (wire == "large").then_some(true));
+            assert!(schema.to_string().len() <= 2048);
+            assert_eq!(schema["required"], small["required"]);
+            for key in ["query", "order"] {
+                assert_eq!(schema["properties"][key], small["properties"][key]);
+            }
+            let read = name(tool);
+            for invalid in ["{}", "{'query': 'keyword', 'order': 'invalid'}"] {
+                let error = run(&session, tool, format!("{read}({invalid})")).await.unwrap_err();
+                assert!(error.to_string().contains("input schema"), "{error}");
+            }
+            let key = schema["required"][0].as_str().unwrap();
+            let args = json!({ key: schema["properties"][key]["enum"][0], "order": schema["properties"]["order"]["default"] });
+            assert_eq!(run(&session, tool, format!("{read}({args})['data']")).await.unwrap(), args);
+        }
+    }).await;
+    assert_eq!(tool_calls(&requests).count(), 2);
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned Monty runtime binary in CUPEL_TEST_MONTY"]
+async fn conditional_catalog_verifies_every_page_and_guards_dispatch() {
+    let remote = Cell::new("one");
+    let torn = Cell::new(false);
+    let invalid_ack = Cell::new(false);
+    let race = Cell::new(false);
+    let ((), requests) = with_fixture(&[("tracker", AuthMethod::None)], &["tracker"], |request| {
+        let body = request.body();
+        let method = body["method"].as_str().unwrap();
+        let params = &body["params"];
+        let condition = params["_meta"][CATALOG_REVISION_EXTENSION]["ifRevision"].as_str();
+        let result = match method {
+            "server/discover" => json!({"supportedVersions":["2026-07-28"], "capabilities":{
+                "tools":{}, "extensions":{CATALOG_REVISION_EXTENSION:{"version":1}}
+            }}),
+            "tools/list" => {
+                let revision = remote.get();
+                match (params["cursor"].as_str(), condition) {
+                    (None, Some(_)) if invalid_ack.get() => json!({"_meta": {CATALOG_REVISION_EXTENSION: {"revision":"wrong", "unchanged":true}}}),
+                    (None, Some(known)) if known == revision => {
+                        if race.replace(false) { remote.set("three"); }
+                        json!({"_meta": {CATALOG_REVISION_EXTENSION: {"revision":revision, "unchanged":true}}})
+                    }
+                    (None, _) => json!({"nextCursor":"last", "_meta":{CATALOG_REVISION_EXTENSION:{"revision":revision}}, "tools":[
+                        {"name":"first", "annotations":{"readOnlyHint":true}, "inputSchema":{"type":"object"}},
+                    ]}),
+                    (Some("last"), None) => json!({"_meta": {CATALOG_REVISION_EXTENSION: {"revision":if torn.get() {"wrong"} else {revision}}}, "tools":[
+                        {"name":"second", "description":revision, "annotations":{"readOnlyHint":true}, "inputSchema":{"type":"object"}},
+                    ]}),
+                    _ => panic!("unexpected list request: {params}"),
+                }
+            }
+            "tools/call" => {
+                let expected = condition.expect("call must carry the verified remote revision");
+                if expected != remote.get() {
+                    return FixtureReply::Send(Reply::json(json!({"jsonrpc":"2.0", "id":body["id"],
+                        "error":{"code":-32074, "message":"catalog revision changed"}})));
+                }
+                json!({"content":[], "structuredContent":remote.get()})
+            }
+            _ => panic!("unexpected MCP method {method}"),
+        };
+        reply(request, result)
+    }, async |registry| {
+        let session = start(registry, &["second"]).await;
+        let old = &describe(&session, "second").await["tools"][0];
+        let code = format!("{}({{}})['data']", name(old));
+        assert_eq!(run(&session, old, code.clone()).await.unwrap(), "one");
+
+        invalid_ack.set(true);
+        assert!(run(&session, old, code.clone()).await.unwrap_err().to_string().contains("could not verify"));
+        invalid_ack.set(false);
+        remote.set("two");
+        torn.set(true);
+        assert!(run(&session, old, code.clone()).await.unwrap_err().to_string().contains("could not verify"));
+        assert_eq!(describe(&session, "second").await["tools"][0]["revision"], old["revision"]);
+        torn.set(false);
+        assert!(run(&session, old, code.clone()).await.unwrap_err().to_string().contains("catalog changed"));
+        let next = &describe(&session, "second").await["tools"][0];
+        assert_eq!(next["description"], "two");
+        assert_ne!(next["revision"], old["revision"]);
+        assert_eq!(run(&session, next, code.clone()).await.unwrap(), "two");
+        race.set(true);
+        let error = run(&session, next, code).await.unwrap_err().to_string();
+        assert!(error.contains("#1 rejected") && error.contains("no calls were replayed"), "{error}");
+    }).await;
+    let calls: Vec<_> = tool_calls(&requests)
+        .map(|p| {
+            p["_meta"][CATALOG_REVISION_EXTENSION]["ifRevision"]
+                .as_str()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(calls, ["one", "two", "two"]);
+    let lists: Vec<_> = requests
+        .iter()
+        .map(Request::body)
+        .filter(|b| b["method"] == "tools/list")
+        .map(|b| {
+            (
+                b["params"]["cursor"].as_str(),
+                b["params"]["_meta"][CATALOG_REVISION_EXTENSION]["ifRevision"].as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        lists,
+        [
+            (None, None),
+            (Some("last"), None),
+            (None, Some("one")),
+            (None, Some("one")),
+            (None, Some("one")),
+            (Some("last"), None),
+            (None, Some("one")),
+            (Some("last"), None),
+            (None, Some("two")),
+            (None, Some("two")),
+        ]
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned Monty runtime binary in CUPEL_TEST_MONTY"]
+async fn script_diagnostics_preserve_call_counts_without_revealing_data() {
+    let ((), requests) = with_fixture(&[("tracker", AuthMethod::None)], &["tracker"], |request| {
+        reply(request, match request.body()["method"].as_str().unwrap() {
+            "server/discover" => json!({"supportedVersions":["2026-07-28"], "capabilities":{"tools":{}}}),
+            "tools/list" => json!({"tools":[{"name":"read", "annotations":{"readOnlyHint":true}, "inputSchema":{"type":"object"}, "outputSchema":{"type":"string"}}]}),
+            "tools/call" => json!({"content":[], "structuredContent":"wire-secret"}),
+            method => panic!("unexpected MCP method {method}"),
+        })
+    }, async |registry| {
+        let session = start(registry, &["read"]).await;
+        let tool = &describe(&session, "read").await["tools"][0];
+        let read = name(tool);
+        let padding = "\n".repeat(10);
+        for (code, diagnostic) in [
+            ("if 'script-secret'\n    pass".into(), "syntax error at line 1"),
+            (format!("{padding}if 'script-secret'\n    pass"), "syntax error at line 11"),
+            (format!("{padding}'script-secret' + 1"), "type check failed at line 11"),
+            (format!("value = {read}({{}})['data']\nprint('stdout-secret')\nraise ValueError(value)"), "runtime error"),
+        ] {
+            let error = run(&session, tool, code).await.unwrap_err().to_string();
+            assert!(error.contains(diagnostic), "{error}");
+            assert!(!error.contains("-secret"), "{error}");
+        }
+        let repeat = |count| format!("for i in range({count}):\n    {read}({{'i': i, 'token': 'argument-secret'}})\n{count}");
+        assert_eq!(run(&session, tool, repeat(8)).await.unwrap(), 8);
+        let error = run(&session, tool, repeat(9)).await.unwrap_err().to_string();
+        assert!(error.contains("host call limit"), "{error}");
+        assert_eq!(error.matches(" completed").count(), 8, "{error}");
+        assert!(error.ends_with("no calls were replayed"), "{error}");
+        assert!(!error.contains("-secret"), "{error}");
+    }).await;
+    let indexes: Vec<_> = tool_calls(&requests)
+        .map(|p| p["arguments"]["i"].as_u64())
+        .collect();
+    assert_eq!(
+        indexes,
+        std::iter::once(None)
+            .chain((0..8).map(Some))
+            .chain((0..8).map(Some))
+            .collect::<Vec<_>>()
+    );
+}
