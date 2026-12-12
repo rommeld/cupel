@@ -1,13 +1,20 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::fs::{self, DirBuilder};
+use std::os::unix::fs::DirBuilderExt as _;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+use tokio::sync::Barrier;
 use tokio_util::sync::CancellationToken;
 
 use cupel_agent::types::AgentTool as _;
 use cupel_core::types::ToolResultContent;
 
+use crate::auth::mcp::Method as CredentialMethod;
+use crate::auth::mcp::{AuthError, Binding, Grant, HttpIssuer, OAuthGrant, Store};
 use crate::mcp::McpSession;
-use crate::mcp::tests::{FixtureReply, Reply, describe, with_fixture};
+use crate::mcp::tests::{ExportDir, FixtureReply, Reply, describe, with_fixture};
 use crate::workspace_execution::WorkspaceExecution;
 
 use super::*;
@@ -101,4 +108,168 @@ async fn ordinary_session_submits_writes_only_through_the_broker() {
             .count(),
         2
     );
+}
+
+const UPSTREAM: &str = "https://tracker.example/mcp";
+const ISSUER: &str = "https://issuer.example/";
+const ISSUE_POLICY: &[u8] = br#"{"allow_write":{"create_issue":{
+    "type":"object", "additionalProperties":false
+}}}"#;
+
+struct OAuthUpstream {
+    home: PathBuf,
+    refresh: Barrier,
+    lists: AtomicUsize,
+    calls: AtomicUsize,
+}
+
+impl OAuthUpstream {
+    async fn respond(
+        self: Arc<Self>,
+        request: reqwest::Request,
+    ) -> Result<reqwest::Response, AuthError> {
+        let body = match request.url().as_str() {
+            "https://tracker.example/.well-known/oauth-protected-resource/mcp" => {
+                json!({"resource": UPSTREAM, "authorization_servers": [ISSUER]})
+            }
+            "https://issuer.example/.well-known/oauth-authorization-server" => json!({
+                "issuer": ISSUER,
+                "authorization_endpoint": "https://issuer.example/authorize",
+                "token_endpoint": "https://issuer.example/token",
+                "code_challenge_methods_supported": ["S256"],
+            }),
+            "https://issuer.example/token" => {
+                self.refresh.wait().await;
+                self.refresh.wait().await;
+                json!({"access_token": "refreshed", "token_type": "Bearer"})
+            }
+            UPSTREAM => {
+                let body: Value =
+                    serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+                let result = match body["method"].as_str().unwrap() {
+                    "server/discover" => {
+                        json!({"supportedVersions": [MODERN_VERSION], "capabilities": {"tools": {}}})
+                    }
+                    "tools/list" => {
+                        if self.lists.fetch_add(1, Ordering::Relaxed) == 1 {
+                            // Expire the grant only after the verification request was admitted.
+                            Store::open(&self.home)
+                                .unwrap()
+                                .expire_oauth_grant("tracker");
+                        }
+                        json!({"tools": [{"name": "create_issue", "inputSchema": {"type": "object"}}]})
+                    }
+                    "tools/call" => {
+                        self.calls.fetch_add(1, Ordering::Relaxed);
+                        assert_eq!(request.headers()["authorization"], "Bearer refreshed");
+                        assert_eq!(body["params"]["name"], "create_issue");
+                        json!({"content": [{"type": "text", "text": "created"}]})
+                    }
+                    method => panic!("unexpected MCP method: {method}"),
+                };
+                json!({"jsonrpc": "2.0", "id": body["id"], "result": result})
+            }
+            url => panic!("unexpected upstream request: {url}"),
+        };
+        Ok(Response::builder()
+            .header(CONTENT_TYPE, "application/json")
+            .body(body.to_string())
+            .unwrap()
+            .into())
+    }
+}
+
+#[tokio::test]
+async fn broker_rechecks_policy_after_oauth_refresh() {
+    for change_policy in [false, true] {
+        let root = ExportDir::new();
+        let home = root.path().join("home");
+        DirBuilder::new().mode(0o700).create(&home).unwrap();
+        fs::write(
+            home.join("config.toml"),
+            format!("[mcp.servers.tracker]\nurl = \"{UPSTREAM}\"\nauth = \"oauth\"\n"),
+        )
+        .unwrap();
+        let registry = Registry::load(Some(&home)).unwrap();
+        let server = &registry.servers["tracker"];
+        let upstream = Arc::new(OAuthUpstream {
+            home: home.clone(),
+            refresh: Barrier::new(2),
+            lists: AtomicUsize::new(0),
+            calls: AtomicUsize::new(0),
+        });
+        let responder = Arc::clone(&upstream);
+        let store = Store::open_with_http(
+            &home,
+            HttpIssuer::with_send(move |request| Arc::clone(&responder).respond(request)),
+        )
+        .unwrap();
+        store
+            .install(
+                Binding {
+                    registration: "tracker".into(),
+                    endpoint: UPSTREAM.into(),
+                    profile: "default".into(),
+                    method: CredentialMethod::OAuth {
+                        issuer: ISSUER.into(),
+                        client_id: "fixture".into(),
+                    },
+                },
+                Grant::OAuth(OAuthGrant {
+                    access: "initial".into(),
+                    refresh: Some("fixture-refresh".into()),
+                    expires_ms: None,
+                    scopes: BTreeSet::new(),
+                    client_secret: None,
+                }),
+            )
+            .unwrap();
+        let account = Account::connect_with_store(&home, "tracker", server, || Ok(store))
+            .await
+            .unwrap();
+        let (connection, catalog) = Connection::discover(
+            http::client(None).unwrap(),
+            server.url().unwrap().clone(),
+            Some(account),
+        )
+        .await
+        .unwrap();
+
+        let policy_path = root.path().join("policy.json");
+        fs::write(&policy_path, ISSUE_POLICY).unwrap();
+        let snapshot_path = policy_path.clone();
+        let policy = WritePolicy::parse(ISSUE_POLICY).unwrap();
+        let broker = Broker {
+            connection,
+            tools: policy.filter(catalog.tools, &server.allow_read),
+            binding_current: Box::new(move || {
+                read_policy(&snapshot_path).is_ok_and(|bytes| bytes == ISSUE_POLICY)
+            }),
+            policy,
+            mutation: Mutex::new(()),
+        };
+        let params = json!({"name": "create_issue", "arguments": {}});
+        let change = async {
+            upstream.refresh.wait().await;
+            if change_policy {
+                fs::write(&policy_path, br#"{"allow_write":{}}"#).unwrap();
+            }
+            upstream.refresh.wait().await;
+        };
+        let (result, ()) = time::timeout(Duration::from_secs(5), async {
+            tokio::join!(broker.dispatch("tools/call", &params), change)
+        })
+        .await
+        .expect("broker did not complete the paused refresh");
+        assert_eq!(
+            upstream.calls.load(Ordering::Relaxed),
+            usize::from(!change_policy),
+            "upstream calls with change_policy={change_policy}"
+        );
+        if change_policy {
+            assert!(matches!(result, Err(CallError::Rejected(-32001, _))));
+        } else {
+            assert_eq!(result.ok().unwrap()["content"][0]["text"], "created");
+        }
+    }
 }

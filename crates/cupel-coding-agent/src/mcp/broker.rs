@@ -252,14 +252,19 @@ impl Broker {
             return Err(changed);
         }
         let outcomes = CallOutcomes::default();
+        // The account checks its generation at admission; recheck the broker snapshot there too.
         let result = time::timeout(
             UPSTREAM_BUDGET,
-            self.connection.call(name, args.clone(), &outcomes),
+            self.connection
+                .call_if(name, args.clone(), &outcomes, &self.binding_current),
         )
         .await
         .map_err(|_expired| CallError::Unknown)?;
         let reply = match result {
             Ok(reply) => reply,
+            Err(RunError::RequestNotSent) => {
+                return Err(CallError::Rejected(-32001, "upstream request was not sent"));
+            }
             Err(RunError::RemoteRejected(code)) => {
                 return Err(CallError::Rejected(code, "upstream rejected the request"));
             }
