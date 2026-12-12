@@ -44,7 +44,16 @@ so you only need the provider's endpoint and your account.
 
 For an existing registration, set `all_tools = true` in its `[mcp.servers.<id>]` table in
 the home `config.toml` and run `/hot-reload`. By default the TUI asks before every hosted
-call in this mode. To permit a verified read without a prompt, list its exact tool name in
+call in this mode. **Cancel** is the default choice.
+
+If the server marks a tool as read-only and Cupel can validate its schemas, the final
+review page offers **Allow for this session**. The agent can then call that tool with
+different arguments without asking again. The approval applies only to direct calls
+on the same registration, endpoint, and account. A new or resumed session, a reconnect,
+or a catalog change requires fresh approval. Cupel doesn't save this choice or change
+`allow_read`.
+
+To permit a verified read without a prompt, list its exact tool name in
 `allow_read`. The server must also declare it read-only. Plain mode and ACP can use these
 reads. Hosted tools requiring a confirmation are available in the TUI.
 

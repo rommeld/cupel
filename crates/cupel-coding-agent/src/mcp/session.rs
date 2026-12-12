@@ -39,7 +39,7 @@ use crate::mcp::{
     AuthMethod, ConfigError, LoadError, PluginConfig, Registry, Selection, Server, Transport,
 };
 use crate::skills::Skill;
-use crate::tools::ask_user::{Answer, PendingQuestion};
+use crate::tools::ask_user::{Answer, McpReview, PendingQuestion};
 use crate::workspace_execution::WorkspaceExecution;
 
 mod skill_read;
@@ -816,7 +816,10 @@ impl McpSession {
             DirectCall::Unavailable
         } else if server.registration.stdio().is_some() {
             DirectCall::Local
-        } else if tool.validators().is_some() && allow_read.contains(&tool.wire().name) {
+        } else if tool.validators().is_some()
+            && (allow_read.contains(&tool.wire().name)
+                || (tool.session_read_approved() && self.skills.approval_channel().is_ok()))
+        {
             DirectCall::Read
         } else if self.skills.approval_channel().is_ok() {
             DirectCall::Approval
@@ -886,24 +889,25 @@ impl McpSession {
         server: &ReadyServer,
         name: &str,
         args: &Value,
-        remember: bool,
+        scope: McpReview,
         cancel: &CancellationToken,
-    ) -> Result<MutationApproval, RunError> {
+    ) -> Result<CallApproval, RunError> {
         let approval = self
             .skills
             .approval_channel()
             .map_err(|_error| RunError::Denied)?;
         let endpoint = server.connection.endpoint().ok_or(RunError::Denied)?;
         let project = self.config.as_ref().map(|config| config.project.as_path());
-        let review = mutation_review(id, endpoint, name, args, project, remember);
-        let (pending, answer) = PendingQuestion::mutation(review, remember);
+        let review = call_review(id, endpoint, name, args, project, scope);
+        let (pending, answer) = PendingQuestion::mcp(review, scope);
         approval.send(pending).map_err(|_closed| RunError::Denied)?;
         tokio::select! {
             biased;
             () = cancel.cancelled() => Err(RunError::Cancelled),
             answer = answer => match answer {
-                Ok(Answer::Picked(1)) => Ok(MutationApproval::Once),
-                Ok(Answer::Picked(2)) if remember => Ok(MutationApproval::Save),
+                Ok(Answer::Picked(1)) => Ok(CallApproval::Once),
+                Ok(Answer::Picked(2)) if scope == McpReview::SessionRead => Ok(CallApproval::SessionRead),
+                Ok(Answer::Picked(2)) if scope == McpReview::ProjectWrite => Ok(CallApproval::SaveWrite),
                 _ => Err(RunError::Denied),
             },
         }
@@ -962,35 +966,44 @@ impl McpSession {
             }
             _ => return Err(RunError::Denied),
         };
-        // Direct calls use the MCP server's native validation. Existing read grants and
+        // One-time direct calls retain native server validation. Reusable reads and
         // legacy mutations also enforce Cupel's offline validators.
         let mutation_validators = match mode {
             CallMode::Mutate => Some(WireValidators::new(tool.wire())?),
             CallMode::Direct => None,
         };
-        let validators = if required_read {
-            tool.validators()
-        } else {
-            mutation_validators.as_ref()
-        };
-        if let Some(validators) = validators {
+        if let Some(validators) = &mutation_validators {
             validators.arguments(&args)?;
         }
-        let tool = tool.wire();
         let grant = review
-            .then(|| self.write_grant_scope(id, server, tool))
+            .then(|| self.write_grant_scope(id, server, tool.wire()))
             .flatten()
             .and_then(|(store, key)| {
                 let saved = store.current(&key).ok()?;
                 Some((store, key, saved))
             });
         let approval = if let Some((_, _, Some(saved))) = &grant {
-            MutationApproval::Remembered(saved.clone())
+            CallApproval::RememberedWrite(saved.clone())
         } else if review {
-            self.review_call(id, server, &tool.name, &args, grant.is_some(), cancel)
+            let scope = if tool.validators().is_some() {
+                McpReview::SessionRead
+            } else if grant.is_some() {
+                McpReview::ProjectWrite
+            } else {
+                McpReview::OnceOnly
+            };
+            self.review_call(id, server, &tool.wire().name, &args, scope, cancel)
                 .await?
         } else {
-            MutationApproval::Once
+            CallApproval::Once
+        };
+        let read = required_read || matches!(approval, CallApproval::SessionRead);
+        let validators = if read {
+            let validators = tool.validators().ok_or(RunError::Denied)?;
+            validators.arguments(&args)?;
+            Some(validators)
+        } else {
+            mutation_validators.as_ref()
         };
         let _dispatch = tokio::select! {
             biased;
@@ -1000,9 +1013,18 @@ impl McpSession {
         if !Arc::ptr_eq(&server.snapshot()?, &snapshot) {
             return Err(RunError::StaleCatalog);
         }
-        let read = [tool.name.as_str()];
-        let required = if required_read { read.as_slice() } else { &[] };
-        self.check_current_grants(id, server, required)?;
+        let check_access = |require_read: bool| {
+            if !require_read {
+                return self.check_current_grants(id, server, &[]);
+            }
+            let live = self.live_registry();
+            let allowed = live.allow_read(id, server).ok_or(RunError::Denied)?;
+            if self.direct_call(server, tool, allowed) != DirectCall::Read {
+                return Err(RunError::Denied);
+            }
+            Ok(())
+        };
+        check_access(required_read)?;
         if self.skills.policy().active() {
             return Err(RunError::Denied);
         }
@@ -1011,26 +1033,37 @@ impl McpSession {
             () = cancel.cancelled() => return Err(RunError::Cancelled),
             result = Self::verify_catalog(id, server, &snapshot) => result?,
         }
-        self.check_current_grants(id, server, required)?;
+        check_access(required_read)?;
         if cancel.is_cancelled() || self.skills.policy().active() {
             return Err(RunError::Denied);
         }
+        let wire = tool.wire();
         let grant = match approval {
-            MutationApproval::Once => None,
-            MutationApproval::Save => {
+            CallApproval::Once => None,
+            CallApproval::SessionRead => {
+                self.skills
+                    .approval_channel()
+                    .map_err(|_closed| RunError::Denied)?;
+                tool.approve_session_read();
+                None
+            }
+            CallApproval::SaveWrite => {
                 let (store, key, _) = grant.ok_or(RunError::Denied)?;
                 let endpoint = server.connection.endpoint().ok_or(RunError::Denied)?;
                 let saved = store
-                    .save(&key, id, endpoint.as_str(), &tool.name)
+                    .save(&key, id, endpoint.as_str(), &wire.name)
                     .map_err(RunError::SaveWriteApproval)?;
                 Some((store, key, saved))
             }
-            MutationApproval::Remembered(saved) => {
+            CallApproval::RememberedWrite(saved) => {
                 let (store, key, _) = grant.ok_or(RunError::Denied)?;
                 Some((store, key, saved))
             }
         };
         let permits = || {
+            if read {
+                return !cancel.is_cancelled() && check_access(true).is_ok();
+            }
             grant.as_ref().is_none_or(|(store, key, saved)| {
                 !cancel.is_cancelled()
                     && !self.skills.policy().active()
@@ -1041,7 +1074,7 @@ impl McpSession {
                         .is_ok_and(|current| current.as_ref() == Some(saved))
             })
         };
-        if !permits() {
+        if grant.is_some() && !permits() {
             return Err(RunError::WriteApprovalChanged);
         }
         let budget = if server.registration.auth() == AuthMethod::Broker {
@@ -1052,10 +1085,9 @@ impl McpSession {
         let reply = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(RunError::Cancelled),
-            result = time::timeout(budget, server.connection.call_if(&tool.name, args, outcomes, permits)) => result.map_err(|_expired| RunError::RemoteReply)?,
+            result = time::timeout(budget, server.connection.call_if(&wire.name, args, outcomes, permits)) => result.map_err(|_expired| RunError::RemoteReply)?,
         };
-        self.check_current_grants(id, server, required)
-            .map_err(|_denied| RunError::ResultWithheld)?;
+        check_access(read).map_err(|_denied| RunError::ResultWithheld)?;
         let mut reply = reply?;
         if let Some(validators) = validators {
             validators.output(&reply)?;
@@ -1100,19 +1132,20 @@ impl McpSession {
     }
 }
 
-enum MutationApproval {
+enum CallApproval {
     Once,
-    Save,
-    Remembered(String),
+    SessionRead,
+    SaveWrite,
+    RememberedWrite(String),
 }
 
-fn mutation_review(
+fn call_review(
     id: &str,
     endpoint: &reqwest::Url,
     name: &str,
     args: &Value,
     project: Option<&Path>,
-    remember: bool,
+    scope: McpReview,
 ) -> String {
     let mut target = format!(
         "Registration: {}\nEndpoint: {endpoint}\nTool: {}\n",
@@ -1122,8 +1155,10 @@ fn mutation_review(
     if let Some(project) = project {
         let _ = writeln!(target, "Project: {}", json!(project.to_string_lossy()));
     }
-    if remember {
-        target.push_str("Always allow covers future calls to this tool with different arguments until you revoke it in /plugin.\n");
+    match scope {
+        McpReview::SessionRead => target.push_str("The server marks this tool as read-only. Allow for this session lets the agent call this tool again with different arguments without asking.\n"),
+        McpReview::ProjectWrite => target.push_str("Always allow covers future calls to this tool with different arguments until you revoke it in /plugin.\n"),
+        McpReview::OnceOnly => {}
     }
     let _ = write!(target, "Arguments:\n{args}");
     let mut text = String::with_capacity(target.len());

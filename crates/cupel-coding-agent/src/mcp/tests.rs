@@ -830,7 +830,7 @@ async fn hosted_direct_calls_use_wire_names_and_review_ungranted_operations() {
             "tools/list" => json!({"tools": [
                 {"name":"issue.read","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},
                 {"name":"issue.rename","inputSchema":{"type":"object","properties":{"title":{"type":"string"}}}},
-                {"name":"issue.unverified","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}
+                {"name":"issue.unverified","inputSchema":{"type":"object","$ref":"https://example.com/schema"},"annotations":{"readOnlyHint":true}}
             ]}),
             "tools/call" => json!({"content": [], "structuredContent": request.body["params"]["name"]}),
             method => panic!("unexpected MCP method {method}"),
@@ -861,6 +861,7 @@ async fn hosted_direct_calls_use_wire_names_and_review_ungranted_operations() {
             let submit = session.execute("review", call(name), CancellationToken::new(), None);
             let review = async {
                 let question = questions.recv().await.unwrap();
+                assert_eq!(question.question().options.len(), 2, "{name} is one-time only");
                 let text = &question.question().question;
                 assert!(text.contains(name) && text.contains(&arguments.to_string()), "{text}");
                 question.answer(answer);
@@ -881,6 +882,86 @@ async fn hosted_direct_calls_use_wire_names_and_review_ungranted_operations() {
             (&json!("issue.rename"), &arguments)
         ]
     );
+}
+
+#[tokio::test]
+async fn hosted_read_approval_covers_only_one_tool_in_one_session() {
+    use std::cell::Cell;
+
+    use crate::tools::ask_user::{Answer, AskUserTool};
+
+    let title = Cell::new("Read issue");
+    let ((), requests) = with_fixture(
+        &[("tracker", AuthMethod::None)],
+        &["tracker"],
+        |request| {
+            let result = match request.body["method"].as_str().unwrap() {
+                "server/discover" => json!({"supportedVersions":["2026-07-28"],"capabilities":{"tools":{}}}),
+                "tools/list" => json!({"tools":[
+                    {"name":"issue","title":title.get(),"annotations":{"readOnlyHint":true},
+                     "inputSchema":{"type":"object","properties":{"id":{"type":"integer"}}}},
+                    {"name":"owner","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object"}}
+                ]}),
+                "tools/call" => json!({"content":[]}),
+                method => panic!("unexpected method {method}"),
+            };
+            FixtureReply::Send(Reply::json(json!({"jsonrpc":"2.0","id":request.body["id"],"result":result})))
+        },
+        async |mut registry| {
+            registry.servers.get_mut("tracker").unwrap().all_tools = true;
+            let (ask, mut questions) = AskUserTool::new();
+            let start = async || {
+                let mut session = McpSession::discover(
+                    &registry, Path::new("/project"), &BTreeMap::new(), WorkspaceExecution::open(),
+                ).await.unwrap();
+                session.configure_skills(&mut Vec::new(), Some(ask.sender())).await;
+                session
+            };
+            let mut call = async |session: &McpSession, name: &str, id: Value, choice: Option<usize>| {
+                let args = json!({"operation":"call","server":"tracker","name":name,"arguments":{"id":id}});
+                let submit = session.execute("read", args, CancellationToken::new(), None);
+                tokio::pin!(submit);
+                tokio::select! {
+                    result = &mut submit => {
+                        assert!(choice.is_none(), "missing review for {name} {id}");
+                        result
+                    }
+                    Some(pending) = questions.recv() => {
+                        let choice = choice.expect("unexpected repeat review");
+                        let question = pending.question();
+                        assert_eq!(question.recommended(), 0);
+                        let labels: Vec<_> = question.options.iter().map(|o| o.label.as_str()).collect();
+                        assert_eq!(labels, ["Cancel", "Send this operation once", "Allow for this session"]);
+                        assert!(question.question.contains("different arguments"));
+                        pending.answer(Answer::Picked(choice));
+                        submit.await
+                    }
+                }
+            };
+            let session = start().await;
+            for id in 1..=7 {
+                call(&session, "issue", json!(id), (id == 1).then_some(2)).await.unwrap();
+            }
+            assert_eq!(describe(&session, "issue").await["tools"][0]["call"], "read");
+            assert!(call(&session, "issue", json!("invalid"), None).await.is_err());
+            assert!(call(&session, "owner", json!(8), Some(0)).await.is_err());
+
+            let fresh = start().await;
+            call(&fresh, "issue", json!(9), Some(1)).await.unwrap();
+            assert!(call(&fresh, "issue", json!(10), Some(0)).await.is_err());
+
+            title.set("Updated definition");
+            let error = call(&session, "issue", json!(11), None).await.unwrap_err();
+            assert!(error.to_string().contains("catalog changed"));
+            assert!(call(&session, "issue", json!(12), Some(0)).await.is_err());
+        },
+    ).await;
+    let sent: Vec<_> = requests
+        .iter()
+        .filter(|r| r.body["method"] == "tools/call")
+        .map(|r| r.body["params"]["arguments"]["id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(sent, [1, 2, 3, 4, 5, 6, 7, 9]);
 }
 
 #[tokio::test]
@@ -926,7 +1007,7 @@ async fn mutations_require_an_exact_host_approval_and_dispatch_once() {
                 let approved = answer == Answer::Picked(1);
                 let review = async {
                     let question = rx.recv().await.unwrap();
-                    assert!(question.is_mutation_approval());
+                    assert_eq!(question.mcp_review(), Some(crate::tools::ask_user::McpReview::OnceOnly));
                     assert_eq!(question.question().recommended(), 0);
                     let text = &question.question().question;
                     assert!(text.contains("Registration: \"tracker\"") && text.contains("Tool: \"rename\""), "{text}");

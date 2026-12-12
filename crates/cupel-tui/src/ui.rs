@@ -5,6 +5,7 @@
 //! So there is no "update the widget" anywhere, there is only state (in `App`) and
 //! this projection of it.
 
+use cupel_coding_agent::tools::ask_user::McpReview;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
@@ -46,13 +47,13 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &Theme) {
             .saturating_add(input_lines + 2)
             .saturating_add(4),
     );
-    let mutation = app
+    let mcp_review = app
         .question
         .as_ref()
-        .is_some_and(|open| open.pending.is_mutation_approval());
-    let question_gap = u16::from(!mutation && app.question.is_some() && available >= 9);
+        .and_then(|open| open.pending.mcp_review());
+    let question_gap = u16::from(mcp_review.is_none() && app.question.is_some() && available >= 9);
     let question_budget = (area.height / 2).min(available.saturating_sub(2 * question_gap));
-    let question = if mutation {
+    let question = if mcp_review.is_some() {
         None
     } else {
         question_pane(
@@ -119,8 +120,8 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &Theme) {
             area,
         );
     }
-    if mutation {
-        render_mutation(frame, app, area, theme);
+    if let Some(scope) = mcp_review {
+        render_call_review(frame, app, area, theme, scope);
     }
 }
 
@@ -385,7 +386,13 @@ fn question_pane(app: &App, area: Rect, theme: &Theme) -> Option<QuestionPane> {
     })
 }
 
-fn render_mutation(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &Theme) {
+fn render_call_review(
+    frame: &mut Frame<'_>,
+    app: &mut App,
+    area: Rect,
+    theme: &Theme,
+    scope: McpReview,
+) {
     let Some(open) = &mut app.question else {
         return;
     };
@@ -400,7 +407,9 @@ fn render_mutation(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &The
     let area = area.centered(Constraint::Length(width), Constraint::Length(height));
     let framed = width >= 11 && height >= 5;
     let mut block = if framed {
-        Block::bordered().title(if width >= 27 {
+        Block::bordered().title(if width >= 21 && scope == McpReview::SessionRead {
+            " Review MCP read "
+        } else if width >= 27 {
             " Review one MCP mutation "
         } else {
             " Review "
@@ -431,7 +440,7 @@ fn render_mutation(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &The
         .flat_map(|line| transcript::wrap_line(line, usize::from(viewport.width.max(1))))
         .map(Line::from)
         .collect();
-    let review = &mut open.mutation_review;
+    let review = &mut open.call_review;
     if review.viewport != viewport {
         review.viewport = viewport;
         review.offset = 0;
@@ -468,11 +477,13 @@ fn render_mutation(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &The
         .map(|(index, option)| {
             let selected = index == open.selected;
             let prefix = if selected { "› " } else { "  " };
-            let label = match (index, controls.width) {
-                (1, 0..26) => "Approve",
-                (2, 0..15) => "Remember",
-                (2, 15..30) => "Always allow",
-                (2, 30..40) => "Always allow in this project",
+            let label = match (index, scope, controls.width) {
+                (1, _, 0..26) => "Approve",
+                (2, McpReview::SessionRead, 0..14) => "Session",
+                (2, McpReview::SessionRead, 14..24) => "This session",
+                (2, McpReview::ProjectWrite, 0..15) => "Remember",
+                (2, McpReview::ProjectWrite, 15..30) => "Always allow",
+                (2, McpReview::ProjectWrite, 30..40) => "Always allow in this project",
                 _ => &option.label,
             };
             let mut style = if selected {
@@ -7537,7 +7548,7 @@ pub(crate) mod tests {
         }
         review.push_str("END OF REVIEW");
 
-        let (pending, mut answer) = PendingQuestion::mutation(review.clone(), true);
+        let (pending, mut answer) = PendingQuestion::mcp(review.clone(), McpReview::ProjectWrite);
         app.on_question(Some(pending));
         press(&mut app, KeyCode::Down);
         let screen = draw(&mut app, 20, 8);
@@ -7550,7 +7561,7 @@ pub(crate) mod tests {
         press(&mut app, KeyCode::Enter);
         assert_eq!(answer.try_recv(), Err(TryRecvError::Closed));
 
-        let (pending, mut answer) = PendingQuestion::mutation(review.clone(), false);
+        let (pending, mut answer) = PendingQuestion::mcp(review.clone(), McpReview::OnceOnly);
         app.on_question(Some(pending));
         let screen = draw(&mut app, 80, 24);
         let top = screen.lines().find(|line| line.contains('┌')).unwrap();
@@ -7590,7 +7601,7 @@ pub(crate) mod tests {
         press(&mut app, KeyCode::Esc);
         assert_eq!(answer.try_recv(), Err(TryRecvError::Closed));
 
-        let (pending, mut answer) = PendingQuestion::mutation(review, true);
+        let (pending, mut answer) = PendingQuestion::mcp(review, McpReview::ProjectWrite);
         app.on_question(Some(pending));
         let screen = draw(&mut app, 20, 8);
         assert!(screen.contains("› Cancel"), "{screen}");
@@ -7601,25 +7612,30 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn remembering_mutation_approval_still_requires_the_final_page() {
+    fn reusable_mcp_approval_requires_the_final_page() {
         use tokio::sync::oneshot::error::TryRecvError;
 
-        let mut app = test_app();
-        let (pending, mut answer) = PendingQuestion::mutation("Start\nEnd of review".into(), true);
-        app.on_question(Some(pending));
-        press(&mut app, KeyCode::Down);
-        press(&mut app, KeyCode::Down);
-        let screen = draw(&mut app, 20, 8);
-        assert!(screen.contains("› Always allow"), "{screen}");
-        assert!(!screen.contains("End of review"), "{screen}");
-        press(&mut app, KeyCode::Enter);
-        assert_eq!(answer.try_recv(), Err(TryRecvError::Empty));
+        for (scope, label) in [
+            (McpReview::ProjectWrite, "› Always allow"),
+            (McpReview::SessionRead, "› This session"),
+        ] {
+            let mut app = test_app();
+            let (pending, mut answer) = PendingQuestion::mcp("Start\nEnd of review".into(), scope);
+            app.on_question(Some(pending));
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Down);
+            let screen = draw(&mut app, 20, 8);
+            assert!(screen.contains(label), "{screen}");
+            assert!(!screen.contains("End of review"), "{screen}");
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(answer.try_recv(), Err(TryRecvError::Empty));
 
-        press(&mut app, KeyCode::PageDown);
-        let screen = draw(&mut app, 20, 8);
-        assert!(screen.contains("End of review"), "{screen}");
-        press(&mut app, KeyCode::Enter);
-        assert_eq!(answer.try_recv(), Ok(Answer::Picked(2)));
+            press(&mut app, KeyCode::PageDown);
+            let screen = draw(&mut app, 20, 8);
+            assert!(screen.contains("End of review"), "{screen}");
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(answer.try_recv(), Ok(Answer::Picked(2)));
+        }
     }
 
     #[test]

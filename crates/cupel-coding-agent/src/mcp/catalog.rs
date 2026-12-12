@@ -1,4 +1,5 @@
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -23,6 +24,9 @@ pub(super) struct CatalogTool {
     name: String,
     declaration: String,
     validators: Option<WireValidators>,
+    // A snapshot belongs to one session connection (registration, endpoint and account).
+    // Replacing the catalog or reconnecting creates fresh tools without approvals.
+    session_read: AtomicBool,
 }
 
 impl CatalogTool {
@@ -40,6 +44,14 @@ impl CatalogTool {
 
     pub(super) fn validators(&self) -> Option<&WireValidators> {
         self.validators.as_ref()
+    }
+
+    pub(super) fn approve_session_read(&self) {
+        self.session_read.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn session_read_approved(&self) -> bool {
+        self.session_read.load(Ordering::Relaxed)
     }
 
     pub(super) fn new(wire: WireTool, id: &str, server: &Server) -> Self {
@@ -63,6 +75,7 @@ impl CatalogTool {
             name,
             declaration,
             validators,
+            session_read: AtomicBool::new(false),
         }
     }
 }
