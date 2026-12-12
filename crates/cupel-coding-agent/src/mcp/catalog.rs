@@ -1,18 +1,21 @@
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use crate::mcp::Server;
 use crate::mcp::dispatch::WireValidators;
-use crate::mcp::http::WireTool;
+use crate::mcp::http::{MAX_REPLY_BYTES, WireTool};
 
 pub(crate) const MAX_QUERY_BYTES: usize = 256;
 const MAX_MATCHES: usize = 6;
 const MAX_PYTHON_BYTES: usize = 12 * 1024;
 const MAX_DECLARATION_BYTES: usize = 4 * 1024;
+const MAX_INPUT_SCHEMA_HINT_BYTES: usize = 2 * 1024;
+const MAX_HINT_FIELDS: usize = 64;
 const MAX_TYPE_DEPTH: usize = 6;
 const MAX_TYPE_NODES: usize = 48;
 pub(super) const PYTHON_HEADER: &str = "from typing import NotRequired, TypedDict, TypeAlias, Union\n\n\
@@ -129,8 +132,10 @@ struct Match<'tool> {
     python_name: Option<&'tool str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     call: Option<DirectCall>,
-    #[serde(rename = "inputSchema", skip_serializing_if = "Option::is_none")]
-    input_schema: Option<&'tool Value>,
+    #[serde(rename = "inputSchema")]
+    input_schema: Cow<'tool, Value>,
+    #[serde(rename = "inputSchemaPartial", skip_serializing_if = "Option::is_none")]
+    input_schema_partial: Option<bool>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
@@ -170,6 +175,7 @@ pub(super) fn describe<'tool>(
         next_offset: None,
     };
     let mut skipped = 0;
+    let mut schema_bytes = 0;
     for (server, tool, access) in tools {
         let description = bounded_label(tool.wire.description.as_deref().unwrap_or_default(), 256);
         let haystack =
@@ -182,7 +188,16 @@ pub(super) fn describe<'tool>(
             continue;
         }
         let python = access.call.is_none() || access.revision.is_some();
+        let schema = &tool.wire.input_schema;
+        let (input_schema, input_schema_partial) =
+            if access.call.is_some() || fits_input_hint(schema) {
+                (Cow::Borrowed(schema), None)
+            } else {
+                (Cow::Owned(input_hint(schema)), Some(true))
+            };
+        schema_bytes += input_schema.to_string().len();
         if result.tools.len() == MAX_MATCHES
+            || (!result.tools.is_empty() && schema_bytes > MAX_REPLY_BYTES)
             || (python
                 && result.python.len() + tool.declaration.len() + PYTHON_HEADER.len()
                     > MAX_PYTHON_BYTES)
@@ -209,10 +224,90 @@ pub(super) fn describe<'tool>(
             revision: access.revision,
             python_name: access.call.and(access.revision).map(|_| tool.alias()),
             call: access.call,
-            input_schema: access.call.map(|_| &tool.wire.input_schema),
+            input_schema,
+            input_schema_partial,
         });
     }
     result
+}
+
+fn fits_input_hint(value: &Value) -> bool {
+    value.to_string().len() <= MAX_INPUT_SCHEMA_HINT_BYTES
+}
+
+fn input_hint(schema: &Value) -> Value {
+    let mut hint = json!({"type":"object", "required":[], "properties":{}});
+    let required = schema["required"].as_array();
+    if let Some(keys) = required {
+        let names = keys.iter().filter_map(Value::as_str).take(MAX_HINT_FIELDS);
+        for key in names {
+            if let Some(keys) = hint["required"].as_array_mut() {
+                keys.push(json!(key));
+            }
+            if !fits_input_hint(&hint) {
+                if let Some(keys) = hint["required"].as_array_mut() {
+                    keys.pop();
+                }
+                break;
+            }
+        }
+    }
+    let Some(properties) = schema["properties"].as_object() else {
+        return hint;
+    };
+    let required = required.into_iter().flatten().filter_map(Value::as_str);
+    let fields = required
+        .chain(properties.keys().map(String::as_str))
+        .take(MAX_HINT_FIELDS);
+    for key in fields {
+        let Some(field) = properties.get(key) else {
+            continue;
+        };
+        if hint["properties"].get(key).is_some() {
+            continue;
+        }
+        hint["properties"][key] = json!({});
+        if !fits_input_hint(&hint) {
+            if let Some(fields) = hint["properties"].as_object_mut() {
+                fields.remove(key);
+            }
+            continue;
+        }
+        for constraint in [
+            "type",
+            "enum",
+            "const",
+            "default",
+            "minimum",
+            "maximum",
+            "exclusiveMinimum",
+            "exclusiveMaximum",
+            "multipleOf",
+            "minLength",
+            "maxLength",
+            "pattern",
+            "format",
+            "minItems",
+            "maxItems",
+            "uniqueItems",
+            "items",
+            "required",
+            "properties",
+            "additionalProperties",
+        ] {
+            if let Some(value) = field.get(constraint)
+                && fits_input_hint(value)
+            {
+                hint["properties"][key][constraint] = value.clone();
+                if !fits_input_hint(&hint)
+                    && let Some(field) = hint["properties"][key].as_object_mut()
+                {
+                    field.remove(constraint);
+                }
+            }
+        }
+    }
+    hint
 }
 
 fn bounded_label(text: &str, limit: usize) -> String {
@@ -227,8 +322,10 @@ fn declaration(name: &str, tool: &WireTool) -> String {
         prefix: format!("Mcp_{name}"),
         definitions: String::new(),
         remaining: MAX_TYPE_NODES,
+        allow_open_objects: false,
     };
     let args = types.schema_type(&tool.input_schema, &tool.input_schema, 0);
+    types.allow_open_objects = true;
     let data = tool.output_schema.as_ref().map_or_else(
         || "JsonValue".to_owned(),
         |schema| types.schema_type(schema, schema, 0),
@@ -253,6 +350,7 @@ struct PythonTypes {
     prefix: String,
     definitions: String,
     remaining: usize,
+    allow_open_objects: bool,
 }
 
 impl PythonTypes {
@@ -304,12 +402,13 @@ impl PythonTypes {
     }
 
     fn object_type(&mut self, schema: &Value, root: &Value, depth: usize) -> String {
-        if schema["additionalProperties"] != false
-            || schema.get("patternProperties").is_some_and(|patterns| {
-                patterns
-                    .as_object()
-                    .is_none_or(|entries| !entries.is_empty())
-            })
+        if !self.allow_open_objects
+            && (schema["additionalProperties"] != false
+                || schema.get("patternProperties").is_some_and(|patterns| {
+                    patterns
+                        .as_object()
+                        .is_none_or(|entries| !entries.is_empty())
+                }))
         {
             return "dict[str, JsonValue]".to_owned();
         }

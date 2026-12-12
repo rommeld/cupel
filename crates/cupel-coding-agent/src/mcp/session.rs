@@ -101,6 +101,7 @@ struct CatalogSnapshot {
     tools: Vec<CatalogTool>,
     invalid_count: usize,
     revision: Option<String>,
+    remote_revision: Option<String>,
 }
 
 struct ReadPermissions<'a> {
@@ -137,6 +138,7 @@ impl CatalogSnapshot {
             tools,
             invalid_count: catalog.invalid_count,
             revision: getrandom::u64().ok().map(|nonce| format!("{nonce:016x}")),
+            remote_revision: catalog.remote_revision,
         }
     }
 
@@ -146,6 +148,7 @@ impl CatalogSnapshot {
 
     fn agrees_with(&self, catalog: &DiscoveredTools) -> bool {
         self.invalid_count == catalog.invalid_count
+            && self.remote_revision == catalog.remote_revision
             && self.tools.iter().map(CatalogTool::wire).eq(&catalog.tools)
     }
 }
@@ -847,9 +850,13 @@ impl McpSession {
         self.check_current_grants(id, server, required)?;
         let reply = server
             .connection
-            .call_if(&tool.wire().name, args, outcomes, || {
-                self.check_current_grants(id, server, required).is_ok()
-            })
+            .call_at_revision(
+                &tool.wire().name,
+                args,
+                pinned.remote_revision.as_deref(),
+                outcomes,
+                || self.check_current_grants(id, server, required).is_ok(),
+            )
             .await;
         self.check_current_grants(id, server, required)
             .map_err(|_denied| RunError::ResultWithheld)?;
@@ -868,10 +875,15 @@ impl McpSession {
         } else {
             ATTEMPT_BUDGET
         };
-        let Ok(Ok(current)) = time::timeout(budget, server.connection.list_tools()).await else {
+        let list = server
+            .connection
+            .list_tools_if_changed(pinned.remote_revision.as_deref());
+        let Ok(Ok(current)) = time::timeout(budget, list).await else {
             return Err(RunError::CatalogUnverified);
         };
-        if !pinned.agrees_with(&current) {
+        if let Some(current) = current
+            && !pinned.agrees_with(&current)
+        {
             let replacement = Arc::new(CatalogSnapshot::new(id, current, &server.registration));
             let Ok(mut catalog) = server.catalog.lock() else {
                 return Err(RunError::CatalogUnverified);
@@ -1194,7 +1206,7 @@ impl McpSession {
         let reply = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(RunError::Cancelled),
-            result = time::timeout(budget, server.connection.call_if(&wire.name, args, outcomes, permits)) => result.map_err(|_expired| RunError::RemoteReply)?,
+            result = time::timeout(budget, server.connection.call_at_revision(&wire.name, args, snapshot.remote_revision.as_deref(), outcomes, permits)) => result.map_err(|_expired| RunError::RemoteReply)?,
         };
         check_access(read).map_err(|_denied| RunError::ResultWithheld)?;
         let mut reply = reply?;

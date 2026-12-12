@@ -22,6 +22,7 @@ use crate::mcp::worker::RunError;
 
 pub(super) const MODERN_VERSION: &str = "2026-07-28";
 pub(super) const BROKER_EXTENSION: &str = "com.cupel/approval-broker";
+pub(super) const CATALOG_REVISION_EXTENSION: &str = "com.cupel/catalog-revision";
 pub(super) const LEGACY_VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
 pub(super) const MAX_REPLY_BYTES: usize = 256 * 1024;
 const MAX_PAGES: usize = 8;
@@ -119,6 +120,7 @@ fn is_schema_object(schema: &Value) -> bool {
 pub(super) struct DiscoveredTools {
     pub tools: Vec<WireTool>,
     pub invalid_count: usize,
+    pub remote_revision: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -160,6 +162,7 @@ pub(super) struct HttpConnection {
     next_id: AtomicU32,
     title: Option<String>,
     supports_skills: bool,
+    supports_catalog_revision: bool,
 }
 
 impl Connection {
@@ -245,6 +248,8 @@ impl Connection {
         if matches!(access, HttpAccess::Broker) && !supports_broker {
             return Err(DiscoveryError::BrokerRequired);
         }
+        connection.supports_catalog_revision = matches!(connection.protocol, Protocol::Modern)
+            && discovery["capabilities"]["extensions"][CATALOG_REVISION_EXTENSION]["version"] == 1;
         connection.supports_skills = matches!(connection.protocol, Protocol::Modern)
             && discovery["capabilities"]["resources"].is_object()
             && discovery["capabilities"]["extensions"]["io.modelcontextprotocol/skills"]
@@ -264,10 +269,24 @@ impl Connection {
     }
 
     pub(super) async fn list_tools(&self) -> Result<DiscoveredTools, DiscoveryError> {
+        self.list_tools_if_changed(None)
+            .await?
+            .ok_or(DiscoveryError::InvalidReply)
+    }
+
+    /// `None` confirms that the remote revision still covers the entire pinned catalog.
+    pub(super) async fn list_tools_if_changed(
+        &self,
+        known: Option<&str>,
+    ) -> Result<Option<DiscoveredTools>, DiscoveryError> {
         let mut catalog = DiscoveredTools::default();
         let mut names = BTreeSet::new();
         let mut cursors = BTreeSet::new();
         let mut params = json!({});
+        let versioned = matches!(self, Self::Http(http) if http.supports_catalog_revision);
+        if versioned && let Some(known) = known {
+            params["_meta"][CATALOG_REVISION_EXTENSION] = json!({"ifRevision":known});
+        }
         let access = match self {
             Self::Http(http) => http.access,
             Self::Stdio { .. } => HttpAccess::AllTools,
@@ -287,6 +306,35 @@ impl Connection {
                 }
                 Self::Stdio { transport, .. } => transport.request("tools/list", params).await?,
             };
+            if versioned {
+                let metadata = &result["_meta"][CATALOG_REVISION_EXTENSION];
+                let revision = metadata["revision"]
+                    .as_str()
+                    .filter(|revision| {
+                        !revision.is_empty()
+                            && revision.len() <= 128
+                            && revision.bytes().all(|byte| byte.is_ascii_graphic())
+                    })
+                    .ok_or(DiscoveryError::InvalidReply)?;
+                match metadata.get("unchanged").and_then(Value::as_bool) {
+                    Some(true)
+                        if pages == 1
+                            && known == Some(revision)
+                            && result.get("tools").is_none()
+                            && result.get("nextCursor").is_none() =>
+                    {
+                        return Ok(None);
+                    }
+                    Some(false) => {}
+                    None if metadata.get("unchanged").is_none() => {}
+                    _ => return Err(DiscoveryError::InvalidReply),
+                }
+                match catalog.remote_revision.as_deref() {
+                    None => catalog.remote_revision = Some(revision.to_owned()),
+                    Some(initial) if initial == revision => {}
+                    Some(_) => return Err(DiscoveryError::InvalidReply),
+                }
+            }
             if direct || broker {
                 // Repacking adds broker envelopes and cursors, not tool data.
                 let data = if broker { &result["tools"] } else { &result };
@@ -315,7 +363,7 @@ impl Connection {
                 catalog
                     .tools
                     .sort_by(|left, right| left.name.cmp(&right.name));
-                return Ok(catalog);
+                return Ok(Some(catalog));
             };
             if cursor.is_empty()
                 || cursor.len() > MAX_CURSOR_BYTES
@@ -374,7 +422,19 @@ impl Connection {
         outcomes: &CallOutcomes,
         permits: impl Fn() -> bool,
     ) -> Result<Value, RunError> {
-        let params = json!({"name": name, "arguments": args});
+        self.call_at_revision(name, args, None, outcomes, permits)
+            .await
+    }
+
+    pub(super) async fn call_at_revision(
+        &self,
+        name: &str,
+        args: Value,
+        revision: Option<&str>,
+        outcomes: &CallOutcomes,
+        permits: impl Fn() -> bool,
+    ) -> Result<Value, RunError> {
+        let mut params = json!({"name": name, "arguments": args});
         let http = match self {
             Self::Http(http) => http,
             Self::Stdio { transport, .. } => {
@@ -394,6 +454,9 @@ impl Connection {
                     .await;
             }
         };
+        if let Some(revision) = revision {
+            params["_meta"][CATALOG_REVISION_EXTENSION] = json!({"ifRevision":revision});
+        }
         let id = http.next_id.fetch_add(1, Ordering::Relaxed);
         let request = http
             .prepare_post("tools/call", Some(id), params)
@@ -432,6 +495,7 @@ impl HttpConnection {
             next_id: AtomicU32::new(1),
             title: None,
             supports_skills: false,
+            supports_catalog_revision: false,
         }
     }
 
@@ -578,7 +642,11 @@ impl HttpConnection {
             .header(ACCEPT, "application/json, text/event-stream");
         match &self.protocol {
             Protocol::Modern => {
+                let catalog_revision = params["_meta"][CATALOG_REVISION_EXTENSION].take();
                 params["_meta"] = request_metadata();
+                if !catalog_revision.is_null() {
+                    params["_meta"][CATALOG_REVISION_EXTENSION] = catalog_revision;
+                }
                 request = request
                     .header(PROTOCOL_VERSION, MODERN_VERSION)
                     .header("mcp-method", method);

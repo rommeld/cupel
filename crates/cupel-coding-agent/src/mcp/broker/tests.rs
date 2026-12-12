@@ -13,9 +13,9 @@ use cupel_core::types::ToolResultContent;
 
 use crate::auth::mcp::Method as CredentialMethod;
 use crate::auth::mcp::{AuthError, Binding, Grant, HttpIssuer, OAuthGrant, Store};
-use crate::mcp::McpSession;
-use crate::mcp::http::HttpAccess;
+use crate::mcp::http::{DiscoveredTools, HttpAccess};
 use crate::mcp::tests::{ExportDir, FixtureReply, Reply, describe, with_fixture};
+use crate::mcp::{McpSession, Server};
 use crate::workspace_execution::WorkspaceExecution;
 
 use super::*;
@@ -309,27 +309,93 @@ fn catalog_checks_the_exact_serialized_page_boundary() {
     }
 }
 
-const UPSTREAM: &str = "https://tracker.example/mcp";
 const ISSUER: &str = "https://issuer.example/";
 const ISSUE_POLICY: &[u8] = br#"{"allow_write":{"create_issue":{
     "type":"object", "additionalProperties":false
 }}}"#;
 
-struct OAuthUpstream {
+pub(in crate::mcp) struct OAuthUpstream {
     home: PathBuf,
     refresh: Barrier,
     lists: AtomicUsize,
     calls: AtomicUsize,
+    tool: &'static str,
+    read_only: bool,
 }
 
 impl OAuthUpstream {
+    pub(in crate::mcp) const ENDPOINT: &str = "https://tracker.example/mcp";
+
+    pub(in crate::mcp) fn new(home: PathBuf, tool: &'static str, read_only: bool) -> Arc<Self> {
+        Arc::new(Self {
+            home,
+            tool,
+            read_only,
+            refresh: Barrier::new(2),
+            lists: AtomicUsize::new(0),
+            calls: AtomicUsize::new(0),
+        })
+    }
+
+    pub(in crate::mcp) async fn connect(
+        self: &Arc<Self>,
+        server: &Server,
+    ) -> (Connection, DiscoveredTools) {
+        let responder = Arc::clone(self);
+        let store = Store::open_with_http(
+            &self.home,
+            HttpIssuer::with_send(move |request| Arc::clone(&responder).respond(request)),
+        )
+        .unwrap();
+        store
+            .install(
+                Binding {
+                    registration: "tracker".into(),
+                    endpoint: Self::ENDPOINT.into(),
+                    profile: "default".into(),
+                    method: CredentialMethod::OAuth {
+                        issuer: ISSUER.into(),
+                        client_id: "fixture".into(),
+                    },
+                },
+                Grant::OAuth(OAuthGrant {
+                    access: "initial".into(),
+                    refresh: Some("fixture-refresh".into()),
+                    expires_ms: None,
+                    scopes: BTreeSet::new(),
+                    client_secret: None,
+                }),
+            )
+            .unwrap();
+        let account = Account::connect_with_store(&self.home, "tracker", server, || Ok(store))
+            .await
+            .unwrap();
+        Connection::discover(
+            http::client(None).unwrap(),
+            server.url().unwrap().clone(),
+            Some(account),
+        )
+        .await
+        .unwrap()
+    }
+
+    pub(in crate::mcp) async fn during_refresh(&self, action: impl FnOnce()) {
+        self.refresh.wait().await;
+        action();
+        self.refresh.wait().await;
+    }
+
+    pub(in crate::mcp) fn calls(&self) -> usize {
+        self.calls.load(Ordering::Relaxed)
+    }
+
     async fn respond(
         self: Arc<Self>,
         request: reqwest::Request,
     ) -> Result<reqwest::Response, AuthError> {
         let body = match request.url().as_str() {
             "https://tracker.example/.well-known/oauth-protected-resource/mcp" => {
-                json!({"resource": UPSTREAM, "authorization_servers": [ISSUER]})
+                json!({"resource": Self::ENDPOINT, "authorization_servers": [ISSUER]})
             }
             "https://issuer.example/.well-known/oauth-authorization-server" => json!({
                 "issuer": ISSUER,
@@ -342,7 +408,7 @@ impl OAuthUpstream {
                 self.refresh.wait().await;
                 json!({"access_token": "refreshed", "token_type": "Bearer"})
             }
-            UPSTREAM => {
+            Self::ENDPOINT => {
                 let body: Value =
                     serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
                 let result = match body["method"].as_str().unwrap() {
@@ -356,13 +422,13 @@ impl OAuthUpstream {
                                 .unwrap()
                                 .expire_oauth_grant("tracker");
                         }
-                        json!({"tools": [{"name": "create_issue", "inputSchema": {"type": "object"}}]})
+                        json!({"tools": [{"name": self.tool, "annotations": {"readOnlyHint": self.read_only}, "inputSchema": {"type": "object"}}]})
                     }
                     "tools/call" => {
                         self.calls.fetch_add(1, Ordering::Relaxed);
                         assert_eq!(request.headers()["authorization"], "Bearer refreshed");
-                        assert_eq!(body["params"]["name"], "create_issue");
-                        json!({"content": [{"type": "text", "text": "created"}]})
+                        assert_eq!(body["params"]["name"], self.tool);
+                        json!({"content": [{"type": "text", "text": if self.read_only { "private fixture result" } else { "created" }}]})
                     }
                     method => panic!("unexpected MCP method: {method}"),
                 };
@@ -386,53 +452,16 @@ async fn broker_rechecks_policy_after_oauth_refresh() {
         DirBuilder::new().mode(0o700).create(&home).unwrap();
         fs::write(
             home.join("config.toml"),
-            format!("[mcp.servers.tracker]\nurl = \"{UPSTREAM}\"\nauth = \"oauth\"\n"),
+            format!(
+                "[mcp.servers.tracker]\nurl = {:?}\nauth = \"oauth\"\n",
+                OAuthUpstream::ENDPOINT
+            ),
         )
         .unwrap();
         let registry = Registry::load(Some(&home)).unwrap();
         let server = &registry.servers["tracker"];
-        let upstream = Arc::new(OAuthUpstream {
-            home: home.clone(),
-            refresh: Barrier::new(2),
-            lists: AtomicUsize::new(0),
-            calls: AtomicUsize::new(0),
-        });
-        let responder = Arc::clone(&upstream);
-        let store = Store::open_with_http(
-            &home,
-            HttpIssuer::with_send(move |request| Arc::clone(&responder).respond(request)),
-        )
-        .unwrap();
-        store
-            .install(
-                Binding {
-                    registration: "tracker".into(),
-                    endpoint: UPSTREAM.into(),
-                    profile: "default".into(),
-                    method: CredentialMethod::OAuth {
-                        issuer: ISSUER.into(),
-                        client_id: "fixture".into(),
-                    },
-                },
-                Grant::OAuth(OAuthGrant {
-                    access: "initial".into(),
-                    refresh: Some("fixture-refresh".into()),
-                    expires_ms: None,
-                    scopes: BTreeSet::new(),
-                    client_secret: None,
-                }),
-            )
-            .unwrap();
-        let account = Account::connect_with_store(&home, "tracker", server, || Ok(store))
-            .await
-            .unwrap();
-        let (connection, catalog) = Connection::discover(
-            http::client(None).unwrap(),
-            server.url().unwrap().clone(),
-            Some(account),
-        )
-        .await
-        .unwrap();
+        let upstream = OAuthUpstream::new(home, "create_issue", false);
+        let (connection, catalog) = upstream.connect(server).await;
 
         let policy_path = root.path().join("policy.json");
         fs::write(&policy_path, ISSUE_POLICY).unwrap();
@@ -448,20 +477,18 @@ async fn broker_rechecks_policy_after_oauth_refresh() {
             mutation: Mutex::new(()),
         };
         let params = json!({"name": "create_issue", "arguments": {}});
-        let change = async {
-            upstream.refresh.wait().await;
+        let change = upstream.during_refresh(|| {
             if change_policy {
                 fs::write(&policy_path, br#"{"allow_write":{}}"#).unwrap();
             }
-            upstream.refresh.wait().await;
-        };
+        });
         let (result, ()) = time::timeout(Duration::from_secs(5), async {
             tokio::join!(broker.dispatch("tools/call", &params), change)
         })
         .await
         .expect("broker did not complete the paused refresh");
         assert_eq!(
-            upstream.calls.load(Ordering::Relaxed),
+            upstream.calls(),
             usize::from(!change_policy),
             "upstream calls with change_policy={change_policy}"
         );

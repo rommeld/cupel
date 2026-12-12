@@ -40,6 +40,12 @@ runs:
         expected=$(python3 -c 'import tomllib; print(next(p["version"] for p in tomllib.load(open("Cargo.lock", "rb"))["package"] if p["name"] == "monty-types"))')
         test "$("$CUPEL_TEST_MONTY" --version)" = "monty-runtime $expected"
         log="$RUNNER_TEMP/mcp-test.log"
-        cargo test --locked -p cupel-coding-agent --lib mcp::tests:: -- --ignored --format pretty --color never | tee "$log"
+        cargo test --locked -p cupel-coding-agent --lib mcp:: -- --ignored --format pretty --color never | tee "$log"
         grep -Fxq 'test mcp::tests::code_mode_joins_dependent_reads_and_only_returns_the_selection ... ok' "$log"
         grep -Fxq 'test mcp::tests::hosted_python_reads_follow_live_approvals ... ok' "$log"
+        grep -Fxq 'test mcp::session::tests::code_mode_rechecks_read_permission_after_oauth_refresh ... ok' "$log"
+        for test in output_types_work_for_open_and_closed_schemas schema_less_data_can_be_narrowed_before_use \
+          discovery_explains_generic_input_declarations script_diagnostics_preserve_call_counts_without_revealing_data \
+          conditional_catalog_verifies_every_page_and_guards_dispatch; do
+          grep -Fxq "test mcp::tests::code_mode::$test ... ok" "$log"
+        done

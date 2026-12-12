@@ -21,6 +21,9 @@ from stdio_smoke import connect, prompt, write_model
 
 
 MODES = ("eager", "searchable", "code")
+PAGE_SIZE = 20
+REVISION_EXTENSION = "com.cupel/catalog-revision"
+CATALOG_REVISION = "fixture-v1"
 MAX_TURNS = 8
 MAX_OUTPUT_TOKENS = 1024
 SYSTEM = "Use the synthetic tracker tools to verify your answer. Return only the requested JSON object."
@@ -73,26 +76,46 @@ def catalog():
 
 
 class Fixture:
-    def __init__(self):
+    def __init__(self, conditional_catalog):
         self.tools = {tool["name"]: tool for tool in catalog()}
         assert len(self.tools) == 50
         self.calls = []
+        self.requests = []
+        self.conditional_catalog = conditional_catalog
 
     def reply(self, path, request):
         assert path == "/mcp" and request["jsonrpc"] == "2.0", (path, request)
-        match request["method"]:
+        method = request["method"]
+        params = request["params"]
+        condition = params.get("_meta", {}).get(REVISION_EXTENSION, {}).get("ifRevision")
+        match method:
             case "server/discover":
                 result = {"supportedVersions": ["2026-07-28"], "capabilities": {"tools": {}}}
+                if self.conditional_catalog:
+                    result["capabilities"]["extensions"] = {REVISION_EXTENSION: {"version": 1}}
             case "tools/list":
-                result = {"tools": list(self.tools.values())}
+                unchanged = self.conditional_catalog and condition == CATALOG_REVISION and "cursor" not in params
+                if unchanged:
+                    result = {}
+                else:
+                    start = int(params.get("cursor", "0"))
+                    end = start + PAGE_SIZE
+                    result = {"tools": list(self.tools.values())[start:end]}
+                    if end < len(self.tools):
+                        result["nextCursor"] = str(end)
+                if self.conditional_catalog:
+                    result["_meta"] = {REVISION_EXTENSION: {"revision": CATALOG_REVISION, "unchanged": unchanged}}
             case "tools/call":
-                name = request["params"]["name"]
-                args = request["params"]["arguments"]
+                assert condition is None or condition == CATALOG_REVISION, condition
+                name = params["name"]
+                args = params["arguments"]
                 result = self.call(name, args)
                 self.calls.append((name, not result.get("isError")))
             case method:
                 raise ValueError(f"unexpected MCP method: {method}")
-        return "application/json", compact({"jsonrpc": "2.0", "id": request["id"], "result": result}).encode()
+        body = compact({"jsonrpc": "2.0", "id": request["id"], "result": result}).encode()
+        self.requests.append((method, len(body), "tools" in result))
+        return "application/json", body
 
     def call(self, name, args):
         data = None
@@ -234,8 +257,16 @@ def accumulate(total, tokens):
 
 def direct(mode, sample, rpc, question):
     rpc("server/discover", {})
+    catalog = []
+    params = {}
+    while True:
+        page = rpc("tools/list", params)
+        catalog.extend(page["tools"])
+        if not (cursor := page.get("nextCursor")):
+            break
+        params = {"cursor": cursor}
     available = {tool["name"]: function(tool["name"], tool["description"], tool["inputSchema"])
-                 for tool in rpc("tools/list", {})["tools"]}
+                 for tool in catalog}
     search = function("search_tools", "Find relevant tracker tools by keyword.", object_schema(query="string"))
     exposed = available.copy() if mode == "eager" else {"search_tools": search}
     messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": question}]
@@ -293,7 +324,7 @@ def relay(sample, path, request):
 
 
 async def matrix(args, provider, report, root):
-    fixture = Fixture()
+    fixture = Fixture(args.conditional_catalog)
     tls = make_tls(root)
     ca = (root / "ca.pem").read_text()
     current = None
@@ -321,6 +352,7 @@ tls_ca_pem = """
                         for index in range(1 + args.warm_runs):
                             start = perf_counter()
                             calls_before = len(fixture.calls)
+                            requests_before = len(fixture.requests)
                             current = Sample(provider, args.model)
                             if mode == "code":
                                 if index == 0:
@@ -339,6 +371,8 @@ tls_ca_pem = """
                             except json.JSONDecodeError:
                                 selected = None
                             attempts = fixture.calls[calls_before:]
+                            requests = fixture.requests[requests_before:]
+                            catalog_sizes = [size for method, size, _ in requests if method == "tools/list"]
                             order = (name for name, succeeded in attempts if succeeded)
                             report["samples"].append({
                                 "task": task, "mode": mode, "phase": "warm" if index else "cold",
@@ -347,6 +381,9 @@ tls_ca_pem = """
                                 "verified_reads": all(name in order for name in READS[task]),
                                 "answer": selected, "stop_reason": reason,
                                 "model_turns": current.turns, "remote_calls": len(attempts),
+                                "discovery_requests": sum(method == "server/discover" for method, _, _ in requests),
+                                "catalog_requests": len(catalog_sizes), "catalog_reply_bytes": sum(catalog_sizes),
+                                "catalog_pages": sum(has_tools for _, _, has_tools in requests),
                                 "remote_tools": [name for name, _ in attempts],
                                 "provider_input_tokens": current.input_tokens if current.turns else None,
                                 "provider_cached_input_tokens": current.cached_input_tokens if current.turns else None,
@@ -363,7 +400,8 @@ def summarize(samples):
             for mode in MODES:
                 rows = [row for row in samples if (row["task"], row["mode"], row["phase"]) == (task, mode, phase)]
                 summary = by_mode[mode] = {"samples": len(rows), "correct": sum(row["correct"] for row in rows)}
-                for metric in ("model_turns", "remote_calls", "provider_input_tokens", "wall_ms"):
+                for metric in ("model_turns", "remote_calls", "discovery_requests", "catalog_requests",
+                               "catalog_pages", "catalog_reply_bytes", "provider_input_tokens", "wall_ms"):
                     values = [row[metric] for row in rows]
                     summary[metric] = median(values) if values and all(value is not None for value in values) else None
     return result
@@ -386,6 +424,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--acp", type=lambda path: Path(path).resolve(), required=True, help="installed cupel-acp")
     parser.add_argument("--output", type=Path, required=True, help="write a new JSON report")
+    parser.add_argument("--conditional-catalog", action="store_true", help="advertise catalog revisions in the fixture")
     parser.add_argument("--live", action="store_true", help="allow potentially billable HTTPS inference")
     parser.add_argument("--api-base", help="OpenAI-compatible HTTPS base URL for --live")
     parser.add_argument("--model", help="exact provider model ID for --live")
@@ -412,7 +451,8 @@ def main():
     report = {
         "format": 1, "inference": "live" if args.live else "scripted", "model": args.model,
         "host": {"system": platform.system(), "release": platform.release(), "arch": platform.machine()},
-        "tools": 50, "rounds": args.rounds, "warm_runs": args.warm_runs,
+        "tools": 50, "catalog_page_size": PAGE_SIZE, "conditional_catalog": args.conditional_catalog,
+        "rounds": args.rounds, "warm_runs": args.warm_runs,
         "max_turns": MAX_TURNS, "max_output_tokens": MAX_OUTPUT_TOKENS,
         "system_prompt": SYSTEM,
         "prompts": {task: spec[0] for task, spec in TASKS.items()}, "samples": [],

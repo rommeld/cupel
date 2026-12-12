@@ -4,11 +4,89 @@ use std::sync::atomic::AtomicUsize;
 
 use crate::auth::mcp::{HttpIssuer, Store};
 use crate::mcp::account;
-use crate::mcp::tests::ExportDir;
+use crate::mcp::broker::OAuthUpstream;
+use crate::mcp::tests::{ExportDir, describe};
 use crate::mcp::{AccountAction, AccountStatus, Plugins, SelectionSource};
 use crate::tools::ask_user::{AskUserTool, QuestionReceiver};
 
 use super::*;
+
+#[tokio::test]
+#[ignore = "requires the pinned Monty runtime binary in CUPEL_TEST_MONTY"]
+async fn code_mode_rechecks_read_permission_after_oauth_refresh() {
+    for revoke in [false, true] {
+        let root = ExportDir::new();
+        let home = root.path().join("home");
+        DirBuilder::new().mode(0o700).create(&home).unwrap();
+        let config_path = home.join("config.toml");
+        let binding = format!(
+            "[mcp.servers.tracker]\nurl = {:?}\nauth = 'oauth'\n",
+            OAuthUpstream::ENDPOINT
+        );
+        fs::write(&config_path, format!("{binding}allow_read = ['lookup']\n")).unwrap();
+        let registry = Registry::load(Some(&home)).unwrap();
+        let registration = &registry.servers["tracker"];
+        let upstream = OAuthUpstream::new(home.clone(), "lookup", true);
+        let (connection, catalog) = upstream.connect(registration).await;
+        let ready = ReadyServer {
+            connection,
+            catalog: SyncMutex::new(Arc::new(CatalogSnapshot::new(
+                "tracker",
+                catalog,
+                registration,
+            ))),
+            skills: Mutex::default(),
+            skill_warning: None,
+            dispatch: Mutex::default(),
+            registration: registration.clone(),
+            retired: AtomicBool::new(false),
+        };
+        let mut session = McpSession {
+            servers: BTreeMap::from([(
+                "tracker".into(),
+                Arc::new(ServerState::Ready(Box::new(ready))),
+            )]),
+            ..McpSession::default()
+        };
+        session.track_registry(move || Registry::load(Some(&home)));
+        session
+            .set_worker_path(Some(std::env::var_os("CUPEL_TEST_MONTY").unwrap().into()))
+            .await;
+        let catalog = describe(&session, "lookup").await;
+        let tool = &catalog["tools"][0];
+        let name = tool["name"].as_str().unwrap();
+        let run = session.execute(
+            "read",
+            json!({
+                "operation":"run", "server":"tracker", "revision":tool["revision"],
+                "code":format!("{{'$block': {name}({{}})['blocks'][0]['handle']}}"),
+            }),
+            CancellationToken::new(),
+            None,
+        );
+        let change = upstream.during_refresh(|| {
+            if revoke {
+                fs::write(config_path, binding).unwrap();
+            }
+        });
+        let (result, ()) =
+            time::timeout(Duration::from_secs(5), async { tokio::join!(run, change) })
+                .await
+                .expect("refresh must complete");
+        assert_eq!(upstream.calls(), usize::from(!revoke));
+        if revoke {
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains("not sent") && !error.contains("private fixture result"),
+                "{error}"
+            );
+        } else {
+            assert!(
+                matches!(result.unwrap().content.as_slice(), [ToolResultContent::Text(t)] if t.text == "private fixture result")
+            );
+        }
+    }
+}
 
 #[tokio::test]
 async fn environment_token_is_bound_to_its_registration_and_not_saved() {

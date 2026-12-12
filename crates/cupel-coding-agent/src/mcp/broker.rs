@@ -32,6 +32,8 @@ use crate::mcp::{AuthMethod, LoadError, Registry};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(super) use tests::OAuthUpstream;
 
 const UPSTREAM_BUDGET: Duration = Duration::from_secs(15);
 const BODY_BUDGET: Duration = Duration::from_secs(5);

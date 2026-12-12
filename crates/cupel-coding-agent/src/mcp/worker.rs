@@ -1,11 +1,12 @@
+use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use monty_pool::{Pool, PoolConfig, ReplConfig, ResumeValue, TurnEvent, on_print_sync};
+use monty_pool::{Pool, PoolConfig, PoolError, ReplConfig, ResumeValue, TurnEvent, on_print_sync};
 use monty_types::unstable::{self, MontyNode};
-use monty_types::{MontyObject, NamedValues, ObjectRef, ResourceLimits};
+use monty_types::{ExcType, MontyObject, NamedValues, ObjectRef, ResourceLimits};
 use serde_json::{Map, Number, Value};
 use thiserror::Error;
 use tokio::io::AsyncReadExt as _;
@@ -21,6 +22,7 @@ const MAX_ARGUMENT_BYTES: usize = 16 * 1024;
 const MAX_JSON_DEPTH: usize = 48;
 const RUN_BUDGET: Duration = Duration::from_secs(10);
 const TURN_BUDGET: Duration = Duration::from_secs(2);
+const SCRIPT_NAME: &str = "mcp.py";
 
 #[derive(Debug, Error)]
 pub(super) enum RunError {
@@ -34,6 +36,8 @@ pub(super) enum RunError {
     Timeout,
     #[error("MCP Python script failed; check the declarations and execution limits")]
     Script,
+    #[error("{0}")]
+    ScriptFailure(ScriptFailure),
     #[error("MCP script exceeded the host call limit")]
     CallLimit,
     #[error("MCP script requested a host operation that is not permitted")]
@@ -80,6 +84,23 @@ pub(super) enum RunError {
     MalformedResult,
     #[error("could not retain the selected MCP artifact")]
     ArtifactUnavailable,
+}
+
+#[derive(Debug)]
+pub(super) struct ScriptFailure {
+    kind: &'static str,
+    line: Option<usize>,
+    guidance: &'static str,
+}
+
+impl fmt::Display for ScriptFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "MCP Python {}", self.kind)?;
+        if let Some(line) = self.line {
+            write!(f, " at line {line}")?;
+        }
+        write!(f, "; {}", self.guidance)
+    }
 }
 
 pub(super) fn installed_path() -> Option<PathBuf> {
@@ -180,14 +201,14 @@ where
         return Err(RunError::WorkerUnavailable);
     };
     let repl = ReplConfig {
-        script_name: "mcp.py".to_owned(),
+        script_name: SCRIPT_NAME.to_owned(),
         limits: Some(
             ResourceLimits::default()
                 .max_feed_duration(TURN_BUDGET)
                 .max_turn_duration(TURN_BUDGET)
                 .max_memory(32 * 1024 * 1024)
                 .max_recursion_depth(96)
-                .max_suspensions(MAX_CALLS),
+                .max_suspensions(MAX_CALLS + 1),
         ),
         type_check: true,
         type_check_stubs: Some(stubs),
@@ -201,11 +222,12 @@ where
         inputs.push(name, MontyObject::function(name, None));
     }
     let mut quiet = on_print_sync(|_, _| {});
+    let source_lines = code.lines().count();
     let event = checkout
         .feed(code, inputs, Vec::new(), false, &mut quiet)
         .await;
     let mut remaining_calls = MAX_CALLS;
-    let mut event = script_event(event)?;
+    let mut event = script_event(event, source_lines)?;
     loop {
         match event {
             TurnEvent::Complete(value) => {
@@ -244,6 +266,7 @@ where
                     checkout
                         .resume(ResumeValue::Return(value), &mut quiet)
                         .await,
+                    source_lines,
                 )?;
             }
             _ => return Err(RunError::Denied),
@@ -251,11 +274,74 @@ where
     }
 }
 
-fn script_event(event: Result<TurnEvent, monty_pool::PoolError>) -> Result<TurnEvent, RunError> {
-    let Ok(event) = event else {
-        return Err(RunError::Script);
+fn script_event(
+    event: Result<TurnEvent, PoolError>,
+    source_lines: usize,
+) -> Result<TurnEvent, RunError> {
+    let (kind, guidance, line) = match event {
+        Ok(event) => return Ok(event),
+        Err(PoolError::Typing(diagnostics)) => {
+            let syntax = diagnostic_location(&diagnostics, "error[invalid-syntax]: ");
+            let location = syntax.or_else(|| diagnostic_location(&diagnostics, "error["));
+            let line = location
+                .and_then(|location| location.strip_prefix(" --> "))
+                .and_then(|location| location.split_once(':'))
+                .filter(|(file, _)| *file == SCRIPT_NAME)
+                .and_then(|(_, location)| location.split_once(':'))
+                .and_then(|(line, _)| line.parse().ok())
+                .filter(|line| (1..=source_lines).contains(line));
+            if syntax.is_some() {
+                ("syntax error", "check the Python syntax", line)
+            } else {
+                (
+                    "type check failed",
+                    "match the declarations from describe and narrow JSON values before use",
+                    line,
+                )
+            }
+        }
+        Err(PoolError::Timeout { .. } | PoolError::CpuLimit { .. }) => (
+            "execution limit reached",
+            "reduce the amount of work in the script",
+            None,
+        ),
+        Err(PoolError::Runtime(error)) => {
+            let line = error
+                .traceback()
+                .iter()
+                .rev()
+                .filter(|frame| frame.filename == SCRIPT_NAME)
+                .find_map(|frame| {
+                    usize::try_from(frame.start.line)
+                        .ok()
+                        .filter(|line| (1..=source_lines).contains(line))
+                });
+            let (kind, guidance) = match error.exc_type() {
+                ExcType::SyntaxError => ("syntax error", "check the Python syntax"),
+                ExcType::MemoryError | ExcType::RecursionError | ExcType::TimeoutError => (
+                    "execution limit reached",
+                    "use smaller values or reduce the amount of work",
+                ),
+                _ => (
+                    "runtime error",
+                    "check the operations on returned values and handle missing data",
+                ),
+            };
+            (kind, guidance, line)
+        }
+        Err(_) => return Err(RunError::Script),
     };
-    Ok(event)
+    Err(RunError::ScriptFailure(ScriptFailure {
+        kind,
+        line,
+        guidance,
+    }))
+}
+
+fn diagnostic_location<'a>(diagnostics: &'a str, header: &str) -> Option<&'a str> {
+    let mut lines = diagnostics.lines();
+    lines.find(|line| line.starts_with(header))?;
+    lines.next()
 }
 
 fn json_value(
