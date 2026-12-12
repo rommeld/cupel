@@ -86,19 +86,3 @@ jobs:
           jq -e --arg macos "$MACOS_RESULT" '
             .macos.result == $macos and ([.audit, .test, .packaging] | all(.result == "success"))
           ' <<< "$RESULTS"
-
-  # Keep the existing required contexts until the main ruleset requires Check PR / CI passed instead.
-  legacy_test_checks:
-    name: Clippy, tests, and integration (${{ matrix.os }})
-    needs: conclusion
-    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Require CI to pass
-        env:
-          RESULT: ${{ needs.conclusion.result }}
-        run: test "$RESULT" = success
