@@ -17,9 +17,12 @@ use crate::mcp::events::{EventError, WorkerConfig, push};
 use crate::mcp::grants;
 
 #[derive(Serialize, Deserialize)]
+pub(in crate::mcp) struct SigningSecret([u8; 32]);
+
+#[derive(Serialize, Deserialize)]
 pub(in crate::mcp) struct Lease {
     pub worker: WorkerConfig,
-    secret: [u8; 32],
+    pub secret: SigningSecret,
     pub remote: Option<String>,
     pub expires: u64,
     pub refresh: u64,
@@ -28,7 +31,7 @@ pub(in crate::mcp) struct Lease {
     pub summary: Option<String>,
     #[serde(default)]
     pub running: Option<EventTurn>,
-    received: VecDeque<String>,
+    pub received: VecDeque<String>,
 }
 
 impl Lease {
@@ -37,7 +40,7 @@ impl Lease {
         getrandom::fill(&mut secret).map_err(|_random| EventError::Storage)?;
         Ok(Self {
             worker,
-            secret,
+            secret: SigningSecret(secret),
             remote: None,
             expires: 0,
             refresh: 0,
@@ -54,7 +57,7 @@ impl Lease {
         if self.removing {
             return json!({"name":sub.event,"arguments":sub.arguments,"delivery":{"url":url}});
         }
-        let secret = format!("whsec_{}", STANDARD.encode(self.secret));
+        let secret = format!("whsec_{}", STANDARD.encode(self.secret.0));
         json!({"name":sub.event,"arguments":sub.arguments,"cursor":sub.cursor,
             "maxAgeMs":sub.max_age_ms,"ttlMs":3_600_000,
             "delivery":{"mode":"webhook","url":url,"secret":secret}})
@@ -92,7 +95,7 @@ impl Lease {
             return Err(EventError::Unavailable);
         }
         let mut mac =
-            Hmac::<Sha256>::new_from_slice(&self.secret).map_err(|_key| EventError::Storage)?;
+            Hmac::<Sha256>::new_from_slice(&self.secret.0).map_err(|_key| EventError::Storage)?;
         mac.update(format!("{id}.{timestamp}.").as_bytes());
         mac.update(body);
         let verified = field("webhook-signature")?

@@ -15,7 +15,7 @@ use crate::theme::Theme;
 
 pub(crate) enum Loaded {
     Catalog(EventCatalog),
-    Review(EventPollReview),
+    Review(Box<EventPollReview>),
 }
 
 pub(crate) type EventLoad = Result<Result<Loaded, EventError>, JoinError>;
@@ -33,7 +33,7 @@ pub(super) struct EventBrowser {
     mode: DeliveryMode,
     webhook: bool,
     instructions: Option<String>,
-    review: Option<EventPollReview>,
+    review: Option<Box<EventPollReview>>,
     review_offset: usize,
     review_end: Cell<Option<usize>>,
     review_can_save: Cell<bool>,
@@ -140,7 +140,7 @@ impl EventBrowser {
                 }
                 KeyCode::Char('y') if key.modifiers.is_empty() && self.review_can_save.get() => {
                     if let Some(review) = self.review.take() {
-                        match plugins.save_event_poll(review) {
+                        match plugins.save_event_poll(*review) {
                             Ok(()) => {
                                 self.saved = true;
                                 self.filter = None;
@@ -202,6 +202,7 @@ impl EventBrowser {
                                     plugins
                                         .review_event(&id, &name, arguments, mode, instructions)
                                         .await
+                                        .map(Box::new)
                                         .map(Loaded::Review)
                                 }));
                             }

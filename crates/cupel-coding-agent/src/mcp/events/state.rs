@@ -55,7 +55,7 @@ pub(in crate::mcp) struct Subscription {
     #[serde(default)]
     pub turns: usize,
     #[serde(default)]
-    last_turn_ms: u64,
+    pub last_turn_ms: u64,
     #[serde(default)]
     pub lease: Option<Lease>,
     pub queue: VecDeque<Occurrence>,
@@ -234,39 +234,14 @@ impl Store {
     pub(in crate::mcp) fn add(
         &self,
         review: crate::mcp::EventPollReview,
-        max_age_ms: u64,
     ) -> Result<(), EventError> {
         let id = random_id()?;
-        let lease = review.worker.map(Lease::new).transpose()?;
+        let subscription = review.into_subscription(id.clone())?;
         self.update(|state| {
             if state.subscriptions.len() >= MAX_SUBSCRIPTIONS {
                 return Err(EventError::SubscriptionLimit);
             }
-            state.subscriptions.insert(
-                id.clone(),
-                Subscription {
-                    server: review.server,
-                    event: review.event,
-                    binding: review.binding,
-                    arguments: review.arguments,
-                    instructions: review.instructions,
-                    turns: 0,
-                    last_turn_ms: 0,
-                    lease,
-                    max_age_ms,
-                    epoch: id,
-                    enabled: true,
-                    mode: review.mode,
-                    cursor: None,
-                    seen: VecDeque::new(),
-                    pending: PendingNotice::default(),
-                    queue: VecDeque::new(),
-                    gaps: 0,
-                    dropped: 0,
-                    last_delivery: None,
-                    error: None,
-                },
-            );
+            state.subscriptions.insert(id, subscription);
             Ok(())
         })
     }
@@ -472,13 +447,7 @@ impl Store {
                 .queue
                 .get(sub.queue.len().saturating_sub(sub.turns))
                 .ok_or(EventError::Storage)?;
-            let turn = EventTurn {
-                id: id.clone(),
-                epoch: sub.epoch.clone(),
-                execution: random_id()?,
-                instructions: sub.instructions.clone().ok_or(EventError::Storage)?,
-                data: json!({"server":sub.server,"subscription":id,"event":entry}),
-            };
+            let turn = EventTurn::new(id, sub, entry, random_id()?)?;
             sub.turns -= 1;
             if let Some(lease) = &mut sub.lease {
                 lease.running = Some(turn.clone());
@@ -571,7 +540,7 @@ mod tests {
         };
         let sub = json!({
             "server":"tracker", "event":"deploy", "binding":"test", "enabled":true,
-            "mode":"poll", "arguments":{}, "max_age_ms":300000, "epoch":"test", "seen":[],
+            "mode":"poll", "arguments":{}, "max_age_ms":300_000, "epoch":"test", "seen":[],
             "instructions":"Summarize", "turns":2, "gaps":0, "dropped":0,
             "queue":[
                 {"eventId":"1","name":"deploy","timestamp":"2026-02-19T15:30:00Z","data":{}},
@@ -597,6 +566,6 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert_ne!(take().unwrap().id, first.id);
+        assert_ne!(take().unwrap().id(), first.id());
     }
 }

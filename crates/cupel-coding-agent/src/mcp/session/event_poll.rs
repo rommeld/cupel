@@ -1,5 +1,5 @@
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,7 +10,8 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio::time::{self, Instant};
 
-use crate::mcp::events::state::{Store, Subscription};
+use crate::mcp::events::state::{PendingNotice, Store, Subscription};
+use crate::mcp::events::webhook::Lease;
 use crate::mcp::events::{WorkerConfig, poll, push};
 use crate::mcp::grants::{self, GrantAccount};
 use crate::mcp::http::Connection;
@@ -22,17 +23,45 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_DRAIN: u8 = 8;
 
 pub struct EventPollReview {
-    pub(in crate::mcp) server: String,
-    pub(in crate::mcp) event: String,
-    pub(in crate::mcp) arguments: Value,
+    server: String,
+    event: String,
+    arguments: Value,
     project: String,
-    pub(in crate::mcp) binding: String,
-    pub(in crate::mcp) mode: DeliveryMode,
-    pub(in crate::mcp) instructions: Option<String>,
-    pub(in crate::mcp) worker: Option<WorkerConfig>,
+    binding: String,
+    mode: DeliveryMode,
+    instructions: Option<String>,
+    worker: Option<WorkerConfig>,
 }
 
 impl EventPollReview {
+    pub(in crate::mcp) fn into_subscription(
+        self,
+        epoch: String,
+    ) -> Result<Subscription, EventError> {
+        Ok(Subscription {
+            server: self.server,
+            event: self.event,
+            binding: self.binding,
+            arguments: self.arguments,
+            instructions: self.instructions,
+            turns: 0,
+            last_turn_ms: 0,
+            lease: self.worker.map(Lease::new).transpose()?,
+            max_age_ms: MAX_AGE_MS,
+            epoch,
+            enabled: true,
+            mode: self.mode,
+            cursor: None,
+            seen: VecDeque::new(),
+            pending: PendingNotice::default(),
+            queue: VecDeque::new(),
+            gaps: 0,
+            dropped: 0,
+            last_delivery: None,
+            error: None,
+        })
+    }
+
     #[must_use]
     pub fn mode(&self) -> DeliveryMode {
         self.mode
@@ -159,7 +188,7 @@ impl EventPolls<'_> {
         if review.worker.is_some() && self.worker_for(&review.server) != review.worker {
             return Err(EventError::Changed);
         }
-        self.event_store()?.add(review, MAX_AGE_MS)
+        self.event_store()?.add(review)
     }
 
     pub(in crate::mcp) fn worker_for(&self, id: &str) -> Option<WorkerConfig> {
@@ -237,9 +266,9 @@ impl EventPolls<'_> {
     }
 
     pub(in crate::mcp) fn turn_current(&self, store: &Store, turn: &EventTurn) -> bool {
-        store.subscription(&turn.id).is_ok_and(|saved| {
+        store.subscription(turn.id()).is_ok_and(|saved| {
             saved.is_some_and(|sub| {
-                sub.epoch == turn.epoch
+                sub.epoch == turn.epoch()
                     && sub.dispatchable(cupel_core::types::now_ms())
                     && self.permits(&sub)
             })
