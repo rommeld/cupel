@@ -12,6 +12,7 @@ mod artifacts;
 mod broker;
 mod catalog;
 mod dispatch;
+mod events;
 mod grants;
 mod http;
 mod outcomes;
@@ -28,12 +29,14 @@ pub use account::{AccountAction, AccountError};
 pub use artifacts::ArtifactExportError;
 pub(crate) use artifacts::ArtifactStore;
 pub use broker::{BrokerError, serve_broker};
+pub use events::state::{EventSubscription, EventSubscriptionEdit};
+pub use events::{DeliveryMode, EventCatalog, EventError, EventType};
 pub use grants::{Grant as WriteGrant, GrantError};
 pub use plugins::{
     AccountStatus, PluginChange, PluginEdit, PluginEditError, PluginRow, PluginView, Plugins,
     ReadGrant, SessionOverrides, register_server,
 };
-pub use session::ServerStatus;
+pub use session::{EventPollNotice, EventPollReview, ServerStatus};
 pub(crate) use session::{McpSession, StartupError};
 pub(crate) use skills::{SkillPolicy, is_remote_skill_result};
 
@@ -73,6 +76,7 @@ pub struct Server {
     transport: Transport,
     auth: AuthMethod,
     all_tools: bool,
+    events: bool,
     bearer_token_env_var: Option<String>,
     allow_read: BTreeSet<String>,
     binding_revision: Option<String>,
@@ -97,6 +101,7 @@ impl Server {
             transport,
             auth,
             all_tools: false,
+            events: false,
             bearer_token_env_var: None,
             allow_read: BTreeSet::new(),
             binding_revision: None,
@@ -202,6 +207,7 @@ impl Server {
     fn same_binding(&self, other: &Self) -> bool {
         self.binding_revision == other.binding_revision
             && self.all_tools == other.all_tools
+            && self.events == other.events
             && self.same_destination(other)
             && self.bearer_token_env_var == other.bearer_token_env_var
             && self.oauth == other.oauth
@@ -335,6 +341,8 @@ struct StdioConfig {
     command: String,
     #[serde(default)]
     args: Vec<String>,
+    #[serde(default)]
+    events: bool,
     binding_revision: Option<String>,
 }
 
@@ -351,6 +359,8 @@ struct HttpsConfig {
     allow_read: BTreeSet<String>,
     #[serde(default)]
     all_tools: bool,
+    #[serde(default)]
+    events: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -512,6 +522,7 @@ impl Registry {
                     let mut server = Server::stdio_registration(local.command, local.args)
                         .map_err(|_invalid| ConfigError::InvalidCommand { id: id.clone() })?;
                     server.binding_revision = local.binding_revision;
+                    server.events = local.events;
                     server
                 }
                 ServerConfig::Https(remote) => {
@@ -528,6 +539,7 @@ impl Registry {
                         transport: Transport::Https(url),
                         auth: remote.auth,
                         all_tools: remote.all_tools,
+                        events: remote.events && remote.auth != AuthMethod::Broker,
                         bearer_token_env_var: remote.bearer_token_env_var,
                         allow_read: remote.allow_read,
                         binding_revision: remote.binding_revision,
