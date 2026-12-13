@@ -16,11 +16,9 @@
 !/tools/no-new-comments/**/*.rs
 !/tools/no-new-comments/Cargo.toml
 !/tools/context-ablation/
-!/tools/context-ablation/*.md
 !/tools/context-ablation/*.py
 !/tools/context-ablation/*.rs
 !/tools/tool-call-baseline/
-!/tools/tool-call-baseline/README.md
 !/tools/tool-call-baseline/measure.py
 !/tools/tool-call-baseline/test_measure.py
 
@@ -53,22 +51,11 @@
 !/packaging/
 !/packaging/**.py
 !/packaging/**.sh
-!/packaging/README.md
 !/packaging/protected/
 !/packaging/protected/*
 
 !/themes
 !/themes/**.json
-!/themes/README.md
-
-!/docs/
-!/docs/check-tls-negotiation.md
-!/docs/coding-guidelines.md
-!/docs/mcp-catalog-revision.md
-!/docs/mcp-run.md
-!/docs/refold.md
-!/docs/tls-negotiation-results.md
-
 
 !/.cupel/skills/
 !/.cupel/skills/**
