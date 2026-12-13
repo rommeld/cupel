@@ -142,11 +142,8 @@ pub(in crate::mcp) fn receive(
             .ok_or(EventError::InvalidReply)?;
         return Ok(json!({"challenge":challenge}));
     }
-    if lease.remote.is_none() {
+    if lease.remote.is_none() || now >= lease.expires {
         return Err(EventError::Transport);
-    }
-    if now >= lease.expires {
-        return Err(EventError::Changed);
     }
     if lease.received.contains(&key) {
         return Ok(json!({}));

@@ -2799,6 +2799,8 @@ events = true
 
     #[tokio::test]
     async fn busy_session_runs_one_reviewed_deployment_summary_with_untrusted_tool_data() {
+        use std::os::unix::fs::PermissionsExt as _;
+
         use crate::app::AppEvent;
         use cupel_agent::AgentMessage;
         use cupel_core::event_stream::{self, AssistantMessageStream};
@@ -2868,6 +2870,13 @@ events = true
         }
         let temp = tempfile::tempdir().unwrap();
         let mut app = event_plugin_app(temp.path()).await;
+        for event in ["session-start", "user-prompt-submit"] {
+            let dir = temp.path().join("home/hooks").join(event);
+            std::fs::create_dir_all(&dir).unwrap();
+            let script = dir.join("record");
+            std::fs::write(&script, format!("#!/bin/sh\necho {event} >> hooks.log\n")).unwrap();
+            std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let mut model = app.agent.state().model;
         model.api = "mock".into();
         let mut registry = Registry::new();
@@ -2900,6 +2909,10 @@ events = true
             press(&mut app, KeyCode::Esc);
             app.on_event(AppEvent::PluginPoll(Some(()))).await;
             assert!(app.is_running());
+            assert_eq!(
+                std::fs::read_to_string(temp.path().join("proj/hooks.log")).unwrap(),
+                "session-start\nuser-prompt-submit\n"
+            );
             while app.is_running() {
                 let event = app.next_event().await;
                 app.on_event(event).await;

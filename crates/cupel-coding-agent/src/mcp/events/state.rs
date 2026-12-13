@@ -55,6 +55,8 @@ pub(in crate::mcp) struct Subscription {
     #[serde(default)]
     pub turns: usize,
     #[serde(default)]
+    last_turn_ms: u64,
+    #[serde(default)]
     pub lease: Option<Lease>,
     pub queue: VecDeque<Occurrence>,
     pub gaps: u64,
@@ -249,6 +251,7 @@ impl Store {
                     arguments: review.arguments,
                     instructions: review.instructions,
                     turns: 0,
+                    last_turn_ms: 0,
                     lease,
                     max_age_ms,
                     epoch: id,
@@ -450,40 +453,37 @@ impl Store {
             if now < state.next_turn {
                 return Ok((None, false));
             }
-            for (id, sub) in &mut state.subscriptions {
-                if (target == TurnTarget::Worker) != sub.lease.is_some()
-                    || !sub.dispatchable(now)
-                    || !permits(sub)
-                {
-                    continue;
-                }
-                // Only the exclusive worker can recover an interrupted, tool-free completion.
-                if let Some(turn) = sub.lease.as_ref().and_then(|l| l.running.as_ref()) {
-                    state.next_turn = now.saturating_add(30_000);
-                    return Ok((Some(turn.clone()), true));
-                }
-                if sub.turns == 0 {
-                    continue;
-                }
-                let entry = sub
-                    .queue
-                    .get(sub.queue.len().saturating_sub(sub.turns))
-                    .ok_or(EventError::Storage)?;
-                let turn = EventTurn {
-                    id: id.clone(),
-                    epoch: sub.epoch.clone(),
-                    execution: random_id()?,
-                    instructions: sub.instructions.clone().ok_or(EventError::Storage)?,
-                    data: json!({"server":sub.server,"subscription":id,"event":entry}),
-                };
-                sub.turns -= 1;
-                if let Some(lease) = &mut sub.lease {
-                    lease.running = Some(turn.clone());
-                }
-                state.next_turn = now.saturating_add(30_000);
-                return Ok((Some(turn), true));
+            let eligible = state.subscriptions.iter_mut().filter(|(_, sub)| {
+                (target == TurnTarget::Worker) == sub.lease.is_some()
+                    && (sub.turns > 0 || sub.lease.as_ref().is_some_and(|l| l.running.is_some()))
+                    && sub.dispatchable(now)
+                    && permits(sub)
+            });
+            let Some((id, sub)) = eligible.min_by_key(|(_, sub)| sub.last_turn_ms) else {
+                return Ok((None, false));
+            };
+            sub.last_turn_ms = now;
+            state.next_turn = now.saturating_add(30_000);
+            // Only the exclusive worker can recover an interrupted, tool-free completion.
+            if let Some(turn) = sub.lease.as_ref().and_then(|l| l.running.as_ref()) {
+                return Ok((Some(turn.clone()), true));
             }
-            Ok((None, false))
+            let entry = sub
+                .queue
+                .get(sub.queue.len().saturating_sub(sub.turns))
+                .ok_or(EventError::Storage)?;
+            let turn = EventTurn {
+                id: id.clone(),
+                epoch: sub.epoch.clone(),
+                execution: random_id()?,
+                instructions: sub.instructions.clone().ok_or(EventError::Storage)?,
+                data: json!({"server":sub.server,"subscription":id,"event":entry}),
+            };
+            sub.turns -= 1;
+            if let Some(lease) = &mut sub.lease {
+                lease.running = Some(turn.clone());
+            }
+            Ok((Some(turn), true))
         })
     }
 }
@@ -552,4 +552,51 @@ fn active<'a>(
 
 fn random_id() -> Result<String, EventError> {
     file::nonce().map_err(|_random| EventError::Storage)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+    use crate::mcp::tests::ExportDir;
+
+    #[test]
+    fn busy_subscription_yields_the_next_slot_to_another_subscription() {
+        let home = ExportDir::new();
+        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store = Store {
+            home: home.path().to_owned(),
+            key: "test".into(),
+        };
+        let sub = json!({
+            "server":"tracker", "event":"deploy", "binding":"test", "enabled":true,
+            "mode":"poll", "arguments":{}, "max_age_ms":300000, "epoch":"test", "seen":[],
+            "instructions":"Summarize", "turns":2, "gaps":0, "dropped":0,
+            "queue":[
+                {"eventId":"1","name":"deploy","timestamp":"2026-02-19T15:30:00Z","data":{}},
+                {"eventId":"2","name":"deploy","timestamp":"2026-02-19T15:31:00Z","data":{}}
+            ]
+        });
+        store
+            .update(|state| {
+                for id in ["a", "b"] {
+                    state
+                        .subscriptions
+                        .insert(id.into(), serde_json::from_value(sub.clone()).unwrap());
+                }
+                Ok(())
+            })
+            .unwrap();
+        let take = || store.take_turn(TurnTarget::Interactive, |_| true).unwrap();
+        let first = take().unwrap();
+        assert!(take().is_none());
+        store
+            .update(|state| {
+                state.next_turn = 0;
+                Ok(())
+            })
+            .unwrap();
+        assert_ne!(take().unwrap().id, first.id);
+    }
 }

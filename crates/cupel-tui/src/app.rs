@@ -2754,6 +2754,10 @@ impl App {
                     && let Ok(Some(turn)) = plugins.take_event_turn()
                 {
                     let prompt = turn.prompt();
+                    self.recorder.before_prompt(&prompt).await;
+                    if !plugins.turn_current(&turn) {
+                        return;
+                    }
                     let original = self.agent.tools().to_vec();
                     let mut tools = original.clone();
                     tools.push(turn.tool(plugins));

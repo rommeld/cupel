@@ -23,6 +23,7 @@ use tokio::time::{self, Instant};
 use crate::mcp::events::poll::{self, Batch};
 use crate::mcp::events::state::{Store, Subscription, TurnTarget};
 use crate::mcp::events::{WorkerConfig, push, webhook};
+use crate::mcp::session::ServerState;
 use crate::mcp::session::event_poll::EventPolls;
 use crate::mcp::{
     DeliveryMode, EventCatalog, EventError, McpSession, PluginConfig, Registry, SessionOverrides,
@@ -68,6 +69,7 @@ pub async fn serve_events(home: &Path, project: &Path, port: u16) -> Result<(), 
             .await
             .map_err(|_connect| EventError::Worker)?,
     );
+    check_discovery(&session, &store.hooks()?, &worker)?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
         .await
         .map_err(|_bind| EventError::Worker)?;
@@ -167,6 +169,24 @@ async fn handle(
     })
 }
 
+fn check_discovery(
+    session: &McpSession,
+    hooks: &[(String, Subscription)],
+    worker: &WorkerConfig,
+) -> Result<(), EventError> {
+    for (_, sub) in hooks {
+        if sub.enabled
+            && sub.lease.as_ref().is_some_and(|l| &l.worker == worker)
+            && let Some(ServerState::Unavailable(_)) =
+                session.servers.get(&sub.server).map(Arc::as_ref)
+        {
+            tracing::error!(server = %sub.server, "event server unavailable, restart the worker to retry discovery");
+            return Err(EventError::Unavailable);
+        }
+    }
+    Ok(())
+}
+
 async fn renew(
     session: &McpSession,
     store: &Store,
@@ -188,6 +208,7 @@ async fn renew(
             return Err(EventError::Worker);
         }
         let hooks = store.hooks()?;
+        check_discovery(session, &hooks, worker)?;
         retry.retain(|key, _| hooks.iter().any(|(id, _)| id == key));
         for (id, sub) in hooks {
             let Some(lease) = &sub.lease else { continue };

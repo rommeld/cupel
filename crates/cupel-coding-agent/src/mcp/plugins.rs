@@ -306,7 +306,8 @@ impl Plugins {
             .take_turn(TurnTarget::Interactive, |s| events.permits(s))
     }
 
-    pub(in crate::mcp) fn turn_current(&self, turn: &crate::mcp::EventTurn) -> bool {
+    #[must_use]
+    pub fn turn_current(&self, turn: &crate::mcp::EventTurn) -> bool {
         self.event_polls().is_ok_and(|events| {
             events
                 .event_store()
