@@ -357,6 +357,7 @@ impl Popup {
             .events
             .as_ref()
             .and_then(|events| events.review_lines(inner))
+            .or_else(|| self.subscriptions.as_ref()?.review_lines(inner))
         {
             frame.render_widget(Paragraph::new(lines).style(theme.popup), inner);
             return;

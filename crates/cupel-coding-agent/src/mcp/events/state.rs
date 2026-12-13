@@ -63,6 +63,7 @@ pub struct EventSubscription {
     pub id: String,
     pub server: String,
     pub event: String,
+    pub arguments: Value,
     pub enabled: bool,
     pub mode: DeliveryMode,
     pub queued: usize,
@@ -184,6 +185,7 @@ impl Store {
                 id,
                 server: subscription.server,
                 event: subscription.event,
+                arguments: subscription.arguments,
                 enabled: subscription.enabled,
                 mode: subscription.mode,
                 queued: subscription.queue.len(),
@@ -264,6 +266,22 @@ impl Store {
             .ok()
             .flatten()
             .is_some_and(|current| current.enabled && current.epoch == epoch)
+    }
+
+    pub(in crate::mcp) fn invalidate_server(&self, id: &str) -> Result<(), EventError> {
+        self.update_if(|state| {
+            let mut changed = false;
+            for subscription in state
+                .subscriptions
+                .values_mut()
+                .filter(|item| item.server == id && item.enabled)
+            {
+                subscription.epoch = random_id()?;
+                subscription.pending = PendingNotice::default();
+                changed = true;
+            }
+            Ok(((), changed))
+        })
     }
 
     pub(in crate::mcp) fn dispatch_pending(

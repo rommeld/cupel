@@ -216,10 +216,13 @@ impl Connection {
                     return Err(DiscoveryError::Status(status).into());
                 }
                 let result = read_reply_body(response, id, MAX_REPLY_BYTES).await;
-                if !status.is_success() && !matches!(result, Err(DiscoveryError::Rpc(_))) {
-                    return Err(DiscoveryError::Status(status).into());
+                match result {
+                    Err(error @ DiscoveryError::Rpc(-32024)) => return Err(error.into()),
+                    _ if status.is_server_error() => return Err(EventError::Http(status)),
+                    Err(error @ DiscoveryError::Rpc(_)) => return Err(error.into()),
+                    _ if !status.is_success() => return Err(EventError::Http(status)),
+                    other => other?,
                 }
-                result?
             }
             Self::Stdio { transport, .. } => {
                 if !permits() {

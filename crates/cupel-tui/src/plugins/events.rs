@@ -336,8 +336,6 @@ impl EventBrowser {
     }
 
     pub(super) fn review_lines(&self, area: Rect) -> Option<Vec<Line<'static>>> {
-        use std::fmt::Write as _;
-
         let review = self.review.as_ref()?;
         let height = usize::from(area.height).saturating_sub(1);
         if height == 0 || area.width < 18 {
@@ -356,38 +354,19 @@ impl EventBrowser {
         let event = event.map_or_else(String::new, |event| {
             format!("Event: {}", label(event.name()))
         });
-        let mut arguments = "Arguments: ".to_owned();
-        for ch in review.arguments().to_string().chars() {
-            if matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-            {
-                let _ = write!(arguments, "\\u{:04x}", u32::from(ch));
-            } else {
-                arguments.push(ch);
-            }
-        }
-        let mut rows = Vec::new();
-        for line in [
-            origin.as_str(),
-            project.as_str(),
-            event.as_str(),
-            "Mode: poll while Cupel is open",
-            "Action: notification only",
-            "Replay limit: 5 minutes",
-            arguments.as_str(),
-        ] {
-            let mut row = String::new();
-            let mut used = 0;
-            for ch in line.chars() {
-                let columns = ch.width().unwrap_or_default();
-                if used + columns > usize::from(area.width) {
-                    rows.push(std::mem::take(&mut row));
-                    used = 0;
-                }
-                row.push(ch);
-                used += columns;
-            }
-            rows.push(row);
-        }
+        let arguments = filter_text(review.arguments());
+        let rows = review_rows(
+            area.width,
+            [
+                origin.as_str(),
+                project.as_str(),
+                event.as_str(),
+                "Mode: poll while Cupel is open",
+                "Action: notification only",
+                "Replay limit: 5 minutes",
+                arguments.as_str(),
+            ],
+        );
         let end = rows.len().saturating_sub(height);
         self.review_end.set(Some(end));
         let offset = self.review_offset.min(end);
@@ -400,6 +379,41 @@ impl EventBrowser {
         lines.extend(rows.into_iter().skip(offset).take(height).map(Line::from));
         Some(lines)
     }
+}
+
+fn filter_text(arguments: &serde_json::Value) -> String {
+    use std::fmt::Write as _;
+
+    let mut rendered = "Filter: ".to_owned();
+    for ch in arguments.to_string().chars() {
+        if matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            || ch.is_control()
+        {
+            let _ = write!(rendered, "\\u{:04x}", u32::from(ch));
+        } else {
+            rendered.push(ch);
+        }
+    }
+    rendered
+}
+
+fn review_rows<'a>(width: u16, details: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut rows = Vec::new();
+    for line in details {
+        let mut row = String::new();
+        let mut used = 0;
+        for ch in line.chars() {
+            let columns = ch.width().unwrap_or_default();
+            if used + columns > usize::from(width) {
+                rows.push(std::mem::take(&mut row));
+                used = 0;
+            }
+            row.push(ch);
+            used += columns;
+        }
+        rows.push(row);
+    }
+    rows
 }
 
 impl Drop for EventBrowser {
@@ -415,7 +429,15 @@ pub(super) struct SavedSubscriptions {
     items: Vec<EventSubscription>,
     selected: usize,
     error: Option<String>,
-    confirming_delete: bool,
+    review: Option<SavedReview>,
+}
+
+struct SavedReview {
+    id: String,
+    deleting: bool,
+    offset: usize,
+    end: Cell<usize>,
+    ready: Cell<bool>,
 }
 
 impl SavedSubscriptions {
@@ -437,59 +459,123 @@ impl SavedSubscriptions {
     }
 
     pub(super) fn on_event(&mut self, event: &Event, plugins: &Plugins) -> bool {
+        if let Some(review) = &self.review
+            && matches!(event, Event::Resize(..))
+        {
+            review.ready.set(false);
+        }
         let Event::Key(key) = event else { return true };
-        if key.kind != KeyEventKind::Press {
+        if key.kind != KeyEventKind::Press || !key.modifiers.is_empty() {
             return true;
         }
-        let selected = self.items.get(self.selected);
-        let edit = if self.confirming_delete {
-            self.confirming_delete = false;
-            (key.code == KeyCode::Char('y')).then_some(EventSubscriptionEdit::Delete)
-        } else {
-            match key.code {
-                KeyCode::Esc => return false,
-                KeyCode::Up => self.selected = self.selected.saturating_sub(1),
-                KeyCode::Down => {
-                    self.selected = (self.selected + 1).min(self.items.len().saturating_sub(1));
+        if let Some(review) = &mut self.review {
+            let edit = match key.code {
+                KeyCode::Esc => {
+                    self.review = None;
+                    return true;
                 }
-                KeyCode::Char('r') => self.refresh(plugins),
-                KeyCode::Delete if selected.is_some() => self.confirming_delete = true,
-                KeyCode::Char(' ') => {
-                    if let Some(item) = selected {
-                        let edit = if item.enabled {
+                KeyCode::Up | KeyCode::Down => {
+                    review.offset = if key.code == KeyCode::Up {
+                        review.offset.saturating_sub(1)
+                    } else {
+                        (review.offset + 1).min(review.end.get())
+                    };
+                    review.ready.set(false);
+                    None
+                }
+                KeyCode::Delete if !review.deleting && review.ready.get() => {
+                    review.deleting = true;
+                    review.ready.set(false);
+                    None
+                }
+                KeyCode::Char('y') if review.deleting && review.ready.get() => {
+                    Some(EventSubscriptionEdit::Delete)
+                }
+                KeyCode::Char(' ') if !review.deleting && review.ready.get() => self
+                    .items
+                    .iter()
+                    .find(|item| item.id == review.id)
+                    .map(|item| {
+                        if item.enabled {
                             EventSubscriptionEdit::Pause
                         } else {
                             EventSubscriptionEdit::Resume
-                        };
-                        self.apply(plugins, edit);
-                    }
+                        }
+                    }),
+                _ => None,
+            };
+            if let Some(edit) = edit {
+                let result = plugins.edit_event_subscription(&review.id, edit);
+                self.review = None;
+                self.refresh(plugins);
+                if let Err(error) = result {
+                    self.error = Some(error.to_string());
                 }
-                _ => {}
             }
-            None
-        };
-        if let Some(edit) = edit {
-            self.apply(plugins, edit);
+            return true;
+        }
+        match key.code {
+            KeyCode::Esc => return false,
+            KeyCode::Up => self.selected = self.selected.saturating_sub(1),
+            KeyCode::Down => {
+                self.selected = (self.selected + 1).min(self.items.len().saturating_sub(1));
+            }
+            KeyCode::Char('r') => self.refresh(plugins),
+            KeyCode::Enter => {
+                if let Some(item) = self.items.get(self.selected) {
+                    self.review = Some(SavedReview {
+                        id: item.id.clone(),
+                        deleting: false,
+                        offset: 0,
+                        end: Cell::new(0),
+                        ready: Cell::new(false),
+                    });
+                }
+            }
+            _ => {}
         }
         true
     }
 
-    fn apply(&mut self, plugins: &Plugins, edit: EventSubscriptionEdit) {
-        if let Some(item) = self.items.get(self.selected) {
-            match plugins.edit_event_subscription(&item.id, edit) {
-                Ok(()) => self.refresh(plugins),
-                Err(error) => self.error = Some(error.to_string()),
-            }
+    pub(super) fn review_lines(&self, area: Rect) -> Option<Vec<Line<'static>>> {
+        use unicode_width::UnicodeWidthStr as _;
+
+        let review = self.review.as_ref()?;
+        let item = self.items.iter().find(|item| item.id == review.id)?;
+        let title = format!("{} · {}", label(&item.server), label(&item.event));
+        let id = format!("ID: {}", label(&item.id));
+        let filter = filter_text(&item.arguments);
+        let action = if review.deleting {
+            "Y delete · Esc cancel"
+        } else if item.enabled {
+            "Space Pause · Del · Esc"
+        } else {
+            "Space Resume · Del · Esc"
+        };
+        let height = usize::from(area.height).saturating_sub(1);
+        if height == 0 || action.width() > usize::from(area.width) {
+            review.ready.set(false);
+            return Some(vec![Line::from("Enlarge terminal to review.")]);
         }
+        let rows = review_rows(area.width, [title.as_str(), id.as_str(), filter.as_str()]);
+        let end = rows.len().saturating_sub(height);
+        review.end.set(end);
+        let offset = review.offset.min(end);
+        review.ready.set(offset == end);
+        let mut lines = vec![Line::from(if offset < end {
+            "↓ more · Esc back"
+        } else {
+            action
+        })];
+        lines.extend(rows.into_iter().skip(offset).take(height).map(Line::from));
+        Some(lines)
     }
 
     pub(super) fn render(&self, lines: &mut Vec<Line<'_>>, area: Rect, theme: &Theme) {
         lines.push(Line::from("Saved event subscriptions"));
-        lines.push(Line::from(if self.confirming_delete {
-            "Delete this subscription and its queued events? Y delete · Esc cancel"
-        } else {
-            "↑/↓ select · Space pause or resume · Delete remove · R refresh · Esc back"
-        }));
+        lines.push(Line::from(
+            "↑/↓ select · Enter view filter and actions · R refresh · Esc back",
+        ));
         if let Some(error) = &self.error {
             lines.push(Line::styled(error.clone(), theme.error));
         }

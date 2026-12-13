@@ -1,7 +1,7 @@
 //! Wire fixtures for ext-events revision 537c03d0815f422ce2b347651185164d53abbd32.
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -16,10 +16,11 @@ use crate::mcp::http::Connection;
 use crate::mcp::outcomes::CallOutcomes;
 use crate::mcp::tests::{ExportDir, FixtureReply, Reply, Request, with_fixture};
 use crate::mcp::{
-    AuthMethod, EventSubscriptionEdit, McpSession, PluginConfig, Plugins, Registry,
-    SessionOverrides,
+    AuthMethod, EventSubscriptionEdit, McpSession, PluginChange, PluginConfig, PluginEdit, Plugins,
+    Registry, SessionOverride, SessionOverrides,
 };
 use crate::project_trust::{self, ProjectTrust};
+use crate::session::SessionRecorder;
 use crate::workspace_execution::WorkspaceExecution;
 
 fn reply(request: &Request, result: Value) -> FixtureReply {
@@ -177,7 +178,115 @@ fn deployment_catalog() -> Value {
 }
 
 #[tokio::test]
+async fn explicitly_disabling_events_discards_pending_notices_but_preserves_history() {
+    let project = PollProject::new();
+    let fixture = project.project.join("events.py");
+    std::fs::write(&fixture, r"
+import json, sys
+
+for line in sys.stdin:
+    req = json.loads(line)
+    if req['method'] == 'server/discover':
+        result = {'supportedVersions':['2026-07-28'], 'capabilities':{'extensions':{'io.modelcontextprotocol/events':{}}}}
+    elif req['method'] == 'events/list':
+        result = {'resultType':'complete', 'events':[{'name':'deploy','delivery':['poll'],
+            'inputSchema':{'type':'object'},'payloadSchema':{'type':'object'}}]}
+    elif req['method'] == 'events/poll':
+        cursor = req['params']['cursor']
+        assert cursor in [None, 'old']
+        key = 'old' if cursor is None else 'new'
+        result = {'resultType':'complete', 'cursor':key, 'truncated':False, 'hasMore':False, 'nextPollMs':60000,
+            'events':[{'eventId':key, 'name':'deploy', 'timestamp':'2026-02-19T15:30:00Z', 'data':{}}]}
+    else:
+        raise AssertionError(req['method'])
+    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
+").unwrap();
+    std::fs::write(
+        project.home.join("config.toml"),
+        format!(
+            r#"
+[mcp]
+default = ["fixture"]
+[mcp.servers.fixture]
+command = "python3"
+args = [{}]
+events = true
+"#,
+            json!(fixture)
+        ),
+    )
+    .unwrap();
+    let connect = async |settings| {
+        Plugins::new(
+            McpSession::load(
+                Some(&project.home),
+                &project.project,
+                &mut SessionOverrides::default(),
+                WorkspaceExecution::open(),
+                settings,
+            )
+            .await
+            .unwrap(),
+        )
+    };
+    let plugins = connect(None).await;
+    let review = plugins
+        .review_event_poll("fixture", "deploy", json!({}))
+        .await
+        .unwrap();
+    plugins.save_event_poll(review).unwrap();
+    let (send, mut recv) = mpsc::channel(1);
+    tokio::select! {
+        wake = time::timeout(Duration::from_secs(5), recv.recv()) => assert_eq!(wake.unwrap(), Some(())),
+        result = plugins.run_event_polls(send) => panic!("polling stopped early: {result:?}"),
+    }
+    let peer = connect(Some(BTreeSet::new())).await;
+    peer.dispatch_event_notices(|_| panic!("an unselected server displayed a notice"))
+        .unwrap();
+    let recorder = SessionRecorder::new(None, &project.project, "events-test", "test");
+    let change = async |plugins: &Plugins, enabled| {
+        let choice = if enabled {
+            SessionOverride::On
+        } else {
+            SessionOverride::Off
+        };
+        plugins
+            .apply(
+                "fixture".to_owned(),
+                PluginEdit::Selection(PluginChange::Session(Some(choice))),
+                &mut Vec::new(),
+                &recorder,
+            )
+            .await
+            .unwrap()
+            .0
+    };
+    let off = change(&plugins, false).await;
+    assert!(off.event_servers().is_empty());
+    let on = change(&off, true).await;
+    on.dispatch_event_notices(|_| panic!("re-enabling delivered a pre-disable notice"))
+        .unwrap();
+    assert_eq!(on.event_subscriptions().unwrap()[0].queued, 1);
+    let (send, mut recv) = mpsc::channel(1);
+    tokio::select! {
+        wake = time::timeout(Duration::from_secs(5), recv.recv()) => assert_eq!(wake.unwrap(), Some(())),
+        result = on.run_event_polls(send) => panic!("polling stopped early: {result:?}"),
+    }
+    let mut delivered = 0;
+    on.dispatch_event_notices(|notice| delivered += notice.count)
+        .unwrap();
+    assert_eq!(delivered, 1);
+    assert_eq!(on.event_subscriptions().unwrap()[0].queued, 2);
+}
+
+#[tokio::test]
 async fn poll_floor_applies_after_rate_limit_and_revocation_discards_pending_notice() {
+    for status in ["429 Too Many Requests", "503 Service Unavailable"] {
+        poll_retry_preserves_checkpoint(status).await;
+    }
+}
+
+async fn poll_retry_preserves_checkpoint(status: &'static str) {
     let project = PollProject::new();
     let first = Cell::new(None::<time::Instant>);
     let step = Cell::new(0);
@@ -189,17 +298,22 @@ async fn poll_floor_applies_after_rate_limit_and_revocation_discards_pending_not
                 let i = step.get();
                 step.set(i + 1);
                 match i {
-                    0 => {
-                        first.set(Some(time::Instant::now()));
-                        FixtureReply::Send(Reply { status: "429 Too Many Requests", ..Reply::json(json!({})) })
-                    }
+                    0 => reply(request, json!({"resultType":"complete", "cursor":"before", "truncated":false,
+                        "hasMore":true, "nextPollMs":0, "events":[]})),
                     1 => {
+                        assert_eq!(request.body()["params"]["cursor"], "before");
+                        first.set(Some(time::Instant::now()));
+                        FixtureReply::Send(Reply { status, ..Reply::json(json!({"jsonrpc":"2.0", "id":request.body()["id"],
+                            "error":{"code":-32603, "message":"temporarily unavailable"}})) })
+                    }
+                    2 => {
                         assert!(first.get().unwrap().elapsed() >= Duration::from_secs(5));
+                        assert_eq!(request.body()["params"]["cursor"], "before");
                         reply(request, json!({"resultType":"complete", "cursor":"one", "truncated":false, "hasMore":false, "nextPollMs":0,
                             "events":[{"eventId":"one", "name":"deploy", "timestamp":"2026-02-19T15:30:00Z", "data":{}}]}))
                     }
-                    2 => FixtureReply::Send(Reply::json(json!({"jsonrpc":"2.0", "id":request.body()["id"],
-                        "error":{"code":-32024, "message":"revoked"}}))),
+                    3 => FixtureReply::Send(Reply { status:"503 Service Unavailable", ..Reply::json(json!({"jsonrpc":"2.0", "id":request.body()["id"],
+                        "error":{"code":-32024, "message":"revoked"}})) }),
                     _ => panic!("subscription polled after revocation"),
                 }
             }
@@ -216,10 +330,11 @@ async fn poll_floor_applies_after_rate_limit_and_revocation_discards_pending_not
         let state = || plugins.event_subscriptions().unwrap().pop().unwrap();
         let checks = async {
             while state().error.is_none() { tokio::task::yield_now().await; }
-            assert!(state().error.unwrap().contains("429"));
+            assert!(state().enabled, "transient HTTP error paused the subscription: {status}");
+            assert!(state().error.unwrap().contains(&status[..3]));
             time::pause();
             time::advance(Duration::from_secs(4)).await;
-            assert_eq!(step.get(), 1);
+            assert_eq!(step.get(), 2);
             time::advance(Duration::from_secs(2)).await;
             time::resume();
             recv.recv().await.unwrap();
@@ -241,7 +356,7 @@ async fn poll_floor_applies_after_rate_limit_and_revocation_discards_pending_not
             .iter()
             .filter(|request| request.body()["method"] == "events/poll")
             .count(),
-        3
+        4
     );
 }
 

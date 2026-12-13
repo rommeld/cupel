@@ -439,7 +439,7 @@ impl PluginConfig {
         )
     }
 
-    fn selection(&self, id: &str) -> (bool, SelectionSource) {
+    pub(super) fn selection(&self, id: &str) -> (bool, SelectionSource) {
         let overrides = self.overrides.for_registry(&self.registry);
         self.selection_with_overrides(id, &overrides)
     }
