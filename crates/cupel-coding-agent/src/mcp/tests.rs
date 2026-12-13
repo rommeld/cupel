@@ -97,6 +97,7 @@ impl Reply {
 
 pub(super) enum FixtureReply {
     Send(Reply),
+    Stream(tokio::sync::mpsc::UnboundedSender<(Value, TcpStream)>),
     Paused(Reply, std::sync::Arc<tokio::sync::Barrier>),
     Disconnect,
     Stall,
@@ -171,6 +172,9 @@ pub(super) async fn with_fixture<T>(
             let request = Request::read(&mut socket).await;
             match respond(&request) {
                 FixtureReply::Send(reply) => reply.write(&mut socket).await,
+                FixtureReply::Stream(sender) => {
+                    sender.send((request.body.clone(), socket)).unwrap();
+                }
                 FixtureReply::Paused(reply, barrier) => {
                     barrier.wait().await;
                     barrier.wait().await;

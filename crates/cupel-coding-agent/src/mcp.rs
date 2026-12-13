@@ -30,12 +30,14 @@ pub use artifacts::ArtifactExportError;
 pub(crate) use artifacts::ArtifactStore;
 pub use broker::{BrokerError, serve_broker};
 pub use events::state::{EventSubscription, EventSubscriptionEdit};
+pub use events::turn::EventTurn;
 pub use events::{DeliveryMode, EventCatalog, EventError, EventType};
 pub use grants::{Grant as WriteGrant, GrantError};
 pub use plugins::{
     AccountStatus, PluginChange, PluginEdit, PluginEditError, PluginRow, PluginView, Plugins,
     ReadGrant, SessionOverrides, register_server,
 };
+pub use session::event_service::serve_events;
 pub use session::{EventPollNotice, EventPollReview, ServerStatus};
 pub(crate) use session::{McpSession, StartupError};
 pub(crate) use skills::{SkillPolicy, is_remote_skill_result};
@@ -302,6 +304,7 @@ pub struct Registry {
     global_defaults: BTreeSet<String>,
     project_defaults: BTreeMap<String, ProjectDefaults>,
     event_poll_floor_ms: Option<u64>,
+    event_worker: Option<events::WorkerConfig>,
 }
 
 #[derive(Clone)]
@@ -330,6 +333,7 @@ struct RegistryConfig {
     servers: BTreeMap<String, ServerConfig>,
     projects: BTreeMap<String, ProjectDefaults>,
     event_poll_floor_ms: Option<u64>,
+    event_worker: Option<events::WorkerConfig>,
 }
 
 #[derive(Deserialize)]
@@ -526,6 +530,7 @@ impl Registry {
             global_defaults: mcp.default,
             project_defaults: mcp.projects,
             event_poll_floor_ms: mcp.event_poll_floor_ms,
+            event_worker: mcp.event_worker,
         };
         for (id, config) in mcp.servers {
             let server = match config {

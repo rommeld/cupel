@@ -45,6 +45,7 @@ use crate::tools::ask_user::{Answer, McpReview, PendingQuestion};
 use crate::workspace_execution::WorkspaceExecution;
 
 pub(super) mod event_poll;
+pub(super) mod event_service;
 mod skill_read;
 use event_poll::EventPolls;
 pub use event_poll::{EventPollNotice, EventPollReview};

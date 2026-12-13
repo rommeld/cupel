@@ -272,9 +272,47 @@ impl Plugins {
         name: &str,
         arguments: serde_json::Value,
     ) -> Result<EventPollReview, EventError> {
-        self.event_polls()?
-            .review_event_poll(id, name, arguments)
+        self.review_event(id, name, arguments, crate::mcp::DeliveryMode::Poll, None)
             .await
+    }
+
+    /// Validate a subscription without starting it. No instructions means notification only.
+    pub async fn review_event(
+        &self,
+        id: &str,
+        name: &str,
+        arguments: serde_json::Value,
+        mode: crate::mcp::DeliveryMode,
+        instructions: Option<String>,
+    ) -> Result<EventPollReview, EventError> {
+        self.event_polls()?
+            .review_event_poll(id, name, arguments, mode, instructions)
+            .await
+    }
+
+    #[must_use]
+    pub fn supports_webhook(&self, id: &str) -> bool {
+        self.event_polls()
+            .is_ok_and(|events| events.worker_for(id).is_some())
+    }
+
+    /// Claim one authorized local turn when the interactive session is idle.
+    pub fn take_event_turn(&self) -> Result<Option<crate::mcp::EventTurn>, EventError> {
+        use crate::mcp::events::state::TurnTarget;
+
+        let events = self.event_polls()?;
+        events
+            .event_store()?
+            .take_turn(TurnTarget::Interactive, |s| events.permits(s))
+    }
+
+    #[must_use]
+    pub fn turn_current(&self, turn: &crate::mcp::EventTurn) -> bool {
+        self.event_polls().is_ok_and(|events| {
+            events
+                .event_store()
+                .is_ok_and(|store| events.turn_current(&store, turn))
+        })
     }
 
     /// Saves the reviewed subscription without granting any tool permissions.
@@ -294,7 +332,7 @@ impl Plugins {
         self.event_polls()?.event_store()?.edit(id, edit)
     }
 
-    /// Drives notifications-only polling. Drop the future to stop polling.
+    /// Drives local poll and push subscriptions. Drop the future to cancel delivery.
     pub async fn run_event_polls(&self, notices: mpsc::Sender<()>) -> Result<(), EventError> {
         self.event_polls()?.run_event_polls(notices).await
     }

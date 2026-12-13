@@ -231,7 +231,9 @@ impl Connection {
                 transport.request(method, params).await?
             }
         };
-        if result["resultType"] != "complete" {
+        if result["resultType"] != "complete"
+            && !(method == "events/unsubscribe" && result == json!({}))
+        {
             return Err(DiscoveryError::UnsupportedResultType.into());
         }
         Ok(result)
@@ -542,6 +544,44 @@ impl Connection {
 }
 
 impl HttpConnection {
+    pub(super) async fn open_stream(
+        &self,
+        params: Value,
+        headers: HeaderMap,
+        permits: impl Fn() -> bool,
+    ) -> Result<(u32, Response), EventError> {
+        if self.events.is_none() {
+            return Err(EventError::Unavailable);
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut request = self.prepare_post("events/stream", Some(id), params)?;
+        request.headers_mut().extend(headers);
+        let response = self.send(request, permits).await?;
+        let status = response.status();
+        if !status.is_success() {
+            if status.is_server_error()
+                && matches!(
+                    read_reply_body(response, id, MAX_REPLY_BYTES).await,
+                    Err(DiscoveryError::Rpc(-32024))
+                )
+            {
+                return Err(EventError::Rejected(-32024));
+            }
+            return Err(EventError::Http(status));
+        }
+        let mime = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .map(str::trim);
+        if !mime.is_some_and(|s| s.eq_ignore_ascii_case("text/event-stream")) {
+            read_reply_body(response, id, MAX_REPLY_BYTES).await?;
+            return Err(EventError::InvalidReply);
+        }
+        Ok((id, response))
+    }
+
     fn new(client: Client, endpoint: Url, account: Option<Account>) -> Self {
         Self {
             client,
