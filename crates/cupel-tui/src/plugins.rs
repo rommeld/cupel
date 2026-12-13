@@ -15,6 +15,9 @@ mod registration;
 use registration::RegistrationFlow;
 mod account;
 use account::AccountForm;
+mod events;
+pub(crate) use events::EventLoad;
+use events::{EventBrowser, SavedSubscriptions};
 
 const CHOICES: [(&str, PluginChange); 8] = [
     ("Session → Inherit", PluginChange::Session(None)),
@@ -50,6 +53,8 @@ pub(crate) struct Popup {
     registration: Option<RegistrationFlow>,
     account: Option<AccountForm>,
     grants: Option<GrantList>,
+    events: Option<EventBrowser>,
+    subscriptions: Option<SavedSubscriptions>,
     error: Option<String>,
 }
 
@@ -83,6 +88,7 @@ enum MenuAction {
     Remove,
     SignIn,
     SignOut,
+    Events,
 }
 
 fn actions(
@@ -104,6 +110,13 @@ fn actions(
         )
         .chain([("Remove registration", MenuAction::Remove)])
         .chain(
+            plugins
+                .event_servers()
+                .iter()
+                .any(|id| id == row.id)
+                .then_some(("Browse event types", MenuAction::Events)),
+        )
+        .chain(
             (plugins.can_manage_accounts() && row.server.has_managed_account())
                 .then_some([
                     (account, MenuAction::SignIn),
@@ -119,6 +132,19 @@ impl Popup {
         self.error = Some(error);
     }
 
+    pub(crate) async fn next_event(&mut self) -> EventLoad {
+        match &mut self.events {
+            Some(events) => events.next_event().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    pub(crate) fn finish_event_load(&mut self, result: EventLoad) {
+        if let Some(events) = &mut self.events {
+            events.finish(result);
+        }
+    }
+
     fn matching<'a>(&self, rows: impl Iterator<Item = PluginRow<'a>>) -> Vec<PluginRow<'a>> {
         let query = self.query.to_lowercase();
         rows.filter(|row| {
@@ -129,6 +155,18 @@ impl Popup {
     }
 
     pub(crate) fn on_event(&mut self, event: &Event, plugins: &Plugins) -> Action {
+        if let Some(subscriptions) = &mut self.subscriptions {
+            if !subscriptions.on_event(event, plugins) {
+                self.subscriptions = None;
+            }
+            return Action::KeepOpen;
+        }
+        if let Some(events) = &mut self.events {
+            if !events.on_event(event, plugins) {
+                self.events = None;
+            }
+            return Action::KeepOpen;
+        }
         if let Some(grants) = &mut self.grants {
             if let Event::Key(key) = event
                 && key.kind == KeyEventKind::Press
@@ -231,6 +269,10 @@ impl Popup {
                                 self.registration = Some(RegistrationFlow::remove(&row));
                                 return Action::KeepOpen;
                             }
+                            MenuAction::Events => {
+                                self.events = Some(EventBrowser::open(&row, plugins));
+                                return Action::KeepOpen;
+                            }
                             MenuAction::SignIn | MenuAction::SignOut => {
                                 self.account = Some(AccountForm::new(
                                     &row,
@@ -249,6 +291,9 @@ impl Popup {
                 KeyCode::Esc => return Action::Close,
                 KeyCode::Char('r') if key.modifiers == KeyModifiers::CONTROL => {
                     self.registration = Some(RegistrationFlow::register());
+                }
+                KeyCode::Char('e') if key.modifiers == KeyModifiers::CONTROL => {
+                    self.subscriptions = Some(SavedSubscriptions::open(plugins));
                 }
                 KeyCode::Char('g') if key.modifiers == KeyModifiers::CONTROL => {
                     let mut entries = Vec::new();
@@ -308,6 +353,15 @@ impl Popup {
         let inner = block.inner(area);
         frame.render_widget(Clear, area);
         frame.render_widget(block, area);
+        if let Some(lines) = self
+            .events
+            .as_ref()
+            .and_then(|events| events.review_lines(inner))
+            .or_else(|| self.subscriptions.as_ref()?.review_lines(inner))
+        {
+            frame.render_widget(Paragraph::new(lines).style(theme.popup), inner);
+            return;
+        }
         let project = plugins.project().map_or_else(
             || "(unavailable)".into(),
             |path| label(&path.to_string_lossy()),
@@ -318,6 +372,10 @@ impl Popup {
             account.render(&mut lines, theme);
         } else if let Some(registration) = &self.registration {
             registration.render(&mut lines, theme);
+        } else if let Some(events) = &self.events {
+            events.render(&mut lines, inner, theme);
+        } else if let Some(subscriptions) = &self.subscriptions {
+            subscriptions.render(&mut lines, inner, theme);
         } else if let Some(grants) = &self.grants {
             lines.push(Line::from("Remembered approvals"));
             lines.push(Line::from(
@@ -358,7 +416,7 @@ impl Popup {
         } else {
             lines.push(Line::from(format!("Search: {}", self.query)));
             lines.push(Line::from(
-                "↑/↓ select · Enter actions · Ctrl+R register · Ctrl+G approvals · Esc close",
+                "↑/↓ select · Enter actions · Ctrl+R register · Ctrl+G approvals · Ctrl+E events · Esc close",
             ));
             if !rows.is_empty() {
                 let selected = self.selected.min(rows.len() - 1);

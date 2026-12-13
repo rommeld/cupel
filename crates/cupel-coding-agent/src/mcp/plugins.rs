@@ -5,16 +5,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use thiserror::Error;
+use tokio::sync::mpsc;
 use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value};
 
 use cupel_agent::types::AgentTool;
 
+use crate::mcp::events::{EventCatalog, EventError};
 use crate::mcp::grants::{Grant, Kind, Store};
+use crate::mcp::session::event_poll::EventPolls;
 use crate::mcp::{AccountAction, AccountError, SkillPolicy, account};
 use crate::mcp::{
     AuthMethod, ConfigError, GrantError, LoadError, McpSession, PluginConfig, Registry, Selection,
     SelectionSource, Server, ServerStatus, SessionOverride, WriteGrant,
 };
+use crate::mcp::{EventPollNotice, EventPollReview, EventSubscription, EventSubscriptionEdit};
 use crate::session::SessionRecorder;
 use crate::skills::Skill;
 
@@ -247,6 +251,70 @@ impl Plugins {
         plugin_rows(self.config(), self.statuses())
     }
 
+    /// Returns enabled registrations that negotiated MCP Events.
+    #[must_use]
+    pub fn event_servers(&self) -> Vec<String> {
+        self.0
+            .as_ref()
+            .map_or_else(Vec::new, |session| session.event_servers())
+    }
+
+    /// Refreshes the Events catalog on the current registration, without subscribing.
+    pub async fn event_catalog(&self, id: &str) -> Result<EventCatalog, EventError> {
+        let session = self.0.as_ref().ok_or(EventError::Unavailable)?;
+        session.event_catalog(id).await
+    }
+
+    /// Validates a proposed poll subscription against a fresh catalog. Does not start polling.
+    pub async fn review_event_poll(
+        &self,
+        id: &str,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<EventPollReview, EventError> {
+        self.event_polls()?
+            .review_event_poll(id, name, arguments)
+            .await
+    }
+
+    /// Saves the reviewed subscription without granting any tool permissions.
+    pub fn save_event_poll(&self, review: EventPollReview) -> Result<(), EventError> {
+        self.event_polls()?.save_event_poll(review)
+    }
+
+    pub fn event_subscriptions(&self) -> Result<Vec<EventSubscription>, EventError> {
+        self.event_polls()?.event_store()?.list()
+    }
+
+    pub fn edit_event_subscription(
+        &self,
+        id: &str,
+        edit: EventSubscriptionEdit,
+    ) -> Result<(), EventError> {
+        self.event_polls()?.event_store()?.edit(id, edit)
+    }
+
+    /// Drives notifications-only polling. Drop the future to stop polling.
+    pub async fn run_event_polls(&self, notices: mpsc::Sender<()>) -> Result<(), EventError> {
+        self.event_polls()?.run_event_polls(notices).await
+    }
+
+    /// Displays and acknowledges pending notices for current subscriptions.
+    /// The callback runs under the store lock. It must not call back into the event store.
+    pub fn dispatch_event_notices(
+        &self,
+        display: impl FnMut(EventPollNotice),
+    ) -> Result<(), EventError> {
+        self.event_polls()?.dispatch_notices(display)
+    }
+
+    fn event_polls(&self) -> Result<EventPolls<'_>, EventError> {
+        self.0
+            .as_deref()
+            .map(EventPolls)
+            .ok_or(EventError::Unavailable)
+    }
+
     #[must_use]
     pub fn view(&self) -> PluginView<'_> {
         PluginView {
@@ -371,7 +439,7 @@ impl PluginConfig {
         )
     }
 
-    fn selection(&self, id: &str) -> (bool, SelectionSource) {
+    pub(super) fn selection(&self, id: &str) -> (bool, SelectionSource) {
         let overrides = self.overrides.for_registry(&self.registry);
         self.selection_with_overrides(id, &overrides)
     }
@@ -594,8 +662,11 @@ fn write_registration(
     let registration = table(table(mcp, "servers")?, id)?;
     let nonce = getrandom::u64().map_err(|_random| PluginEditError::BindingRevision)?;
     let revision = format!("{nonce:016x}");
-    for key in ["url", "auth", "command", "args", "all_tools"] {
+    for key in ["url", "auth", "command", "args", "all_tools", "events"] {
         registration.remove(key);
+    }
+    if server.events {
+        registration.insert("events", toml_edit::value(true));
     }
     match &server.transport {
         crate::mcp::Transport::Https(url) => {

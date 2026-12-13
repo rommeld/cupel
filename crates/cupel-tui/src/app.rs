@@ -116,6 +116,7 @@ pub struct App {
     plugin_popup: Option<Popup>,
     pending_plugin: Option<(String, PluginEdit)>,
     plugin_account: Option<PluginAccountTask>,
+    plugin_polls: Option<PluginPollTask>,
     plugin_overrides: SessionOverrides,
 }
 
@@ -225,7 +226,11 @@ pub enum AppEvent {
     Question(Option<PendingQuestion>),
     Usage(Result<HistoryUsage, tokio::task::JoinError>),
     PluginAccount(Result<PluginAccountResult, tokio::task::JoinError>),
+    PluginEvents(PluginEventsResult),
+    PluginPoll(Option<()>),
 }
+
+pub struct PluginEventsResult(crate::plugins::EventLoad);
 
 pub struct PluginAccountResult {
     id: String,
@@ -240,6 +245,33 @@ struct PluginAccountTask {
 impl Drop for PluginAccountTask {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+struct PluginPollTask {
+    worker: tokio::task::JoinHandle<()>,
+    notices: tokio::sync::mpsc::Receiver<()>,
+}
+
+impl PluginPollTask {
+    fn start(plugins: &cupel_coding_agent::mcp::Plugins) -> Option<Self> {
+        if plugins.event_servers().is_empty() {
+            return None;
+        }
+        let plugins = plugins.clone();
+        let (sender, notices) = tokio::sync::mpsc::channel(1);
+        let worker = tokio::spawn(async move {
+            if let Err(error) = plugins.run_event_polls(sender).await {
+                tracing::warn!(%error, "MCP event polling stopped");
+            }
+        });
+        Some(Self { worker, notices })
+    }
+}
+
+impl Drop for PluginPollTask {
+    fn drop(&mut self) {
+        self.worker.abort();
     }
 }
 
@@ -371,6 +403,7 @@ impl App {
         let history = agent.state().messages;
         let mut app = Self {
             agent,
+            plugin_polls: PluginPollTask::start(&meta.plugins),
             meta,
             transcript: Transcript::default(),
             transcript_cache: TranscriptCache::default(),
@@ -523,6 +556,7 @@ impl App {
     }
 
     fn install_plugins(&mut self, plugins: cupel_coding_agent::mcp::Plugins) {
+        self.plugin_polls = PluginPollTask::start(&plugins);
         self.meta.plugins = plugins;
         let tools = self
             .agent
@@ -2636,6 +2670,8 @@ impl App {
         let questions = &mut self.questions;
         let usage_popup = &mut self.usage_popup;
         let plugin_account = &mut self.plugin_account;
+        let plugin_popup = &mut self.plugin_popup;
+        let plugin_polls = &mut self.plugin_polls;
         tokio::select! {
             event = async {
                 match run_events {
@@ -2667,6 +2703,18 @@ impl App {
                     None => std::future::pending().await,
                 }
             } => AppEvent::PluginAccount(result),
+            result = async {
+                match plugin_popup {
+                    Some(popup) => popup.next_event().await,
+                    None => std::future::pending().await,
+                }
+            } => AppEvent::PluginEvents(PluginEventsResult(result)),
+            result = async {
+                match plugin_polls {
+                    Some(task) => task.notices.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => AppEvent::PluginPoll(result),
         }
     }
 
@@ -2675,6 +2723,33 @@ impl App {
             AppEvent::Agent(event) => self.on_agent_event(event).await,
             AppEvent::Login(event) => self.on_login_event(event),
             AppEvent::Question(question) => self.on_question(question),
+            AppEvent::PluginEvents(PluginEventsResult(result)) => {
+                if let Some(popup) = &mut self.plugin_popup {
+                    popup.finish_event_load(result);
+                }
+            }
+            AppEvent::PluginPoll(Some(())) => {
+                let plugins = self.meta.plugins.clone();
+                if let Err(error) = plugins.dispatch_event_notices(|notice| {
+                    let server = crate::plugins::label(&notice.server);
+                    let event = crate::plugins::label(&notice.event);
+                    let gap = if notice.gap {
+                        " · replay gap reported"
+                    } else {
+                        ""
+                    };
+                    self.notice(format!(
+                        "MCP Events: {server} · {event} · {} received{gap}",
+                        notice.count
+                    ));
+                }) {
+                    self.notice(format!("MCP Events: {error}"));
+                }
+            }
+            AppEvent::PluginPoll(None) => {
+                self.plugin_polls = None;
+                self.notice("MCP event polling stopped. Check saved subscriptions in /plugin.");
+            }
             AppEvent::Usage(result) => {
                 if let Some(popup) = &mut self.usage_popup {
                     popup.finish_loading(result);

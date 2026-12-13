@@ -11,6 +11,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
+use crate::mcp::events::Capability;
 use crate::mcp::http::{self, DiscoveryError, MAX_REPLY_BYTES};
 
 type Answer = oneshot::Sender<Result<Value, DiscoveryError>>;
@@ -23,8 +24,11 @@ struct Exchange {
 
 pub(super) struct StdioConnection {
     requests: mpsc::Sender<Exchange>,
+    event_requests: mpsc::Sender<Exchange>,
     _shutdown: DropGuard,
     modern: bool,
+    events_opt_in: bool,
+    events: Option<Capability>,
 }
 
 impl StdioConnection {
@@ -32,8 +36,10 @@ impl StdioConnection {
         command: &str,
         args: &[String],
         cwd: &Path,
+        events_opt_in: bool,
     ) -> Result<(Self, String, bool), DiscoveryError> {
         let mut transport = Self::spawn(command, args, cwd)?;
+        transport.events_opt_in = events_opt_in;
         let discovery = tokio::time::timeout(
             Duration::from_secs(2),
             transport.request("server/discover", json!({})),
@@ -84,7 +90,14 @@ impl StdioConnection {
             .or_else(|| server_info["name"].as_str())
             .and_then(http::sanitize_title)
             .unwrap_or_else(|| "Local MCP server".into());
+        if events_opt_in && transport.modern {
+            transport.events = Capability::from_discovery(&info);
+        }
         Ok((transport, title, capabilities.contains_key("tools")))
+    }
+
+    pub(super) fn events(&self) -> Option<Capability> {
+        self.events
     }
 
     fn spawn(command: &str, args: &[String], cwd: &Path) -> Result<Self, DiscoveryError> {
@@ -102,6 +115,7 @@ impl StdioConnection {
         let stdin = child.stdin.take().ok_or_else(disconnected)?;
         let stdout = child.stdout.take().ok_or_else(disconnected)?;
         let (requests, receiver) = mpsc::channel(1);
+        let (event_requests, event_receiver) = mpsc::channel(1);
         let process = LocalProcess(child);
         let shutdown = CancellationToken::new();
         let guard = shutdown.clone().drop_guard();
@@ -109,7 +123,7 @@ impl StdioConnection {
             let _process = process;
             tokio::select! {
                 () = shutdown.cancelled() => (),
-                _ = serve(stdin, stdout, receiver) => (),
+                _ = serve(stdin, stdout, receiver, event_receiver) => (),
             }
             // Give the whole group time to exit on EOF, including children started
             // by a launcher. Keeping the leader unreaped pins the group ID until
@@ -118,8 +132,11 @@ impl StdioConnection {
         });
         Ok(Self {
             requests,
+            event_requests,
             _shutdown: guard,
             modern: true,
+            events_opt_in: false,
+            events: None,
         })
     }
 
@@ -129,17 +146,21 @@ impl StdioConnection {
         mut params: Value,
     ) -> Result<Value, DiscoveryError> {
         if self.modern {
-            params["_meta"] = http::request_metadata();
+            params["_meta"] = http::request_metadata(self.events_opt_in);
         }
         let (answer, response) = oneshot::channel();
-        self.requests
-            .send(Exchange {
-                method: method.to_owned(),
-                params,
-                answer,
-            })
-            .await
-            .map_err(|_closed| disconnected())?;
+        let lane = if self.events.is_some() && method.starts_with("events/") {
+            &self.event_requests
+        } else {
+            &self.requests
+        };
+        lane.send(Exchange {
+            method: method.to_owned(),
+            params,
+            answer,
+        })
+        .await
+        .map_err(|_closed| disconnected())?;
         response.await.map_err(|_closed| disconnected())?
     }
 }
@@ -198,45 +219,36 @@ async fn serve(
     mut stdin: ChildStdin,
     stdout: ChildStdout,
     mut requests: mpsc::Receiver<Exchange>,
+    mut event_requests: mpsc::Receiver<Exchange>,
 ) -> Result<(), DiscoveryError> {
     let mut stdout = BufReader::new(stdout);
     let mut line = Vec::new();
-    let mut pending: Option<Answer> = None;
+    let mut ordinary = None;
+    let mut events = None;
     let mut id = 0_u32;
     loop {
         tokio::select! {
-            exchange = requests.recv(), if pending.is_none() => {
-                let Some(Exchange { method, params, answer }) = exchange else {
-                    return Ok(());
-                };
-                if answer.is_closed() {
-                    continue;
-                }
-                let mut message = json!({"jsonrpc": "2.0", "method": method, "params": params});
-                if method.starts_with("notifications/") {
-                    write_message(&mut stdin, message).await?;
-                    let _ = answer.send(Ok(Value::Null));
-                } else {
-                    id = id.checked_add(1).ok_or(DiscoveryError::InvalidReply)?;
-                    message["id"] = json!(id);
-                    write_message(&mut stdin, message).await?;
-                    pending = Some(answer);
-                }
+            exchange = requests.recv(), if ordinary.is_none() => {
+                let Some(exchange) = exchange else { return Ok(()); };
+                ordinary = dispatch(&mut stdin, &mut id, exchange).await?;
             }
-            () = async { if let Some(answer) = &mut pending { answer.closed().await; } }, if pending.is_some() => {
-                pending = None;
-                let cancel = json!({
-                    "jsonrpc": "2.0",
-                    "method": "notifications/cancelled",
-                    "params": {"requestId": id},
-                });
-                write_message(&mut stdin, cancel).await?;
+            exchange = event_requests.recv(), if events.is_none() => {
+                let Some(exchange) = exchange else { return Ok(()); };
+                events = dispatch(&mut stdin, &mut id, exchange).await?;
+            }
+            request_id = cancelled(&mut ordinary) => {
+                ordinary = None;
+                send_cancel(&mut stdin, request_id).await?;
+            }
+            request_id = cancelled(&mut events) => {
+                events = None;
+                send_cancel(&mut stdin, request_id).await?;
             }
             message = read_message(&mut stdout, &mut line) => {
                 match message {
-                    Ok(message) => handle_message(&mut stdin, message, id, &mut pending).await?,
+                    Ok(message) => handle_message(&mut stdin, message, id, [&mut ordinary, &mut events]).await?,
                     Err(error) => {
-                        if let Some(answer) = pending.take() {
+                        if let Some((_, answer)) = ordinary.take().or_else(|| events.take()) {
                             let _ = answer.send(Err(error));
                         }
                         return Ok(());
@@ -247,11 +259,58 @@ async fn serve(
     }
 }
 
+type Pending = Option<(u32, Answer)>;
+
+async fn dispatch(
+    stdin: &mut ChildStdin,
+    id: &mut u32,
+    exchange: Exchange,
+) -> Result<Pending, DiscoveryError> {
+    let Exchange {
+        method,
+        params,
+        answer,
+    } = exchange;
+    if answer.is_closed() {
+        return Ok(None);
+    }
+    let mut message = json!({"jsonrpc": "2.0", "method": method, "params": params});
+    if method.starts_with("notifications/") {
+        write_message(stdin, message).await?;
+        let _ = answer.send(Ok(Value::Null));
+        return Ok(None);
+    }
+    *id = id.checked_add(1).ok_or(DiscoveryError::InvalidReply)?;
+    message["id"] = json!(*id);
+    write_message(stdin, message).await?;
+    Ok(Some((*id, answer)))
+}
+
+async fn cancelled(pending: &mut Pending) -> u32 {
+    match pending {
+        Some((id, answer)) => {
+            answer.closed().await;
+            *id
+        }
+        None => std::future::pending().await,
+    }
+}
+
+async fn send_cancel(stdin: &mut ChildStdin, id: u32) -> Result<(), DiscoveryError> {
+    write_message(
+        stdin,
+        json!({
+            "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id},
+        }),
+    )
+    .await
+}
+
 async fn handle_message(
     stdin: &mut ChildStdin,
     message: Value,
     id: u32,
-    pending: &mut Option<Answer>,
+    lanes: [&mut Pending; 2],
 ) -> Result<(), DiscoveryError> {
     if message["jsonrpc"] != "2.0" {
         return Err(DiscoveryError::InvalidReply);
@@ -273,12 +332,17 @@ async fn handle_message(
         return Err(DiscoveryError::InvalidReply);
     }
     // A legacy server can finish a cancelled request after our next request started.
-    if reply_id == u64::from(id)
-        && let Some(answer) = pending.take()
-    {
-        let result = http::decode_envelope(message, id, false)
-            .and_then(|result| result.ok_or(DiscoveryError::InvalidReply));
-        let _ = answer.send(result);
+    for pending in lanes {
+        if pending
+            .as_ref()
+            .is_some_and(|(id, _)| reply_id == u64::from(*id))
+            && let Some((id, answer)) = pending.take()
+        {
+            let result = http::decode_envelope(message, id, false)
+                .and_then(|result| result.ok_or(DiscoveryError::InvalidReply));
+            let _ = answer.send(result);
+            break;
+        }
     }
     Ok(())
 }

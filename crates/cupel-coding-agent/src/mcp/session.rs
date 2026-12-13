@@ -30,6 +30,7 @@ use crate::mcp::catalog::{
     self, CatalogTool, DirectCall, MAX_QUERY_BYTES, PYTHON_HEADER, ToolAccess,
 };
 use crate::mcp::dispatch::{RunBlocks, Selection as RunSelection, WireValidators};
+use crate::mcp::events::{EventCatalog, EventError};
 use crate::mcp::grants::{Grant, Kind, Records, Store as GrantStore};
 use crate::mcp::http::{self, Connection, DiscoveredTools, HttpAccess, WireTool};
 use crate::mcp::outcomes::CallOutcomes;
@@ -43,7 +44,10 @@ use crate::skills::Skill;
 use crate::tools::ask_user::{Answer, McpReview, PendingQuestion};
 use crate::workspace_execution::WorkspaceExecution;
 
+pub(super) mod event_poll;
 mod skill_read;
+use event_poll::EventPolls;
+pub use event_poll::{EventPollNotice, EventPollReview};
 use skill_read::SessionSkills;
 #[cfg(test)]
 mod tests;
@@ -63,6 +67,8 @@ pub(crate) enum StartupError {
     Directory { path: PathBuf, source: io::Error },
     #[error(transparent)]
     Selection(#[from] ConfigError),
+    #[error("could not invalidate pending MCP event notices: {0}")]
+    EventState(#[source] EventError),
 }
 
 #[derive(Debug, Error)]
@@ -291,6 +297,46 @@ impl McpSession {
         self.config.as_ref()
     }
 
+    pub(super) fn event_servers(&self) -> Vec<String> {
+        let live = self.live_registry();
+        self.connected(&live)
+            .filter(|(id, server, _)| {
+                server.connection.events().is_some() && self.permits_events(id, server)
+            })
+            .map(|(id, _, _)| id.to_owned())
+            .collect()
+    }
+
+    pub(super) async fn event_catalog(&self, id: &str) -> Result<EventCatalog, EventError> {
+        let Some(ServerState::Ready(server)) = self.servers.get(id).map(Arc::as_ref) else {
+            return Err(EventError::Unavailable);
+        };
+        EventCatalog::list(&server.connection, || self.permits_events(id, server)).await
+    }
+
+    fn permits_events(&self, id: &str, server: &ReadyServer) -> bool {
+        if self.skills.policy().active() || !self.project_allows(server) {
+            return false;
+        }
+        let live = self.live_registry();
+        if live.allow_read(id, server).is_none() {
+            return false;
+        }
+        match (&live, &self.config) {
+            (LiveRegistry::Current(registry), Some(config)) => {
+                registry
+                    .selection(
+                        id,
+                        &config.project,
+                        &config.overrides.for_registry(registry),
+                        config.project_settings.as_ref(),
+                    )
+                    .0
+            }
+            _ => true,
+        }
+    }
+
     pub(super) fn trusted_accounts(&self) -> bool {
         self.skills.approval_channel().is_ok()
     }
@@ -365,6 +411,27 @@ impl McpSession {
                 && !retained.contains_key(id)
             {
                 server.retired.store(true, Ordering::Release);
+            }
+        }
+        if let Some(current) = &self.config {
+            for (id, server) in &current.registry.servers {
+                if server.events
+                    && current.selection(id).0
+                    && (!config.selection(id).0
+                        || config
+                            .registry
+                            .servers
+                            .get(id)
+                            .is_none_or(|next| !server.same_binding(next)))
+                {
+                    match EventPolls(self)
+                        .event_store()
+                        .and_then(|store| store.invalidate_server(id))
+                    {
+                        Ok(()) | Err(EventError::PrivateHome) => {}
+                        Err(error) => return Err(StartupError::EventState(error)),
+                    }
+                }
             }
         }
         let mut next = Self::discover_selected(
@@ -451,9 +518,14 @@ impl McpSession {
                     let discovery = async {
                         let endpoint = match &server.transport {
                             Transport::Stdio { command, args } => {
-                                return Connection::discover_stdio(command, args, project)
-                                    .await
-                                    .map_err(Unavailable::Connection);
+                                return Connection::discover_stdio(
+                                    command,
+                                    args,
+                                    project,
+                                    server.events,
+                                )
+                                .await
+                                .map_err(Unavailable::Connection);
                             }
                             Transport::Https(endpoint) => endpoint,
                         };
@@ -481,9 +553,15 @@ impl McpSession {
                         } else {
                             HttpAccess::Limited
                         };
-                        Connection::discover_with_access(client, endpoint.clone(), account, access)
-                            .await
-                            .map_err(Unavailable::Connection)
+                        Connection::discover_with_access(
+                            client,
+                            endpoint.clone(),
+                            account,
+                            access,
+                            server.events,
+                        )
+                        .await
+                        .map_err(Unavailable::Connection)
                     };
                     let result = match time::timeout_at(deadline, discovery).await {
                         Ok(result) => result,

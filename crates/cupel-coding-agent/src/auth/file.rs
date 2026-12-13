@@ -189,9 +189,24 @@ impl<'home> Directory<'home> {
         dest: &str,
         document: &impl serde::Serialize,
     ) -> Result<(), SaveError> {
+        self.replace_json_bytes(dest, serde_json::to_vec_pretty(document))
+    }
+
+    pub(crate) fn replace_compact_json(
+        &self,
+        dest: &str,
+        document: &impl serde::Serialize,
+    ) -> Result<(), SaveError> {
+        self.replace_json_bytes(dest, serde_json::to_vec(document))
+    }
+
+    fn replace_json_bytes(
+        &self,
+        dest: &str,
+        body: Result<Vec<u8>, serde_json::Error>,
+    ) -> Result<(), SaveError> {
         let path = self.home.join(dest);
-        let mut body = serde_json::to_vec_pretty(document)
-            .map_err(|_encode_error| io_error(&path, "cannot encode JSON"))?;
+        let mut body = body.map_err(|_encode_error| io_error(&path, "cannot encode JSON"))?;
         body.push(b'\n');
         if body.len() as u64 > LIMIT {
             return Err(io_error(&path, "file is too large"));

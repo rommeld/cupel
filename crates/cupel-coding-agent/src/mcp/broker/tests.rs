@@ -246,6 +246,7 @@ async fn broker_discovers_authorized_tools_across_reply_sized_pages() {
                     url.parse().unwrap(),
                     None,
                     HttpAccess::Broker,
+                    false,
                 )
                 .await
                 .expect("client must discover the paginated broker catalog");

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderValue};
+use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderValue};
 use reqwest::{Client, Request, Response, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -15,6 +15,7 @@ use cupel_core::sse::{ServerSentEvent, SseDecoder};
 
 use crate::auth::mcp::AuthError;
 use crate::mcp::account::Account;
+use crate::mcp::events::{self, Capability, EventError};
 use crate::mcp::grants::{GrantAccount, fingerprint};
 use crate::mcp::outcomes::CallOutcomes;
 use crate::mcp::stdio::StdioConnection;
@@ -163,6 +164,8 @@ pub(super) struct HttpConnection {
     title: Option<String>,
     supports_skills: bool,
     supports_catalog_revision: bool,
+    events_opt_in: bool,
+    events: Option<Capability>,
 }
 
 impl Connection {
@@ -175,6 +178,63 @@ impl Connection {
 
     pub(super) fn supports_skills(&self) -> bool {
         matches!(self, Self::Http(http) if http.supports_skills)
+    }
+
+    pub(super) fn events(&self) -> Option<Capability> {
+        match self {
+            Self::Http(http) => http.events,
+            Self::Stdio { transport, .. } => transport.events(),
+        }
+    }
+
+    pub(super) async fn event_request(
+        &self,
+        method: &str,
+        params: Value,
+        headers: HeaderMap,
+        permits: impl Fn() -> bool,
+    ) -> Result<Value, EventError> {
+        if self.events().is_none() {
+            return Err(EventError::Unavailable);
+        }
+        let result = match self {
+            Self::Http(http) => {
+                let id = http.next_id.fetch_add(1, Ordering::Relaxed);
+                let mut request = http.prepare_post(method, Some(id), params)?;
+                request.headers_mut().extend(headers);
+                let response = http.send(request, permits).await?;
+                let status = response.status();
+                if matches!(
+                    status,
+                    StatusCode::UNAUTHORIZED
+                        | StatusCode::FORBIDDEN
+                        | StatusCode::TOO_MANY_REQUESTS
+                ) || !(status.is_success()
+                    || status.is_client_error()
+                    || status.is_server_error())
+                {
+                    return Err(DiscoveryError::Status(status).into());
+                }
+                let result = read_reply_body(response, id, MAX_REPLY_BYTES).await;
+                match result {
+                    Err(error @ DiscoveryError::Rpc(-32024)) => return Err(error.into()),
+                    _ if status.is_server_error() => return Err(EventError::Http(status)),
+                    Err(error @ DiscoveryError::Rpc(_)) => return Err(error.into()),
+                    _ if !status.is_success() => return Err(EventError::Http(status)),
+                    other => other?,
+                }
+            }
+            Self::Stdio { transport, .. } => {
+                if !permits() {
+                    return Err(EventError::Unavailable);
+                }
+                transport.request(method, params).await?
+            }
+        };
+        if result["resultType"] != "complete" {
+            return Err(DiscoveryError::UnsupportedResultType.into());
+        }
+        Ok(result)
     }
 
     pub(super) fn account_current(&self) -> bool {
@@ -207,8 +267,10 @@ impl Connection {
         command: &str,
         args: &[String],
         cwd: &Path,
+        events: bool,
     ) -> Result<(Self, DiscoveredTools), DiscoveryError> {
-        let (transport, title, has_tools) = StdioConnection::connect(command, args, cwd).await?;
+        let (transport, title, has_tools) =
+            StdioConnection::connect(command, args, cwd, events).await?;
         let connection = Self::Stdio { transport, title };
         let tools = if has_tools {
             connection.list_tools().await?
@@ -223,7 +285,7 @@ impl Connection {
         endpoint: Url,
         account: Option<Account>,
     ) -> Result<(Self, DiscoveredTools), DiscoveryError> {
-        Self::discover_with_access(client, endpoint, account, HttpAccess::Limited).await
+        Self::discover_with_access(client, endpoint, account, HttpAccess::Limited, false).await
     }
 
     pub(super) async fn discover_with_access(
@@ -231,9 +293,11 @@ impl Connection {
         endpoint: Url,
         account: Option<Account>,
         access: HttpAccess,
+        events_opt_in: bool,
     ) -> Result<(Self, DiscoveredTools), DiscoveryError> {
         let mut connection = HttpConnection::new(client, endpoint, account);
         connection.access = access;
+        connection.events_opt_in = events_opt_in && !matches!(access, HttpAccess::Broker);
         let discovery = connection.open().await?;
         let server_info = match connection.protocol {
             Protocol::Modern => &discovery["_meta"]["io.modelcontextprotocol/serverInfo"],
@@ -247,6 +311,9 @@ impl Connection {
             && discovery["capabilities"]["extensions"][BROKER_EXTENSION]["version"] == 1;
         if matches!(access, HttpAccess::Broker) && !supports_broker {
             return Err(DiscoveryError::BrokerRequired);
+        }
+        if connection.events_opt_in && matches!(connection.protocol, Protocol::Modern) {
+            connection.events = Capability::from_discovery(&discovery);
         }
         connection.supports_catalog_revision = matches!(connection.protocol, Protocol::Modern)
             && discovery["capabilities"]["extensions"][CATALOG_REVISION_EXTENSION]["version"] == 1;
@@ -486,6 +553,8 @@ impl HttpConnection {
             title: None,
             supports_skills: false,
             supports_catalog_revision: false,
+            events_opt_in: false,
+            events: None,
         }
     }
 
@@ -633,7 +702,7 @@ impl HttpConnection {
         match &self.protocol {
             Protocol::Modern => {
                 let catalog_revision = params["_meta"][CATALOG_REVISION_EXTENSION].take();
-                params["_meta"] = request_metadata();
+                params["_meta"] = request_metadata(self.events_opt_in);
                 if !catalog_revision.is_null() {
                     params["_meta"][CATALOG_REVISION_EXTENSION] = catalog_revision;
                 }
@@ -641,7 +710,8 @@ impl HttpConnection {
                     .header(PROTOCOL_VERSION, MODERN_VERSION)
                     .header("mcp-method", method);
                 let name_field = match method {
-                    "tools/call" | "prompts/get" => Some("name"),
+                    "tools/call" | "prompts/get" | "events/poll" | "events/stream"
+                    | "events/subscribe" | "events/unsubscribe" => Some("name"),
                     "resources/read" => Some("uri"),
                     _ => None,
                 };
@@ -667,7 +737,7 @@ impl HttpConnection {
     }
 }
 
-fn encode_mcp_name(value: &str) -> Cow<'_, str> {
+pub(super) fn encode_mcp_name(value: &str) -> Cow<'_, str> {
     const PREFIX: &str = "=?base64?";
     const SUFFIX: &str = "?=";
 
@@ -692,12 +762,17 @@ pub(super) fn sanitize_title(title: &str) -> Option<String> {
     (!title.is_empty()).then(|| title.to_owned())
 }
 
-pub(super) fn request_metadata() -> Value {
-    json!({
+pub(super) fn request_metadata(events_opt_in: bool) -> Value {
+    let mut metadata = json!({
         "io.modelcontextprotocol/protocolVersion": MODERN_VERSION,
         "io.modelcontextprotocol/clientInfo": client_info(),
         "io.modelcontextprotocol/clientCapabilities": {},
-    })
+    });
+    if events_opt_in {
+        metadata["io.modelcontextprotocol/clientCapabilities"]["extensions"][events::EXTENSION] =
+            json!({});
+    }
+    metadata
 }
 
 pub(super) fn client_info() -> Value {

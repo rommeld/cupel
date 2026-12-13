@@ -20,6 +20,7 @@ use crate::mcp::{AuthMethod, McpSession, Registry, Server, ServerStatus};
 use crate::workspace_execution::WorkspaceExecution;
 
 mod code_mode;
+mod events;
 mod skills;
 mod stdio;
 mod write_grants;
@@ -138,6 +139,7 @@ pub(super) async fn with_fixture<T>(
                             format!("http://{addr}/{id}").parse().unwrap(),
                         ),
                         all_tools: false,
+                        events: false,
                         auth,
                         allow_read: BTreeSet::new(),
                         bearer_token_env_var: None,
@@ -149,7 +151,7 @@ pub(super) async fn with_fixture<T>(
             })
             .collect(),
         global_defaults: defaults.iter().map(|&id| id.to_owned()).collect(),
-        project_defaults: BTreeMap::new(),
+        ..Registry::default()
     };
     let stop = CancellationToken::new();
     let client = async {
