@@ -227,7 +227,7 @@ pub enum AppEvent {
     Usage(Result<HistoryUsage, tokio::task::JoinError>),
     PluginAccount(Result<PluginAccountResult, tokio::task::JoinError>),
     PluginEvents(PluginEventsResult),
-    PluginPoll(Option<cupel_coding_agent::mcp::EventPollNotice>),
+    PluginPoll(Option<()>),
 }
 
 pub struct PluginEventsResult(crate::plugins::EventLoad);
@@ -250,7 +250,7 @@ impl Drop for PluginAccountTask {
 
 struct PluginPollTask {
     worker: tokio::task::JoinHandle<()>,
-    notices: tokio::sync::mpsc::Receiver<cupel_coding_agent::mcp::EventPollNotice>,
+    notices: tokio::sync::mpsc::Receiver<()>,
 }
 
 impl PluginPollTask {
@@ -259,7 +259,7 @@ impl PluginPollTask {
             return None;
         }
         let plugins = plugins.clone();
-        let (sender, notices) = tokio::sync::mpsc::channel(16);
+        let (sender, notices) = tokio::sync::mpsc::channel(1);
         let worker = tokio::spawn(async move {
             if let Err(error) = plugins.run_event_polls(sender).await {
                 tracing::warn!(%error, "MCP event polling stopped");
@@ -2728,21 +2728,23 @@ impl App {
                     popup.finish_event_load(result);
                 }
             }
-            AppEvent::PluginPoll(Some(notice)) => {
-                if !self.meta.plugins.event_notice_current(&notice) {
-                    return;
+            AppEvent::PluginPoll(Some(())) => {
+                let plugins = self.meta.plugins.clone();
+                if let Err(error) = plugins.dispatch_event_notices(|notice| {
+                    let server = crate::plugins::label(&notice.server);
+                    let event = crate::plugins::label(&notice.event);
+                    let gap = if notice.gap {
+                        " · replay gap reported"
+                    } else {
+                        ""
+                    };
+                    self.notice(format!(
+                        "MCP Events: {server} · {event} · {} received{gap}",
+                        notice.count
+                    ));
+                }) {
+                    self.notice(format!("MCP Events: {error}"));
                 }
-                let server = crate::plugins::label(&notice.server);
-                let event = crate::plugins::label(&notice.event);
-                let gap = if notice.gap {
-                    " · replay gap reported"
-                } else {
-                    ""
-                };
-                self.notice(format!(
-                    "MCP Events: {server} · {event} · {} received{gap}",
-                    notice.count
-                ));
             }
             AppEvent::PluginPoll(None) => {
                 self.plugin_polls = None;

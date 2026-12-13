@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+use std::fs::File;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,7 +17,7 @@ use crate::mcp::session::{McpSession, ReadyServer, ServerState};
 use crate::mcp::{DeliveryMode, EventCatalog, EventError, Transport};
 
 const MAX_AGE_MS: u64 = 300_000;
-const POLL_FLOOR: Duration = Duration::from_secs(1);
+const CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_DRAIN: u8 = 8;
 
 pub struct EventPollReview {
@@ -43,9 +45,6 @@ pub struct EventPollNotice {
     pub event: String,
     pub count: usize,
     pub gap: bool,
-    pub subscription: String,
-    pub generation: String,
-    pub binding: String,
 }
 
 pub(in crate::mcp) struct EventPolls<'a>(pub &'a McpSession);
@@ -55,12 +54,22 @@ impl EventPolls<'_> {
         Store::for_project(self.0.config.as_ref().ok_or(EventError::PrivateHome)?)
     }
 
-    pub(in crate::mcp) fn notice_current(&self, notice: &EventPollNotice) -> bool {
-        self.live_event_binding(&notice.server)
-            .is_ok_and(|(_, binding)| binding == notice.binding)
-            && self
-                .event_store()
-                .is_ok_and(|store| store.still_active(&notice.subscription, &notice.generation))
+    pub(in crate::mcp) fn dispatch_notices(
+        &self,
+        mut display: impl FnMut(EventPollNotice),
+    ) -> Result<(), EventError> {
+        self.event_store()?.dispatch_pending(|subscription| {
+            if !self.permits(subscription) {
+                return false;
+            }
+            display(EventPollNotice {
+                server: subscription.server.clone(),
+                event: subscription.event.clone(),
+                count: subscription.pending.count,
+                gap: subscription.pending.gap,
+            });
+            true
+        })
     }
 
     pub(in crate::mcp) async fn review_event_poll(
@@ -165,19 +174,23 @@ impl EventPolls<'_> {
         Ok((server, binding))
     }
 
+    fn permits(&self, subscription: &Subscription) -> bool {
+        self.live_event_binding(&subscription.server)
+            .is_ok_and(|(_, binding)| binding == subscription.binding)
+    }
+
     pub(in crate::mcp) async fn run_event_polls(
         &self,
-        notices: mpsc::Sender<EventPollNotice>,
+        notices: mpsc::Sender<()>,
     ) -> Result<(), EventError> {
         let store = self.event_store()?;
-        let mut tick = time::interval(POLL_FLOOR);
+        let floor = self
+            .0
+            .config()
+            .and_then(|config| config.registry.event_poll_floor_ms)
+            .map_or(CHECK_INTERVAL, Duration::from_millis);
+        let mut tick = time::interval(floor.min(CHECK_INTERVAL));
         tick.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
-        let _owner = loop {
-            tick.tick().await;
-            if let Some(owner) = store.try_own()? {
-                break owner;
-            }
-        };
         let mut schedule: BTreeMap<String, Schedule> = BTreeMap::new();
         let mut drain = false;
         loop {
@@ -185,18 +198,45 @@ impl EventPolls<'_> {
                 tick.tick().await;
             }
             drain = false;
-            let active = store.active()?;
+            let active: Vec<_> = store
+                .active()?
+                .into_iter()
+                .filter(|(_, subscription)| self.permits(subscription))
+                .collect();
+            if active
+                .iter()
+                .any(|(_, subscription)| !subscription.pending.is_empty())
+            {
+                let _ = notices.try_send(());
+            }
             schedule.retain(|id, _| active.iter().any(|(key, _)| key == id));
             let now = Instant::now();
             // This round borrows the session and finishes before the next round starts.
             // Dropping the owner future also drops any in-flight requests.
             let mut due = Vec::new();
-            for (id, subscription) in active {
-                let slot = schedule
-                    .entry(id.clone())
-                    .or_insert_with(|| Schedule::new(&subscription.epoch, now));
+            for (id, mut subscription) in active {
+                let slot = match schedule.entry(id.clone()) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        let Some(owner) = store.try_own(&id)? else {
+                            continue;
+                        };
+                        // The previous owner may have checkpointed after the scan.
+                        let Some(current) = store.subscription(&id)? else {
+                            continue;
+                        };
+                        if !current.enabled || !self.permits(&current) {
+                            continue;
+                        }
+                        subscription = current;
+                        entry.insert(Schedule::new(owner, &subscription.epoch, now))
+                    }
+                };
                 if slot.epoch != subscription.epoch {
-                    *slot = Schedule::new(&subscription.epoch, now);
+                    slot.epoch.clone_from(&subscription.epoch);
+                    slot.next = now;
+                    slot.failed = 0;
+                    slot.drained = 0;
                 }
                 if now >= slot.next {
                     due.push((id, subscription));
@@ -205,19 +245,19 @@ impl EventPolls<'_> {
             let work = stream::iter(due)
                 .map(|(id, subscription)| {
                     let store = &store;
-                    let notices = &notices;
                     async move {
-                        let result = self
-                            .poll_subscription(store, &id, &subscription, notices)
-                            .await;
+                        let result = self.poll_subscription(store, &id, &subscription).await;
                         (id, result)
                     }
                 })
                 .buffer_unordered(4);
             let mut work = std::pin::pin!(work);
             while let Some((id, result)) = work.next().await {
+                if result.as_ref().is_ok_and(|outcome| outcome.pending) {
+                    let _ = notices.try_send(());
+                }
                 if let Some(slot) = schedule.get_mut(&id) {
-                    drain |= slot.record(result);
+                    drain |= slot.record(result, floor);
                 }
             }
             if notices.is_closed() {
@@ -231,8 +271,7 @@ impl EventPolls<'_> {
         store: &Store,
         id: &str,
         subscription: &Subscription,
-        notices: &mpsc::Sender<EventPollNotice>,
-    ) -> Result<(bool, Duration), EventError> {
+    ) -> Result<PollOutcome, EventError> {
         let current = || {
             self.live_event_binding(&subscription.server)
                 .is_ok_and(|(_, binding)| binding == subscription.binding)
@@ -270,41 +309,38 @@ impl EventPolls<'_> {
                 return Err(error);
             }
         };
-        let has_more = batch.has_more;
-        let gap = batch.truncated;
-        let delay = Duration::from_millis(batch.next_poll_ms).max(POLL_FLOOR);
-        let count = store.intake(id, subscription, batch)?;
-        if (count > 0 || gap) && current() {
-            let _ = notices.try_send(EventPollNotice {
-                server: subscription.server.clone(),
-                event: subscription.event.clone(),
-                count,
-                gap,
-                subscription: id.to_owned(),
-                generation: subscription.epoch.clone(),
-                binding: subscription.binding.clone(),
-            });
-        }
-        Ok((has_more, delay))
+        Ok(PollOutcome {
+            has_more: batch.has_more,
+            delay: Duration::from_millis(batch.next_poll_ms),
+            pending: store.intake(id, subscription, batch)?,
+        })
     }
 }
 
 async fn wait_for_pause(active: impl Fn() -> bool) {
     while active() {
-        time::sleep(POLL_FLOOR).await;
+        time::sleep(CHECK_INTERVAL).await;
     }
 }
 
 struct Schedule {
+    _owner: File,
     epoch: String,
     next: Instant,
     failed: u8,
     drained: u8,
 }
 
+struct PollOutcome {
+    has_more: bool,
+    delay: Duration,
+    pending: bool,
+}
+
 impl Schedule {
-    fn new(epoch: &str, now: Instant) -> Self {
+    fn new(owner: File, epoch: &str, now: Instant) -> Self {
         Self {
+            _owner: owner,
             epoch: epoch.to_owned(),
             next: now,
             failed: 0,
@@ -312,23 +348,25 @@ impl Schedule {
         }
     }
 
-    fn record(&mut self, result: Result<(bool, Duration), EventError>) -> bool {
+    fn record(&mut self, result: Result<PollOutcome, EventError>, floor: Duration) -> bool {
         let delay = match result {
-            Ok((has_more, delay)) => {
+            Ok(PollOutcome {
+                has_more, delay, ..
+            }) => {
                 self.failed = 0;
                 if has_more && self.drained < MAX_DRAIN {
                     self.drained += 1;
                     Duration::ZERO
                 } else {
                     self.drained = 0;
-                    if has_more { POLL_FLOOR } else { delay }
+                    if has_more { floor } else { delay.max(floor) }
                 }
             }
             Err(_) => {
                 self.drained = 0;
                 self.failed = self.failed.saturating_add(1).min(6);
                 let jitter = getrandom::u32().map_or(0, |random| u64::from(random % 1000));
-                Duration::from_secs(1 << self.failed) + Duration::from_millis(jitter)
+                (Duration::from_secs(1 << self.failed) + Duration::from_millis(jitter)).max(floor)
             }
         };
         self.next = Instant::now() + delay.min(Duration::from_hours(24));

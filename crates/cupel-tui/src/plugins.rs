@@ -353,6 +353,14 @@ impl Popup {
         let inner = block.inner(area);
         frame.render_widget(Clear, area);
         frame.render_widget(block, area);
+        if let Some(lines) = self
+            .events
+            .as_ref()
+            .and_then(|events| events.review_lines(inner))
+        {
+            frame.render_widget(Paragraph::new(lines).style(theme.popup), inner);
+            return;
+        }
         let project = plugins.project().map_or_else(
             || "(unavailable)".into(),
             |path| label(&path.to_string_lossy()),

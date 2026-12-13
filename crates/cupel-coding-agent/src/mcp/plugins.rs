@@ -295,18 +295,17 @@ impl Plugins {
     }
 
     /// Drives notifications-only polling. Drop the future to stop polling.
-    pub async fn run_event_polls(
-        &self,
-        notices: mpsc::Sender<EventPollNotice>,
-    ) -> Result<(), EventError> {
+    pub async fn run_event_polls(&self, notices: mpsc::Sender<()>) -> Result<(), EventError> {
         self.event_polls()?.run_event_polls(notices).await
     }
 
-    /// Checks that a queued notification still belongs to this project and subscription.
-    #[must_use]
-    pub fn event_notice_current(&self, notice: &EventPollNotice) -> bool {
-        self.event_polls()
-            .is_ok_and(|polls| polls.notice_current(notice))
+    /// Displays and acknowledges pending notices for current subscriptions.
+    /// The callback runs under the store lock. It must not call back into the event store.
+    pub fn dispatch_event_notices(
+        &self,
+        display: impl FnMut(EventPollNotice),
+    ) -> Result<(), EventError> {
+        self.event_polls()?.dispatch_notices(display)
     }
 
     fn event_polls(&self) -> Result<EventPolls<'_>, EventError> {
