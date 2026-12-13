@@ -2705,6 +2705,89 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn plugin_popup_reviews_the_last_event_filter_row_before_saving() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::path::Path;
+        use std::time::Duration;
+
+        use crate::app::ReloadTarget;
+        use cupel_coding_agent::project_trust::{self, ProjectTrust};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("long-project-directory-".repeat(7));
+        let app = test_app_with_home(&root, "event-review");
+        let home = root.join("home");
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        project_trust::save(&home, Path::new(&app.meta.cwd), ProjectTrust::Trusted).unwrap();
+        std::fs::write(root.join("fixture.py"), r"
+import json, sys
+
+for line in sys.stdin:
+    req = json.loads(line)
+    match req['method']:
+        case 'server/discover':
+            result = {'supportedVersions':['2026-07-28'], 'capabilities':{'extensions':{'io.modelcontextprotocol/events':{}}}}
+        case 'events/list':
+            result = {'resultType':'complete', 'events':[{'name':'deployment','delivery':['poll'],
+                'inputSchema':{'type':'object'},'payloadSchema':{'type':'object'}}]}
+        case _:
+            raise AssertionError(req['method'])
+    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
+").unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            format!(
+                r#"
+[mcp]
+default = ["fixture"]
+[mcp.servers.fixture]
+command = "python3"
+args = [{}]
+events = true
+"#,
+                serde_json::json!(root.join("fixture.py"))
+            ),
+        )
+        .unwrap();
+        let mut app = app.hot_reload(ReloadTarget::Current).await;
+        run_command(&mut app, "/plugin");
+        press(&mut app, KeyCode::Enter);
+        for _ in 0..9 {
+            press(&mut app, KeyCode::Down);
+        }
+        assert!(draw(&mut app, 100, 26).contains("Browse event types"));
+        press(&mut app, KeyCode::Enter);
+        let event = tokio::time::timeout(Duration::from_secs(5), app.next_event())
+            .await
+            .unwrap();
+        app.on_event(event).await;
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('n'));
+        let args = format!("{{\"region\":\"{}ZONE-END\"}}", "x".repeat(120));
+        app.on_terminal_event(Event::Paste(args));
+        press(&mut app, KeyCode::Enter);
+        let event = tokio::time::timeout(Duration::from_secs(5), app.next_event())
+            .await
+            .unwrap();
+        app.on_event(event).await;
+
+        let screen = draw(&mut app, 38, 15);
+        assert!(!screen.contains("Y save"), "{screen}");
+        press(&mut app, KeyCode::Char('y'));
+        assert!(app.meta.plugins.event_subscriptions().unwrap().is_empty());
+        let screen = (0..100)
+            .find_map(|_| {
+                press(&mut app, KeyCode::Down);
+                let screen = draw(&mut app, 38, 15);
+                screen.contains("Y save").then_some(screen)
+            })
+            .expect("review never reached the approval page");
+        assert!(screen.contains("ZONE-END"), "{screen}");
+        press(&mut app, KeyCode::Char('y'));
+        assert_eq!(app.meta.plugins.event_subscriptions().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn plugin_popup_registers_rebinds_and_removes_without_touching_other_aliases() {
         use crate::app::ReloadTarget;
         use cupel_coding_agent::mcp::{self, SelectionSource, Server};

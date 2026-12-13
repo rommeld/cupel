@@ -292,6 +292,8 @@ pub enum ConfigError {
     InvalidProjectKey { project: String },
     #[error("MCP project {project:?} both enables and disables server {id:?}")]
     ConflictingProjectDefaults { project: String, id: String },
+    #[error("MCP event_poll_floor_ms must be between 100 and 60000")]
+    InvalidEventPollFloor,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -299,6 +301,7 @@ pub struct Registry {
     servers: BTreeMap<String, Server>,
     global_defaults: BTreeSet<String>,
     project_defaults: BTreeMap<String, ProjectDefaults>,
+    event_poll_floor_ms: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -326,6 +329,7 @@ struct RegistryConfig {
     default: BTreeSet<String>,
     servers: BTreeMap<String, ServerConfig>,
     projects: BTreeMap<String, ProjectDefaults>,
+    event_poll_floor_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -511,10 +515,17 @@ impl Registry {
         }
 
         let mcp = home.mcp;
+        if mcp
+            .event_poll_floor_ms
+            .is_some_and(|floor| !(100..=60_000).contains(&floor))
+        {
+            return Err(ConfigError::InvalidEventPollFloor);
+        }
         let mut registry = Self {
             servers: BTreeMap::new(),
             global_defaults: mcp.default,
             project_defaults: mcp.projects,
+            event_poll_floor_ms: mcp.event_poll_floor_ms,
         };
         for (id, config) in mcp.servers {
             let server = match config {

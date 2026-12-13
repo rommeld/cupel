@@ -38,11 +38,25 @@ pub(in crate::mcp) struct Subscription {
     pub cursor: Option<String>,
     pub epoch: String,
     pub seen: VecDeque<String>,
+    #[serde(default)]
+    pub pending: PendingNotice,
     pub queue: VecDeque<Occurrence>,
     pub gaps: u64,
     pub dropped: u64,
     pub last_delivery: Option<String>,
     pub error: Option<String>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+pub(in crate::mcp) struct PendingNotice {
+    pub count: usize,
+    pub gap: bool,
+}
+
+impl PendingNotice {
+    pub(in crate::mcp) fn is_empty(&self) -> bool {
+        self.count == 0 && !self.gap
+    }
 }
 
 pub struct EventSubscription {
@@ -108,6 +122,13 @@ impl Store {
         &self,
         edit: impl FnOnce(&mut State) -> Result<T, EventError>,
     ) -> Result<T, EventError> {
+        self.update_if(|state| Ok((edit(state)?, true)))
+    }
+
+    fn update_if<T>(
+        &self,
+        edit: impl FnOnce(&mut State) -> Result<(T, bool), EventError>,
+    ) -> Result<T, EventError> {
         let dir = self.open()?;
         let lock = dir
             .lock_file(&format!("mcp-events-edit-{}.lock", self.key))
@@ -117,22 +138,32 @@ impl Store {
         let mut state = dir
             .read_private_json(&file)
             .map_err(|_read| EventError::Storage)?;
-        let result = edit(&mut state)?;
-        dir.replace_compact_json(&file, &state)
-            .map_err(|_write| EventError::Storage)?;
+        let (result, changed) = edit(&mut state)?;
+        if changed {
+            dir.replace_compact_json(&file, &state)
+                .map_err(|_write| EventError::Storage)?;
+        }
         Ok(result)
     }
 
-    pub(in crate::mcp) fn try_own(&self) -> Result<Option<File>, EventError> {
+    pub(in crate::mcp) fn try_own(&self, id: &str) -> Result<Option<File>, EventError> {
+        let key = grants::fingerprint(json!([self.key, id]));
         let owner = self
             .open()?
-            .lock_file(&format!("mcp-events-worker-{}.lock", self.key))
+            .lock_file(&format!("mcp-events-worker-{key}.lock"))
             .map_err(|_open| EventError::Storage)?;
         match owner.try_lock() {
             Ok(()) => Ok(Some(owner)),
             Err(TryLockError::WouldBlock) => Ok(None),
             Err(TryLockError::Error(_)) => Err(EventError::Storage),
         }
+    }
+
+    pub(in crate::mcp) fn subscription(
+        &self,
+        id: &str,
+    ) -> Result<Option<Subscription>, EventError> {
+        Ok(self.read()?.subscriptions.remove(id))
     }
 
     pub(in crate::mcp) fn active(&self) -> Result<Vec<(String, Subscription)>, EventError> {
@@ -190,6 +221,7 @@ impl Store {
                     mode: DeliveryMode::Poll,
                     cursor: None,
                     seen: VecDeque::new(),
+                    pending: PendingNotice::default(),
                     queue: VecDeque::new(),
                     gaps: 0,
                     dropped: 0,
@@ -220,7 +252,7 @@ impl Store {
                 EventSubscriptionEdit::Pause => {
                     subscription.epoch = random_id()?;
                     subscription.enabled = false;
-                    subscription.queue.clear();
+                    subscription.pending = PendingNotice::default();
                 }
             }
             Ok(())
@@ -228,10 +260,29 @@ impl Store {
     }
 
     pub(in crate::mcp) fn still_active(&self, id: &str, epoch: &str) -> bool {
-        self.read()
+        self.subscription(id)
             .ok()
-            .and_then(|mut state| state.subscriptions.remove(id))
+            .flatten()
             .is_some_and(|current| current.enabled && current.epoch == epoch)
+    }
+
+    pub(in crate::mcp) fn dispatch_pending(
+        &self,
+        mut dispatch: impl FnMut(&Subscription) -> bool,
+    ) -> Result<(), EventError> {
+        self.update_if(|state| {
+            let mut changed = false;
+            for subscription in state.subscriptions.values_mut() {
+                if subscription.enabled
+                    && !subscription.pending.is_empty()
+                    && dispatch(subscription)
+                {
+                    subscription.pending = PendingNotice::default();
+                    changed = true;
+                }
+            }
+            Ok(((), changed))
+        })
     }
 
     pub(in crate::mcp) fn mark_error(
@@ -246,7 +297,7 @@ impl Store {
             current.error = Some(error.to_string());
             if terminal {
                 current.enabled = false;
-                current.queue.clear();
+                current.pending = PendingNotice::default();
             }
             Ok(())
         })
@@ -257,7 +308,7 @@ impl Store {
         id: &str,
         expected: &Subscription,
         batch: Batch,
-    ) -> Result<usize, EventError> {
+    ) -> Result<bool, EventError> {
         self.update(|state| {
             let current = active(state, id, expected)?;
             let mut accepted = 0;
@@ -279,9 +330,11 @@ impl Store {
                 accepted += 1;
             }
             current.gaps = current.gaps.saturating_add(u64::from(batch.truncated));
+            current.pending.count = current.pending.count.saturating_add(accepted);
+            current.pending.gap |= batch.truncated;
             current.cursor = batch.cursor;
             current.error = None;
-            Ok(accepted)
+            Ok(!current.pending.is_empty())
         })
     }
 }

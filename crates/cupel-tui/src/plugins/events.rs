@@ -33,6 +33,7 @@ pub(super) struct EventBrowser {
     review: Option<EventPollReview>,
     review_offset: usize,
     review_end: Cell<Option<usize>>,
+    review_can_save: Cell<bool>,
     saved: bool,
 }
 
@@ -50,6 +51,7 @@ impl EventBrowser {
             review: None,
             review_offset: 0,
             review_end: Cell::new(None),
+            review_can_save: Cell::new(false),
             saved: false,
         };
         browser.refresh(plugins);
@@ -86,6 +88,7 @@ impl EventBrowser {
                 self.review = Some(review);
                 self.review_offset = 0;
                 self.review_end.set(None);
+                self.review_can_save.set(false);
             }
             Ok(Err(error)) => self.error = Some(error.to_string()),
             Err(_) => self.error = Some("Event request interrupted.".to_owned()),
@@ -94,7 +97,7 @@ impl EventBrowser {
 
     pub(super) fn on_event(&mut self, event: &Event, plugins: &Plugins) -> bool {
         if matches!(event, Event::Resize(..)) {
-            self.review_end.set(None);
+            self.review_can_save.set(false);
         }
         if let Event::Paste(text) = event {
             if let Some(filter) = &mut self.filter {
@@ -116,19 +119,17 @@ impl EventBrowser {
                 KeyCode::Esc => {
                     self.review = None;
                 }
-                KeyCode::Up => self.review_offset = self.review_offset.saturating_sub(1),
+                KeyCode::Up => {
+                    self.review_offset = self.review_offset.saturating_sub(1);
+                    self.review_can_save.set(false);
+                }
                 KeyCode::Down => {
                     if let Some(end) = self.review_end.get() {
                         self.review_offset = (self.review_offset + 1).min(end);
+                        self.review_can_save.set(false);
                     }
                 }
-                KeyCode::Char('y')
-                    if key.modifiers.is_empty()
-                        && self
-                            .review_end
-                            .get()
-                            .is_some_and(|end| self.review_offset >= end) =>
-                {
+                KeyCode::Char('y') if key.modifiers.is_empty() && self.review_can_save.get() => {
                     if let Some(review) = self.review.take() {
                         match plugins.save_event_poll(review) {
                             Ok(()) => {
@@ -238,10 +239,6 @@ impl EventBrowser {
     }
 
     pub(super) fn render(&self, lines: &mut Vec<Line<'_>>, area: Rect, theme: &Theme) {
-        if let Some(review) = &self.review {
-            self.render_review(review, lines, area);
-            return;
-        }
         lines.push(Line::from(format!(
             "Events: {} · {}",
             label(&self.server),
@@ -338,14 +335,17 @@ impl EventBrowser {
         }
     }
 
-    fn render_review(&self, review: &EventPollReview, lines: &mut Vec<Line<'_>>, area: Rect) {
+    pub(super) fn review_lines(&self, area: Rect) -> Option<Vec<Line<'static>>> {
         use std::fmt::Write as _;
 
-        let height = usize::from(area.height).saturating_sub(lines.len() + 1);
+        let review = self.review.as_ref()?;
+        let height = usize::from(area.height).saturating_sub(1);
         if height == 0 || area.width < 18 {
             self.review_end.set(None);
-            lines.push(Line::from("Enlarge the terminal to review. Esc cancel."));
-            return;
+            self.review_can_save.set(false);
+            return Some(vec![Line::from(
+                "Enlarge the terminal to review. Esc cancel.",
+            )]);
         }
         let origin = format!("Events: {} · {}", label(&self.server), label(&self.origin));
         let project = format!("Project: {}", label(review.project()));
@@ -391,12 +391,14 @@ impl EventBrowser {
         let end = rows.len().saturating_sub(height);
         self.review_end.set(Some(end));
         let offset = self.review_offset.min(end);
-        lines.push(Line::from(if offset < end {
+        self.review_can_save.set(offset == end);
+        let mut lines = vec![Line::from(if offset < end {
             "↓ more · Esc cancel"
         } else {
             "Y save · Esc cancel"
-        }));
+        })];
         lines.extend(rows.into_iter().skip(offset).take(height).map(Line::from));
+        Some(lines)
     }
 }
 

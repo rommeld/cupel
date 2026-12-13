@@ -151,7 +151,7 @@ pub(super) async fn with_fixture<T>(
             })
             .collect(),
         global_defaults: defaults.iter().map(|&id| id.to_owned()).collect(),
-        project_defaults: BTreeMap::new(),
+        ..Registry::default()
     };
     let stop = CancellationToken::new();
     let client = async {
