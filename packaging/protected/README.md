@@ -18,7 +18,8 @@ Use a trusted administrator and terminal for these steps. Do not give the worksp
 	sudo /usr/lib/cupel-protected/start
 	```
 
-4. Configure your inference provider in this TUI. Register and sign in to your MCP server in `/plugin`. See [Mutation approval](../../docs/mcp-run.md#mutation-approval). Use a browser outside the workspace for OAuth. The browser must be able to reach the TUI's loopback callback.
+4. Configure your inference provider in this TUI. Register and sign in to your MCP server in `/plugin`. Use a browser outside the workspace for OAuth. The browser must be able to reach the TUI's loopback callback.
+5. Before you approve an MCP write, review the registration, endpoint, tool, project, and arguments. Select **Send this operation once** to proceed. Select **Cancel** or press **Esc** to stop without sending.
 
 The host account, `cupel-control`, owns the private Cupel home at `/var/lib/cupel-control`. Never run shells, older Cupel binaries, or workspace programs as this account. The launcher does not inherit your ordinary Cupel configuration or shell credentials.
 

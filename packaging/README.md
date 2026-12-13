@@ -244,12 +244,12 @@ MCP remains in preview.
 
 ### Persistent MCP authentication
 
-Ordinary installations use a named environment variable or an owner-only credential
-file for [MCP authentication](../docs/mcp-run.md#authenticate-to-a-server).
+Ordinary installations use a named environment variable or an owner-only credential file for
+MCP authentication.
 These credentials are not isolated from other processes running as the same user.
-The ordinary TUI can [confirm individual hosted MCP writes](../docs/mcp-run.md#use-all-tools-from-a-hosted-mcp).
+The ordinary TUI can [confirm individual hosted MCP writes](../README.md#hosted-mcp-tools).
 The [protected Linux x86_64 installation](protected/README.md) isolates the credential store from
-workspace processes. A [separate broker](../docs/mcp-run.md#run-a-separate-broker) supports unattended writes.
+workspace processes. A [separate broker](broker/README.md) supports unattended writes.
 
 | Target | Isolation evidence |
 | --- | --- |

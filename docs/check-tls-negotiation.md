@@ -10,7 +10,7 @@ See the [public endpoint results](tls-negotiation-results.md) for the initial me
 2. Record a separate row for each TLS connection. If a proxy terminates TLS and opens a new
    connection, check both sides. A successful handshake at the edge says nothing about the
    connection to the origin.
-3. For a [Cupel MCP broker](mcp-run.md#run-a-separate-broker), check the agent to the reverse
+3. For a [Cupel MCP broker](../packaging/broker/README.md), check the agent to the reverse
    proxy and the broker to the hosted MCP server. Record the documented reverse proxy to broker
    hop as plaintext loopback HTTP if it still uses `127.0.0.1:9784`. If your proxy uses a separate
    TLS backend, check that connection too.

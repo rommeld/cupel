@@ -59,13 +59,11 @@
 
 !/themes
 !/themes/**.json
-!/themes/README.md
 
 !/docs/
 !/docs/check-tls-negotiation.md
 !/docs/coding-guidelines.md
 !/docs/mcp-catalog-revision.md
-!/docs/mcp-run.md
 !/docs/refold.md
 !/docs/tls-negotiation-results.md
 
