@@ -10,7 +10,6 @@ well-explained improvements are a great starting point.
 
 1. Fork the repository and create a branch for your change.
 2. Install Rust with rustup; the repository pins its toolchain, rustfmt, and Clippy.
-3. Read the [README](README.md) for setup and usage.
 
 Build and run locally:
 
@@ -28,7 +27,7 @@ Running an actual agent requires a configured provider or local model.
 - Add regression tests for bug fixes and tests for new behavior.
 - Prefer mock providers and local fixtures over paid API calls in automated tests.
 - Preserve provider-neutral interfaces, predictable tooling, and existing safety boundaries.
-- Update documentation when commands, settings, or user-visible behavior change.
+- Update the relevant instructions when commands, settings, or user-visible behavior change.
 
 ### Required CI checks
 
@@ -52,9 +51,8 @@ cargo deny --locked check
 cargo fmt --all --check
 ```
 
-[`deny.toml`](deny.toml) sets the dependency license and source policy.
-Install the [cargo-nextest](https://nexte.st/docs/installation/pre-built-binaries/)
-version pinned in CI, then run:
+`deny.toml` sets the dependency license and source policy.
+Install the `cargo-nextest` version pinned in CI, then run:
 
 ```sh
 cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -120,4 +118,4 @@ you submit. Generated code must meet the same standards as any other contributio
 
 ## License
 
-Contributions are made under the project's [MIT license](LICENSE).
+Contributions use the project's MIT license.

@@ -5,7 +5,7 @@
 - Preserve provider-neutral behavior and existing safety boundaries.
 - Keep user configuration and tool execution out of `cupel-core`.
 - Use `mcp describe` to check tool availability and approval requirements. Do not
-  infer upstream account permissions from the catalog. See the [MCP guide](docs/mcp-run.md).
+  infer upstream account permissions from the catalog.
 
 ## Where to work
 
@@ -16,7 +16,6 @@
 
 ## Checks
 
-- Follow the [Rust coding guide](docs/coding-guidelines.md). CI rejects new blanket
-  lint suppressions.
+- CI rejects new blanket lint suppressions.
 - For Rust changes, run `cargo fmt --all --check` and test the affected crate with
   `cargo test --locked -p <crate> <filter>`.
