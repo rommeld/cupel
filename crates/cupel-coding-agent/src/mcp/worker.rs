@@ -48,7 +48,7 @@ pub(super) enum RunError {
     UnknownTool,
     #[error("MCP result withheld because the registration or read grant changed")]
     ResultWithheld,
-    #[error("MCP function requires one JSON object argument")]
+    #[error("MCP function requires one positional JSON object argument")]
     Arguments,
     #[error("MCP value does not fit the JSON value budget")]
     JsonValue,

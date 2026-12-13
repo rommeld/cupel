@@ -353,7 +353,7 @@ fn result_declaration(name: &str, args: &str, data: &str, definitions: &str) -> 
     let result = format!("Mcp_{name}_Result");
     format!(
         "\n{definitions}{result} = TypedDict(\"{result}\", {{\"data\": NotRequired[{data}], \
-        \"blocks\": list[McpBlock]}})\ndef {name}(args: {args}) -> {result}: ...\n"
+        \"blocks\": list[McpBlock]}})\ndef {name}(args: {args}, /) -> {result}: ...\n"
     )
 }
 

@@ -255,6 +255,9 @@ Run `describe` after approving a read. When Monty is available, approved reads i
 `python_name` is the alias for Python. Otherwise, use `name` in Python. Pass `server`,
 `revision`, and `code` in a `run` request. If the catalog changes, run `describe` again.
 
+Pass one JSON object as a positional argument, such as `tracker_read({})`.
+Do not pass it as `tracker_read(args={})`.
+
 Check `inputSchema` for required arguments, defaults, and constraints that the Python
 declarations do not show. `inputSchemaPartial: true` means the listing shows only a
 bounded subset. Cupel still validates arguments against the full wire schema. Treat

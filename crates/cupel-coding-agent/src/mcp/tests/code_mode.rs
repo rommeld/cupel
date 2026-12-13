@@ -67,6 +67,37 @@ fn tool_calls(requests: &[Request]) -> impl Iterator<Item = &Value> {
 
 #[tokio::test]
 #[ignore = "requires the pinned Monty runtime binary in CUPEL_TEST_MONTY"]
+async fn python_reads_require_one_positional_json_object() {
+    let ((), requests) = with_fixture(&[("tracker", AuthMethod::None)], &["tracker"], |request| {
+        reply(request, match request.body()["method"].as_str().unwrap() {
+            "server/discover" => json!({"supportedVersions":["2026-07-28"], "capabilities":{"tools":{}}}),
+            "tools/list" => json!({"tools":[{"name":"read", "annotations":{"readOnlyHint":true}, "inputSchema":{"type":"object"}}]}),
+            "tools/call" => json!({"content":[], "structuredContent":request.body()["params"]["arguments"]}),
+            method => panic!("unexpected MCP method {method}"),
+        })
+    }, async |registry| {
+        let session = start(registry, &["read"]).await;
+        let tool = &describe(&session, "read").await["tools"][0];
+        let read = name(tool);
+        assert_eq!(run(&session, tool, format!("{read}({{'n': 42}})['data']")).await.unwrap(), json!({"n":42}));
+
+        let error = run(&session, tool, format!("{read}(args={{}})")).await.unwrap_err();
+        assert!(error.to_string().contains("type check failed"), "{error}");
+
+        // Even with type checking suppressed, invalid arguments must not reach the server.
+        for args in ["args={}", "", "{}, args={}", "{}, {}", "other={}", "42"] {
+            let error = run(&session, tool, format!("{read}({args})  # type: ignore")).await.unwrap_err();
+            assert!(error.to_string().contains("one positional JSON object argument"), "{args}: {error}");
+        }
+    }).await;
+    let calls: Vec<_> = tool_calls(&requests)
+        .map(|params| (&params["name"], &params["arguments"]))
+        .collect();
+    assert_eq!(calls, [(&json!("read"), &json!({"n":42}))]);
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned Monty runtime binary in CUPEL_TEST_MONTY"]
 async fn output_types_work_for_open_and_closed_schemas() {
     for closed in [false, true] {
         let mut schema =

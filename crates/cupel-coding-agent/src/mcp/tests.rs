@@ -1446,7 +1446,7 @@ async fn selected_anonymous_servers_discover_a_searchable_catalog() {
     let name = description["tools"][0]["name"].as_str().unwrap();
     assert!(name.starts_with("tracker_get_owners"));
     let python = description["python"].as_str().unwrap();
-    assert!(python.contains(&format!("def {name}(args: Mcp_{name}_Type1)")));
+    assert!(python.contains(&format!("def {name}(args: Mcp_{name}_Type1, /)")));
     assert!(python.contains("\"ids\": list[str]") && python.contains("\"display_name\": str"));
     assert!(python.contains("\"active\": NotRequired[bool]"));
     assert!(python.contains(&format!("\"rows\": list[Mcp_{name}_Type2]")));
@@ -1639,12 +1639,12 @@ async fn discovery_skips_invalid_schemas_and_widens_open_objects() {
     ] {
         let name = alias(stem);
         assert!(
-            python.contains(&format!("def {name}(args: dict[str, JsonValue])")),
+            python.contains(&format!("def {name}(args: dict[str, JsonValue], /)")),
             "narrow type for {stem}"
         );
     }
     let closed = alias("tracker_closed__");
-    assert!(python.contains(&format!("def {closed}(args: Mcp_{closed}_Type1)")));
+    assert!(python.contains(&format!("def {closed}(args: Mcp_{closed}_Type1, /)")));
     assert!(python.contains("\"page\": NotRequired[int]"));
     assert!(python.contains(&format!(
         "Mcp_{closed}_Result\", {{\"data\": NotRequired[JsonValue]"

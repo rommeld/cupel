@@ -46,6 +46,6 @@ runs:
         grep -Fxq 'test mcp::session::tests::code_mode_rechecks_read_permission_after_oauth_refresh ... ok' "$log"
         for test in output_types_work_for_open_and_closed_schemas schema_less_data_can_be_narrowed_before_use \
           discovery_explains_generic_input_declarations script_diagnostics_preserve_call_counts_without_revealing_data \
-          conditional_catalog_verifies_every_page_and_guards_dispatch; do
+          conditional_catalog_verifies_every_page_and_guards_dispatch python_reads_require_one_positional_json_object; do
           grep -Fxq "test mcp::tests::code_mode::$test ... ok" "$log"
         done
