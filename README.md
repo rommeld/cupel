@@ -195,6 +195,34 @@ It cannot call writes or local programs.
 For unattended writes, use a [separate broker](https://github.com/rommeld/cupel/tree/main/packaging/broker).
 Ordinary installations do not isolate credentials from other processes running as your user.
 
+### MCP event notifications
+
+In your home `config.toml`, set `events = true` on an existing `[mcp.servers.<id>]`
+registration and run `/hot-reload`. The server must be enabled and advertise the
+[MCP Events beta extension](https://github.com/modelcontextprotocol/ext-events/blob/537c03d0815f422ce2b347651185164d53abbd32/specification/beta/events/events.mdx).
+The tools broker does not forward Events.
+
+1. Open `/plugin`, select the server, and choose **Browse event types**.
+2. Select an event type and open its details. Check the input schema for filter fields.
+3. If the event offers poll delivery, press **N**. Enter a JSON object and press **Enter** to review it.
+4. Check the project and arguments. Scroll to the end of the review. Press **Y** to save,
+   or **Esc** to cancel without subscribing.
+
+Cupel refreshes the catalog when you open it, press **R**, or review a new subscription.
+It does not listen for `notifications/events/list_changed`.
+
+To manage saved subscriptions, open `/plugin` and press **Ctrl+E**. Press **Space** to pause
+or resume, or **Delete** to remove a subscription. You can manage subscriptions while the
+server is offline. Polling requires a trusted project, a private Cupel home outside the project,
+and the same registration and account. Use a saved account instead of an environment token for
+authenticated polling.
+
+Poll subscriptions only notify you while the TUI is open. They do not start agent turns
+or change MCP tool permissions. When you reopen the project, Cupel sends the saved cursor
+and requests at most five minutes of replay. A server may offer no replay or report a gap.
+Cupel retains bounded recent deliveries and shows gaps and drops in the subscriptions list.
+Push, webhooks, and delivery while Cupel is closed are not available.
+
 ## ACP clients
 
 Use `cupel-acp` with clients that support version 1 of the Agent Client Protocol (ACP). Install Cupel

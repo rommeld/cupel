@@ -320,6 +320,7 @@ async fn revoking_a_grouped_write_approval_prompts_in_an_open_session() {
             registration.url().unwrap().clone(),
             Some(account),
             HttpAccess::AllTools,
+            false,
         )
         .await
         .unwrap();
