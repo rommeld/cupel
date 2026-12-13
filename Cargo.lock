@@ -1100,6 +1100,7 @@ dependencies = [
  "grep-matcher",
  "grep-regex",
  "grep-searcher",
+ "hmac",
  "http-body-util",
  "hyper",
  "hyper-util",

@@ -1,5 +1,6 @@
 //! A single newline-framed JSON-RPC connection to a session-owned process.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 use std::process::Stdio;
@@ -8,13 +9,19 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::mcp::events::Capability;
 use crate::mcp::http::{self, DiscoveryError, MAX_REPLY_BYTES};
 
 type Answer = oneshot::Sender<Result<Value, DiscoveryError>>;
+type Streams = BTreeMap<u32, mpsc::Sender<Result<Value, DiscoveryError>>>;
+
+struct OpenStream {
+    params: Value,
+    frames: mpsc::Sender<Result<Value, DiscoveryError>>,
+}
 
 struct Exchange {
     method: String,
@@ -22,10 +29,15 @@ struct Exchange {
     answer: Answer,
 }
 
-pub(super) struct StdioConnection {
+struct Pipes {
     requests: mpsc::Sender<Exchange>,
     event_requests: mpsc::Sender<Exchange>,
+    streams: mpsc::Sender<OpenStream>,
     _shutdown: DropGuard,
+}
+
+pub(super) struct StdioConnection {
+    pipes: Mutex<Pipes>,
     modern: bool,
     events_opt_in: bool,
     events: Option<Capability>,
@@ -100,6 +112,25 @@ impl StdioConnection {
         self.events
     }
 
+    // All subscriptions share one replacement after EOF. Never replay a tool request.
+    pub(super) async fn reconnect(
+        &self,
+        command: &str,
+        args: &[String],
+        cwd: &Path,
+        permits: impl Fn() -> bool,
+    ) -> Result<(), DiscoveryError> {
+        let mut pipes = self.pipes.lock().await;
+        if pipes.streams.is_closed() && permits() {
+            let (replacement, _, _) = Self::connect(command, args, cwd, true).await?;
+            if replacement.events.is_none() {
+                return Err(DiscoveryError::Version);
+            }
+            *pipes = replacement.pipes.into_inner();
+        }
+        Ok(())
+    }
+
     fn spawn(command: &str, args: &[String], cwd: &Path) -> Result<Self, DiscoveryError> {
         let mut command = Command::new(command);
         command
@@ -116,6 +147,7 @@ impl StdioConnection {
         let stdout = child.stdout.take().ok_or_else(disconnected)?;
         let (requests, receiver) = mpsc::channel(1);
         let (event_requests, event_receiver) = mpsc::channel(1);
+        let (streams, stream_receiver) = mpsc::channel(1);
         let process = LocalProcess(child);
         let shutdown = CancellationToken::new();
         let guard = shutdown.clone().drop_guard();
@@ -123,7 +155,7 @@ impl StdioConnection {
             let _process = process;
             tokio::select! {
                 () = shutdown.cancelled() => (),
-                _ = serve(stdin, stdout, receiver, event_receiver) => (),
+                _ = serve(stdin, stdout, receiver, event_receiver, stream_receiver) => (),
             }
             // Give the whole group time to exit on EOF, including children started
             // by a launcher. Keeping the leader unreaped pins the group ID until
@@ -131,13 +163,34 @@ impl StdioConnection {
             tokio::time::sleep(crate::process::EXIT_STDIO_GRACE).await;
         });
         Ok(Self {
-            requests,
-            event_requests,
-            _shutdown: guard,
+            pipes: Mutex::new(Pipes {
+                requests,
+                event_requests,
+                streams,
+                _shutdown: guard,
+            }),
             modern: true,
             events_opt_in: false,
             events: None,
         })
+    }
+
+    pub(super) async fn stream(
+        &self,
+        mut params: Value,
+    ) -> Result<mpsc::Receiver<Result<Value, DiscoveryError>>, DiscoveryError> {
+        if self.events.is_none() {
+            return Err(DiscoveryError::Version);
+        }
+        params["_meta"] = http::request_metadata(true);
+        // Keep one slot for terminal revocation, even during a burst of events.
+        let (frames, receiver) = mpsc::channel(17);
+        let streams = self.pipes.lock().await.streams.clone();
+        streams
+            .send(OpenStream { params, frames })
+            .await
+            .map_err(|_closed| disconnected())?;
+        Ok(receiver)
     }
 
     pub(super) async fn request(
@@ -150,9 +203,9 @@ impl StdioConnection {
         }
         let (answer, response) = oneshot::channel();
         let lane = if self.events.is_some() && method.starts_with("events/") {
-            &self.event_requests
+            self.pipes.lock().await.event_requests.clone()
         } else {
-            &self.requests
+            self.pipes.lock().await.requests.clone()
         };
         lane.send(Exchange {
             method: method.to_owned(),
@@ -220,14 +273,28 @@ async fn serve(
     stdout: ChildStdout,
     mut requests: mpsc::Receiver<Exchange>,
     mut event_requests: mpsc::Receiver<Exchange>,
+    mut openings: mpsc::Receiver<OpenStream>,
 ) -> Result<(), DiscoveryError> {
     let mut stdout = BufReader::new(stdout);
     let mut line = Vec::new();
     let mut ordinary = None;
     let mut events = None;
+    let mut streams = Streams::new();
     let mut id = 0_u32;
     loop {
         tokio::select! {
+            opening = openings.recv(), if streams.len() < 16 => {
+                let Some(OpenStream {params, frames}) = opening else { return Ok(()); };
+                if frames.is_closed() { continue; }
+                id = id.checked_add(1).ok_or(DiscoveryError::InvalidReply)?;
+                write_message(&mut stdin, json!({"jsonrpc":"2.0", "id":id,
+                    "method":"events/stream", "params":params})).await?;
+                streams.insert(id, frames);
+            }
+            closed = closed_stream(&streams) => {
+                streams.remove(&closed);
+                send_cancel(&mut stdin, closed).await?;
+            }
             exchange = requests.recv(), if ordinary.is_none() => {
                 let Some(exchange) = exchange else { return Ok(()); };
                 ordinary = dispatch(&mut stdin, &mut id, exchange).await?;
@@ -246,7 +313,7 @@ async fn serve(
             }
             message = read_message(&mut stdout, &mut line) => {
                 match message {
-                    Ok(message) => handle_message(&mut stdin, message, id, [&mut ordinary, &mut events]).await?,
+                    Ok(message) => handle_message(&mut stdin, message, id, [&mut ordinary, &mut events], &mut streams).await?,
                     Err(error) => {
                         if let Some((_, answer)) = ordinary.take().or_else(|| events.take()) {
                             let _ = answer.send(Err(error));
@@ -260,6 +327,19 @@ async fn serve(
 }
 
 type Pending = Option<(u32, Answer)>;
+
+async fn closed_stream(streams: &Streams) -> u32 {
+    if streams.is_empty() {
+        return std::future::pending().await;
+    }
+    let waits = streams.iter().map(|(&id, sender)| {
+        Box::pin(async move {
+            sender.closed().await;
+            id
+        })
+    });
+    futures_util::future::select_all(waits).await.0
+}
 
 async fn dispatch(
     stdin: &mut ChildStdin,
@@ -311,12 +391,26 @@ async fn handle_message(
     message: Value,
     id: u32,
     lanes: [&mut Pending; 2],
+    streams: &mut Streams,
 ) -> Result<(), DiscoveryError> {
     if message["jsonrpc"] != "2.0" {
         return Err(DiscoveryError::InvalidReply);
     }
     if let Some(method) = message["method"].as_str() {
         let Some(request_id) = message.get("id") else {
+            if method.starts_with("notifications/events/")
+                && let Some(sid) =
+                    message["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"]
+                        .as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                && let Some(frames) = streams.get(&sid)
+                && ((frames.capacity() <= 1 && method != "notifications/events/terminated")
+                    || frames.try_send(Ok(message)).is_err())
+            {
+                // Never block ordinary calls on a slow consumer. It resumes at its checkpoint.
+                streams.remove(&sid);
+                send_cancel(stdin, sid).await?;
+            }
             return Ok(());
         };
         // Legacy servers can initiate pings. Cupel advertises no client capabilities.
@@ -330,6 +424,12 @@ async fn handle_message(
     let reply_id = message["id"].as_u64().ok_or(DiscoveryError::InvalidReply)?;
     if reply_id > u64::from(id) {
         return Err(DiscoveryError::InvalidReply);
+    }
+    if let Some(frames) = streams.remove(&(reply_id as u32)) {
+        if let Err(error) = http::decode_envelope(message, reply_id as u32, false) {
+            let _ = frames.try_send(Err(error));
+        }
+        return Ok(());
     }
     // A legacy server can finish a cancelled request after our next request started.
     for pending in lanes {

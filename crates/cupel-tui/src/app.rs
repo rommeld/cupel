@@ -2745,6 +2745,23 @@ impl App {
                 }) {
                     self.notice(format!("MCP Events: {error}"));
                 }
+                // Leave approved work durable until the interactive session is idle.
+                if self.prompt_keys_active()
+                    && !self.mode_change_busy()
+                    && self.question.is_none()
+                    && self.login.is_none()
+                    && !self.has_pending_loop_action()
+                    && let Ok(Some(turn)) = plugins.take_event_turn()
+                {
+                    let prompt = turn.prompt();
+                    let original = self.agent.tools().to_vec();
+                    let mut tools = original.clone();
+                    tools.push(turn.tool(plugins));
+                    self.agent.set_tools(tools);
+                    self.start_run(&prompt);
+                    // The running agent owns a snapshot. Later prompts get no event tool.
+                    self.agent.set_tools(original);
+                }
             }
             AppEvent::PluginPoll(None) => {
                 self.plugin_polls = None;

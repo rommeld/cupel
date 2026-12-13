@@ -182,6 +182,103 @@ For OAuth, use `auth = "oauth"` without `bearer_token_env_var`. Open `/plugin`, 
 
 On ordinary macOS and Linux installations, Cupel saves OAuth credentials and tokens entered through **Set token** in `~/.cupel/auth.json`. Cupel requires mode `0700` on its home directory and `0600` on the credential file. Plain mode and ACP can reuse a saved credential. **Sign out** removes it across sessions without changing the selected servers. Environment tokens have no local sign-out action.
 
+## Subscribe to MCP events
+
+Cupel supports the [Events beta at revision 537c03d](https://github.com/modelcontextprotocol/ext-events/blob/537c03d0815f422ce2b347651185164d53abbd32/specification/beta/events/events.mdx)
+on servers that negotiate MCP `2026-07-28`. Events are off by default. Legacy servers
+and the tools broker do not receive event subscriptions.
+
+Use a trusted project in the ordinary TUI. Keep your private Cupel home outside the
+project with mode `0700`. Cupel stores filters, instructions, recent events, and replay
+cursors there. Anyone running as your user can read that data.
+
+1. Add `events = true` to the server's `[mcp.servers.<id>]` table in the home
+   `config.toml`. Run `/hot-reload` and enable the server in `/plugin`.
+2. Select the server and choose **Browse event types**. Select an event and press
+   **Enter** to inspect its filter schema and delivery modes.
+3. Press **N** to poll or **P** to open a push stream. Enter a JSON filter. For
+   example, use `{"env":"production"}` for a deployment event that accepts `env`.
+4. For a notification only, press **Enter**. To start automatic turns, press **Tab**
+   first. Enter standing instructions such as `Summarize the deployment status in one
+   sentence. Do not make changes.` Then press **Enter**.
+5. Check the server, project, event, action, and filter. Scroll to the end and press
+   **Y** to save. Press **Esc** to cancel. A notification shows the event name and count.
+6. To stop future turns, open `/plugin`, press **Ctrl+E**, select the subscription,
+   and press **Enter**. Check the filter. Press **Space** to pause or resume, or
+   **Delete** and **Y** to remove it. You can do this while the server is offline.
+
+Poll and push require a running TUI. Push uses HTTP or stdio. On restart Cupel
+requests replay from its saved cursor, with a five-minute age limit. Without replay,
+events during downtime are lost. If Cupel reports a gap, check the source directly.
+Cupel retains the latest 16 events per subscription and checks the last 256 event IDs
+for duplicates. The project limit is 16 subscriptions. Check **Ctrl+E** for gaps,
+dropped history, and errors.
+
+Local automatic turns wait for an idle session. Cupel starts at most one event turn
+per project every 30 seconds. The model reads the occurrence as untrusted data through
+`mcp_event_data`. Normal session tools, permissions, and confirmations still apply.
+An event cannot approve a tool call. Use notification only if you do not want the
+model to use existing permissions. Events do not signal MCP Tasks completion.
+
+## Run a webhook worker with the TUI closed
+
+Deploy one service per trusted project under a dedicated OS account. The operator owns
+the public HTTPS origin, reverse proxy, service credentials, private Cupel home, and
+workspace access. Run the setup TUI under that account on the same host. Do not share
+the home with another tenant. The worker needs access to the project directory and
+write access to its Cupel home. It does not need workspace write access.
+
+1. Install Cupel on the host. Trust the project in the TUI. Configure an HTTPS server
+   with `events = true`. Sign in or use **Set token**. Save a project or global default
+   in `/plugin`. A session override, project settings file, or environment bearer token
+   cannot authorize the worker.
+2. Add this table to the home `config.toml`. Replace the project with its canonical
+   path, the origin with your HTTPS origin without a trailing slash, and the model
+   with a built-in `provider/model-id`. Supply the model provider's credentials in
+   the service environment.
+
+   ```toml
+   [mcp.event_worker]
+   project = "/srv/deployments"
+   origin = "https://events.example.org"
+   model = "provider/model-id"
+   ```
+
+3. Configure the proxy to forward only JSON `POST /events/<id>` requests to
+   `127.0.0.1:9785`. Preserve the exact body, `webhook-id`, `webhook-timestamp`,
+   `webhook-signature`, and `X-MCP-Subscription-Id`. Keep the host clock synchronized.
+   Disable request logging for callbacks. Do not expose the OAuth listener or broker.
+4. Run this command under your service manager with the project as its working
+   directory. Use the same `CUPEL_HOME` as the setup TUI. No listener starts by default.
+
+   ```sh
+   cupel mcp event-worker 9785
+   ```
+
+5. Reload the TUI. Follow the subscription steps above, but press **W** for webhook.
+   Review the origin and model before saving. Close the TUI. The service receives
+   callbacks and runs only approved webhook turns. Reopen **Ctrl+E**, press **R**,
+   and open the subscription to check its lease and latest summary.
+
+The worker runs one model request at a time without tools, workspace hooks, or
+interactive approvals. It cannot perform writes. Keep any unattended writes in a
+separate [policy broker](#limit-unattended-writes). The service logs execution IDs and
+status, not event bodies. Treat summaries as untrusted output.
+
+Stop the service to halt intake and execution. Remove `[mcp.event_worker]` to prevent
+restart. To recover, restore the same account, configuration, and private state, then
+restart the service. It resumes queued work and can retry an interrupted summary.
+After changing credentials or bindings, review and recreate affected subscriptions.
+Delete subscriptions while the service is running for immediate remote cleanup.
+Local deletion blocks delivery even if remote cleanup fails.
+
+Cupel requests a one-hour lease and refreshes it before the server's expiry. Signed
+callbacks can arrive out of order. The cursor is a replay watermark, not a sequence
+number. The receiver checks the last 256 delivery IDs per subscription and rejects
+signatures more than five minutes off the host clock. It limits requests to 32 KiB
+and event data to 8 KiB. If the automatic queue is full or storage fails, the server
+must retry. Retries and replay are finite. Neither guarantees exactly-once execution.
+
 ## Mutation approval
 
 For interactive hosted writes, use the [hosted MCP setup](#use-all-tools-from-a-hosted-mcp).

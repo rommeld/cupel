@@ -1,7 +1,7 @@
 //! Wire fixtures for ext-events revision 537c03d0815f422ce2b347651185164d53abbd32.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -178,6 +178,97 @@ fn deployment_catalog() -> Value {
 }
 
 #[tokio::test]
+async fn http_push_checkpoints_partial_frames_reconnects_on_silence_and_stops_on_revocation() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let project = PollProject::new();
+    let (send_stream, mut streams) = mpsc::unbounded_channel();
+    let ((), requests) = with_fixture(&[("tracker", AuthMethod::None)], &["tracker"], |request| {
+        match request.body()["method"].as_str().unwrap() {
+            "server/discover" => reply(request, json!({"supportedVersions":["2026-07-28"], "capabilities":{"extensions":{EXTENSION:{}}}})),
+            "events/list" => {
+                let mut catalog = deployment_catalog();
+                catalog["events"][0]["delivery"] = json!(["push"]);
+                reply(request, catalog)
+            }
+            "events/stream" => {
+                assert_eq!(request.headers["mcp-name"], "deploy");
+                FixtureReply::Stream(send_stream.clone())
+            }
+            method => panic!("unexpected method {method}"),
+        }
+    }, async |mut registry| {
+        registry.servers.get_mut("tracker").unwrap().events = true;
+        let plugins = project.open(&registry, &["tracker"]).await;
+        let review = plugins.review_event("tracker", "deploy", json!({}), DeliveryMode::Push, None).await.unwrap();
+        plugins.save_event_poll(review).unwrap();
+        let (wake, mut notices) = mpsc::channel(1);
+        let state = || plugins.event_subscriptions().unwrap().pop().unwrap();
+        let header = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+        let frame = |request: &Value, kind: &str, mut params: Value| {
+            params["_meta"] = json!({"io.modelcontextprotocol/subscriptionId":request["id"]});
+            let msg = json!({"jsonrpc":"2.0","method":format!("notifications/events/{kind}"),"params":params});
+            format!("data: {msg}\r\n\r\n")
+        };
+        let checks = async {
+            let (req, mut socket) = streams.recv().await.unwrap();
+            socket.write_all(header).await.unwrap();
+            let active = frame(&req,"active",json!({"cursor":"first","truncated":false,"heartbeatMs":10000}));
+            socket.write_all(&active.as_bytes()[..20]).await.unwrap();
+            plugins.event_catalog("tracker").await.unwrap();
+            socket.write_all(&active.as_bytes()[20..]).await.unwrap();
+            let error = frame(&req,"error",json!({"error":{"code":-32603,"message":"temporary"}}));
+            socket.write_all(error.as_bytes()).await.unwrap();
+            while state().error.is_none() { tokio::task::yield_now().await; }
+            assert!(state().enabled);
+            let gap = frame(&req,"active",json!({"cursor":"fresh","truncated":true,"heartbeatMs":10000}));
+            let beat = frame(&req,"heartbeat",json!({"cursor":"checked"}));
+            socket.write_all(format!("{gap}{beat}{error}").as_bytes()).await.unwrap();
+            notices.recv().await.unwrap();
+            plugins.dispatch_event_notices(|n| assert!(n.gap)).unwrap();
+            assert_eq!(state().gaps,1);
+            while state().error.is_none() { tokio::task::yield_now().await; }
+            time::pause();
+            time::advance(Duration::from_secs(20)).await;
+            assert!(state().error.unwrap().contains("-32603"));
+            time::advance(Duration::from_secs(11)).await;
+            while !state().error.is_some_and(|s| s.contains("timed out")) { tokio::task::yield_now().await; }
+            time::advance(Duration::from_secs(4)).await;
+            time::resume();
+            assert_eq!(socket.read(&mut [0]).await.unwrap(),0);
+            let (req, mut socket) = streams.recv().await.unwrap();
+            assert_eq!(req["params"]["cursor"],"checked");
+            socket.write_all(header).await.unwrap();
+            let terminated = frame(&req,"terminated",json!({"error":{"code":-32024,"message":"revoked"}}));
+            socket.write_all(terminated.as_bytes()).await.unwrap();
+            while state().enabled { tokio::task::yield_now().await; }
+            assert!(state().error.unwrap().contains("terminated"));
+            // Only a new user decision may reopen the terminated stream.
+            plugins.edit_event_subscription(&state().id,EventSubscriptionEdit::Resume).unwrap();
+            let (req,mut socket) = streams.recv().await.unwrap();
+            socket.write_all(header).await.unwrap();
+            let active = frame(&req,"active",json!({"cursor":"resumed","truncated":false,"heartbeatMs":10000}));
+            let occurrence = frame(&req,"event",json!({"eventId":"one","name":"deploy","timestamp":"2026-02-19T15:30:00Z","cursor":"end","data":{}}));
+            socket.write_all(format!("{active}{occurrence}").as_bytes()).await.unwrap();
+            while state().queued == 0 { tokio::task::yield_now().await; }
+            plugins.edit_event_subscription(&state().id,EventSubscriptionEdit::Pause).unwrap();
+            assert_eq!(socket.read(&mut [0]).await.unwrap(),0);
+            assert!(!state().enabled);
+        };
+        tokio::select! {
+            result = time::timeout(Duration::from_secs(50),checks) => result.unwrap(),
+            result = plugins.run_event_polls(wake) => panic!("stopped: {result:?}"),
+        }
+    }).await;
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.body()["method"] == "events/stream")
+            .count(),
+        3
+    );
+}
+
+#[tokio::test]
 async fn explicitly_disabling_events_discards_pending_notices_but_preserves_history() {
     let project = PollProject::new();
     let fixture = project.project.join("events.py");
@@ -240,7 +331,7 @@ events = true
         wake = time::timeout(Duration::from_secs(5), recv.recv()) => assert_eq!(wake.unwrap(), Some(())),
         result = plugins.run_event_polls(send) => panic!("polling stopped early: {result:?}"),
     }
-    let peer = connect(Some(BTreeSet::new())).await;
+    let peer = connect(Some(std::collections::BTreeSet::default())).await;
     peer.dispatch_event_notices(|_| panic!("an unselected server displayed a notice"))
         .unwrap();
     let recorder = SessionRecorder::new(None, &project.project, "events-test", "test");
@@ -361,7 +452,13 @@ async fn poll_retry_preserves_checkpoint(status: &'static str) {
 }
 
 #[tokio::test]
-async fn pausing_subscription_cancels_the_in_flight_stdio_poll() {
+async fn pausing_cancels_in_flight_stdio_poll_or_reconnected_stream() {
+    for mode in [DeliveryMode::Poll, DeliveryMode::Push] {
+        check_stdio_cancellation(mode).await;
+    }
+}
+
+async fn check_stdio_cancellation(mode: DeliveryMode) {
     let project = PollProject::new();
     let script = r"
 import json, sys
@@ -373,10 +470,18 @@ for line in sys.stdin:
     if method == 'server/discover':
         result = {'supportedVersions':['2026-07-28'], 'capabilities':{'extensions':{'io.modelcontextprotocol/events':{}}}}
     elif method == 'events/list':
-        result = {'resultType':'complete', 'events':[{'name':'deploy','delivery':['poll'],
+        result = {'resultType':'complete', 'events':[{'name':'deploy','delivery':['poll','push'],
             'inputSchema':{'type':'object'},'payloadSchema':{'type':'object'}}]}
-    elif method == 'events/poll':
+    elif method in ['events/poll', 'events/stream']:
         poll = req['id']
+        if method == 'events/stream':
+            params = {'cursor':'saved','truncated':False,'heartbeatMs':1000,
+                '_meta':{'io.modelcontextprotocol/subscriptionId':poll}}
+            print(json.dumps({'jsonrpc':'2.0','method':'notifications/events/active','params':params}),flush=True)
+            if not Path('started').exists():
+                Path('started').touch()
+                sys.exit(0)
+            assert req['params']['cursor'] == 'saved'
         Path('poll-in-flight').touch()
         continue
     elif method == 'notifications/cancelled':
@@ -397,7 +502,7 @@ for line in sys.stdin:
     registry.servers.insert("local".to_owned(), server);
     let plugins = project.open(&registry, &["local"]).await;
     let review = plugins
-        .review_event_poll("local", "deploy", json!({}))
+        .review_event("local", "deploy", json!({}), mode, None)
         .await
         .unwrap();
     plugins.save_event_poll(review).unwrap();
@@ -405,6 +510,14 @@ for line in sys.stdin:
     let (send, mut recv) = mpsc::channel(1);
     let checks = async {
         let in_flight = project.project.join("poll-in-flight");
+        if mode == DeliveryMode::Push {
+            while plugins.event_subscriptions().unwrap()[0].error.is_none() {
+                tokio::task::yield_now().await;
+            }
+            time::pause();
+            time::advance(Duration::from_secs(4)).await;
+            time::resume();
+        }
         while !in_flight.is_file() {
             tokio::task::yield_now().await;
         }
@@ -424,7 +537,7 @@ for line in sys.stdin:
         assert!(recv.try_recv().is_err());
     };
     tokio::select! {
-        result = time::timeout(Duration::from_secs(6), checks) => result.expect("in-flight poll was not cancelled"),
+        result = time::timeout(Duration::from_secs(12), checks) => result.expect("in-flight request was not cancelled"),
         result = plugins.run_event_polls(send) => panic!("polling stopped early: {result:?}"),
     }
 }
@@ -563,7 +676,7 @@ async fn http_catalog_requires_opt_in_and_filters_invalid_descriptors() {
 }
 
 #[tokio::test]
-async fn stdio_polls_do_not_block_tool_calls_or_run_on_legacy() {
+async fn stdio_streams_and_polls_do_not_block_tool_calls_or_run_on_legacy() {
     let root = ExportDir::new();
     let script = r"
 import json, sys
@@ -571,12 +684,17 @@ import json, sys
 modern = sys.argv[1] == 'modern'
 extension = 'io.modelcontextprotocol/events'
 pending = []
+streams = {}
+def notify(sid, kind, **params):
+    params['_meta'] = {'io.modelcontextprotocol/subscriptionId':sid}
+    print(json.dumps({'jsonrpc':'2.0','method':'notifications/events/'+kind,'params':params}), flush=True)
+
 for line in sys.stdin:
     request = json.loads(line)
     method = request['method']
     params = request['params']
     metadata = params.get('_meta', {})
-    if method in ['server/discover', 'events/list', 'events/poll']:
+    if method in ['server/discover', 'events/list', 'events/poll', 'events/stream']:
         assert metadata['io.modelcontextprotocol/clientCapabilities']['extensions'][extension] == {}
         assert metadata['io.modelcontextprotocol/protocolVersion'] == '2026-07-28'
     reply = {'jsonrpc': '2.0', 'id': request.get('id')}
@@ -593,7 +711,17 @@ for line in sys.stdin:
         continue
     elif method == 'events/list' and modern:
         reply['result'] = {'resultType':'complete', 'events':[
-            {'name':'deployment','delivery':['poll'],'inputSchema':{'type':'object'},'payloadSchema':{'type':'object'}}]}
+            {'name':'deployment','delivery':['poll','push'],'inputSchema':{'type':'object'},'payloadSchema':{'type':'object'}}]}
+    elif method == 'events/stream' and modern:
+        streams[params['arguments']['env']] = request['id']
+        if len(streams) == 2:
+            for name in ['staging','production']:
+                notify(streams[name],'active',cursor=name,truncated=False,heartbeatMs=1000)
+        continue
+    elif method == 'notifications/cancelled':
+        assert params['requestId'] == streams['staging']
+        notify(streams['production'],'terminated',error={'code':-32024,'message':'revoked'})
+        continue
     elif method == 'events/poll' and modern:
         reply['result'] = {'resultType':'complete', 'events':[], 'cursor':'after-tool', 'hasMore':False, 'truncated':False, 'nextPollMs':1000}
     elif method == 'tools/call' and modern:
@@ -603,6 +731,7 @@ for line in sys.stdin:
     if method in ['events/poll', 'tools/call']:
         pending.append(reply)
         if len(pending) == 2:
+            notify(streams['production'],'event',eventId='1',name='deployment',timestamp='2026-02-19T15:30:00Z',data={},cursor='after')
             for entry in reversed(pending):
                 print(json.dumps(entry), flush=True)
             pending.clear()
@@ -618,6 +747,20 @@ for line in sys.stdin:
         if mode == "modern" {
             let catalog = EventCatalog::list(&connection, || true).await.unwrap();
             assert_eq!(catalog.events[0].name(), "deployment");
+            let Connection::Stdio { transport, .. } = &connection else {
+                panic!("expected a local connection")
+            };
+            let open = |env| transport.stream(json!({"name":"deployment","arguments":{"env":env}}));
+            let mut production = open("production").await.unwrap();
+            let mut staging = open("staging").await.unwrap();
+            for (env, stream) in [("production", &mut production), ("staging", &mut staging)] {
+                let active = time::timeout(Duration::from_secs(5), stream.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(active["params"]["cursor"], env);
+            }
             let outcomes = CallOutcomes::default();
             let (poll, tool) = time::timeout(Duration::from_secs(5), async {
                 tokio::join!(
@@ -634,6 +777,18 @@ for line in sys.stdin:
             .unwrap();
             assert_eq!(poll.unwrap()["cursor"], "after-tool");
             assert_eq!(tool.unwrap()["content"][0]["text"], "lookup worked");
+            drop(staging);
+            for method in [
+                "notifications/events/event",
+                "notifications/events/terminated",
+            ] {
+                let frame = time::timeout(Duration::from_secs(5), production.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(frame["method"], method);
+            }
         } else {
             assert!(matches!(
                 EventCatalog::list(&connection, || true).await,

@@ -30,6 +30,9 @@ pub(super) struct EventBrowser {
     selected: usize,
     detail: Option<usize>,
     filter: Option<String>,
+    mode: DeliveryMode,
+    webhook: bool,
+    instructions: Option<String>,
     review: Option<EventPollReview>,
     review_offset: usize,
     review_end: Cell<Option<usize>>,
@@ -48,6 +51,9 @@ impl EventBrowser {
             selected: 0,
             detail: None,
             filter: None,
+            mode: DeliveryMode::Poll,
+            webhook: plugins.supports_webhook(row.id),
+            instructions: None,
             review: None,
             review_offset: 0,
             review_end: Cell::new(None),
@@ -100,7 +106,10 @@ impl EventBrowser {
             self.review_can_save.set(false);
         }
         if let Event::Paste(text) = event {
-            if let Some(filter) = &mut self.filter {
+            if self.review.is_none()
+                && self.load.is_none()
+                && let Some(filter) = self.instructions.as_mut().or(self.filter.as_mut())
+            {
                 for ch in text.chars().filter(|ch| !ch.is_control()) {
                     if filter.len() + ch.len_utf8() > MAX_FILTER_BYTES {
                         break;
@@ -145,23 +154,35 @@ impl EventBrowser {
             return true;
         }
         if let Some(filter) = &mut self.filter {
+            if self.load.is_some() && key.code != KeyCode::Esc {
+                return true;
+            }
+            let input = self.instructions.as_mut().unwrap_or(filter);
             match key.code {
+                KeyCode::Tab => {
+                    self.instructions = if self.instructions.is_some() {
+                        None
+                    } else {
+                        Some(String::new())
+                    };
+                }
                 KeyCode::Esc => {
                     self.filter = None;
+                    self.instructions = None;
                     if let Some(load) = self.load.take() {
                         load.abort();
                     }
                 }
                 KeyCode::Backspace => {
-                    filter.pop();
+                    input.pop();
                 }
                 KeyCode::Char(ch)
                     if !key
                         .modifiers
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                        && filter.len() + ch.len_utf8() <= MAX_FILTER_BYTES =>
+                        && input.len() + ch.len_utf8() <= MAX_FILTER_BYTES =>
                 {
-                    filter.push(ch);
+                    input.push(ch);
                 }
                 KeyCode::Enter if self.load.is_none() => {
                     self.error = None;
@@ -175,9 +196,11 @@ impl EventBrowser {
                             {
                                 let id = self.server.clone();
                                 let plugins = plugins.clone();
+                                let mode = self.mode;
+                                let instructions = self.instructions.clone();
                                 self.load = Some(tokio::spawn(async move {
                                     plugins
-                                        .review_event_poll(&id, &name, arguments)
+                                        .review_event(&id, &name, arguments, mode, instructions)
                                         .await
                                         .map(Loaded::Review)
                                 }));
@@ -197,16 +220,23 @@ impl EventBrowser {
         if let Some(detail) = &mut self.detail {
             match key.code {
                 KeyCode::Esc => self.detail = None,
-                KeyCode::Char('n')
-                    if key.modifiers.is_empty()
-                        && self
-                            .catalog
-                            .as_ref()
-                            .and_then(|cat| cat.events.get(self.selected))
-                            .is_some_and(|event| {
-                                event.delivery().contains(&DeliveryMode::Poll)
-                            }) =>
-                {
+                KeyCode::Char(ch @ ('n' | 'p' | 'w')) if key.modifiers.is_empty() => {
+                    let mode = match ch {
+                        'n' => DeliveryMode::Poll,
+                        'p' => DeliveryMode::Push,
+                        _ if self.webhook => DeliveryMode::Webhook,
+                        _ => return true,
+                    };
+                    if !self
+                        .catalog
+                        .as_ref()
+                        .and_then(|cat| cat.events.get(self.selected))
+                        .is_some_and(|event| event.delivery().contains(&mode))
+                    {
+                        return true;
+                    }
+                    self.mode = mode;
+                    self.instructions = None;
                     self.filter = Some(String::new());
                     self.error = None;
                 }
@@ -251,10 +281,19 @@ impl EventBrowser {
             lines.push(Line::from("Refreshing event types…"));
         }
         if self.saved {
-            lines.push(Line::from("Poll subscription saved. Press Esc to go back."));
+            lines.push(Line::from("Subscription saved. Press Esc to go back."));
         }
         if let Some(filter) = &self.filter {
-            lines.push(Line::from("Enter a JSON object. Use {} for no filter."));
+            if let Some(instructions) = &self.instructions {
+                lines.push(Line::from(
+                    "Standing instructions for automatic turns · Tab notifications only",
+                ));
+                lines.push(Line::from(label(instructions)));
+            } else {
+                lines.push(Line::from(
+                    "JSON filter, {} for none · Tab enable automatic turns",
+                ));
+            }
             lines.push(Line::from("Enter review · Esc cancel"));
             lines.push(Line::from(label(filter)));
             return;
@@ -265,13 +304,21 @@ impl EventBrowser {
                 .as_ref()
                 .and_then(|catalog| catalog.events.get(self.selected))
         {
-            lines.push(Line::from(
-                if event.delivery().contains(&DeliveryMode::Poll) {
-                    "↑/↓ scroll · N new poll subscription · Esc back"
-                } else {
-                    "No supported delivery mode · ↑/↓ scroll · Esc back"
-                },
-            ));
+            let mut choices = Vec::new();
+            if event.delivery().contains(&DeliveryMode::Poll) {
+                choices.push("N poll");
+            }
+            if event.delivery().contains(&DeliveryMode::Push) {
+                choices.push("P push");
+            }
+            if self.webhook && event.delivery().contains(&DeliveryMode::Webhook) {
+                choices.push("W webhook");
+            }
+            if choices.is_empty() {
+                choices.push("No supported delivery mode");
+            }
+            choices.push("↑/↓ scroll · Esc back");
+            lines.push(Line::from(choices.join(" · ")));
             lines.push(Line::from(label(event.name())));
             let modes = event
                 .delivery()
@@ -355,14 +402,34 @@ impl EventBrowser {
             format!("Event: {}", label(event.name()))
         });
         let arguments = filter_text(review.arguments());
+        let mode = review.worker().map_or_else(
+            || format!("Mode: {} while Cupel is open", review.mode().as_str()),
+            |(origin, model)| {
+                format!(
+                    "Mode: webhook at {origin} · unattended worker · model {} · no tools",
+                    label(model)
+                )
+            },
+        );
+        let action = review.instructions().map_or_else(
+            || "Action: notification only".to_owned(),
+            |text| {
+                let scope = if review.worker().is_some() {
+                    "even when Cupel is closed"
+                } else {
+                    "with normal session tools and grants"
+                };
+                format!("Action: automatic turns {scope}. Standing instructions: {text:?}")
+            },
+        );
         let rows = review_rows(
             area.width,
             [
                 origin.as_str(),
                 project.as_str(),
                 event.as_str(),
-                "Mode: poll while Cupel is open",
-                "Action: notification only",
+                mode.as_str(),
+                action.as_str(),
                 "Replay limit: 5 minutes",
                 arguments.as_str(),
             ],
@@ -542,10 +609,17 @@ impl SavedSubscriptions {
 
         let review = self.review.as_ref()?;
         let item = self.items.iter().find(|item| item.id == review.id)?;
-        let title = format!("{} · {}", label(&item.server), label(&item.event));
+        let title = format!(
+            "{} · {} · {}",
+            label(&item.server),
+            label(&item.event),
+            item.mode.as_str()
+        );
         let id = format!("ID: {}", label(&item.id));
         let filter = filter_text(&item.arguments);
-        let action = if review.deleting {
+        let action = if item.removing {
+            "Removal pending · Esc"
+        } else if review.deleting {
             "Y delete · Esc cancel"
         } else if item.enabled {
             "Space Pause · Del · Esc"
@@ -557,11 +631,32 @@ impl SavedSubscriptions {
             review.ready.set(false);
             return Some(vec![Line::from("Enlarge terminal to review.")]);
         }
-        let rows = review_rows(area.width, [title.as_str(), id.as_str(), filter.as_str()]);
+        let mut details = vec![
+            title,
+            id,
+            item.instructions.as_deref().map_or_else(
+                || "Notification only".into(),
+                |text| format!("Automatic turns ({} pending): {text:?}", item.pending_turns),
+            ),
+        ];
+        if let Some(expiry) = item.expires {
+            details.push(if expiry == 0 {
+                "Awaiting webhook registration".into()
+            } else if expiry <= cupel_core::types::now_ms() {
+                "Webhook lease expired".into()
+            } else {
+                "Webhook lease active".into()
+            });
+        }
+        if let Some(summary) = &item.summary {
+            details.push(format!("Worker output (untrusted): {}", label(summary)));
+        }
+        details.push(filter);
+        let rows = review_rows(area.width, details.iter().map(String::as_str));
         let end = rows.len().saturating_sub(height);
         review.end.set(end);
         let offset = review.offset.min(end);
-        review.ready.set(offset == end);
+        review.ready.set(offset == end && !item.removing);
         let mut lines = vec![Line::from(if offset < end {
             "↓ more · Esc back"
         } else {
@@ -599,7 +694,15 @@ impl SavedSubscriptions {
                     label(&item.server),
                     label(&item.event),
                     item.mode.as_str(),
-                    if item.enabled { "Enabled" } else { "Paused" }
+                    if item.removing {
+                        "Removing"
+                    } else if !item.enabled {
+                        "Paused"
+                    } else if item.instructions.is_some() {
+                        "Automatic turns"
+                    } else {
+                        "Notify"
+                    }
                 ),
                 style,
             ));
