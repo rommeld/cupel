@@ -508,17 +508,22 @@ impl RequestScope<'_> {
         if self.config.compaction.enabled
             && acceptable(protected.unwrap_or_else(|| request::estimate_fixed(&request)))
         {
-            let reason = if retry_limit.is_some() {
-                CompactionReason::Overflow
-            } else {
-                CompactionReason::Threshold
-            };
-            if let Some(compacted) = self
-                .checkpoint(context, prefix, tokens, reason, retry_limit)
-                .await
-            {
+            // Each checkpoint has its own admission, usage, and durable coverage.
+            // Bound the cost of a single turn even for a huge resumed transcript.
+            const MAX_CHECKPOINTS: usize = 4;
+            for attempt in 1..=MAX_CHECKPOINTS {
+                let last = attempt == MAX_CHECKPOINTS;
+                let Some((compacted, succeeded)) = self
+                    .checkpoint(context, prefix, tokens, retry_limit, last)
+                    .await
+                else {
+                    break;
+                };
                 tokens = request::estimate(&compacted);
                 request = compacted;
+                if acceptable(tokens) || !succeeded || self.cancel.is_cancelled() {
+                    break;
+                }
             }
         }
         if self.cancel.is_cancelled() {
@@ -572,9 +577,9 @@ impl RequestScope<'_> {
         context: &mut AgentContext,
         prefix: &mut Option<refold::Prefix>,
         before: u64,
-        reason: CompactionReason,
         retry_limit: Option<u64>,
-    ) -> Option<Context> {
+        last_attempt: bool,
+    ) -> Option<(Context, bool)> {
         if let Some(checkout) = self.checkout {
             if refold::eligible(
                 &context.messages,
@@ -595,6 +600,11 @@ impl RequestScope<'_> {
         {
             return None;
         }
+        let reason = if retry_limit.is_some() {
+            CompactionReason::Overflow
+        } else {
+            CompactionReason::Threshold
+        };
         self.sink.emit(AgentEvent::CompactionStart { reason });
         let mut candidate = context.clone();
         let config = self.config;
@@ -634,10 +644,11 @@ impl RequestScope<'_> {
         let reduced = !self.cancel.is_cancelled()
             && after < before
             && (self.checkout.is_none() || outcome.is_ok());
+        let succeeded = outcome.is_ok();
         let (error, summary, usage, record) = match outcome {
             Ok((outcome, record)) if reduced => {
                 let fits = self.budget.fits(after) && retry_limit.is_none_or(|limit| after < limit);
-                let error = (!fits).then(|| format!("partial reduction ({before} to {after} estimated tokens); the request still does not fit"));
+                let error = (last_attempt && !fits).then(|| format!("partial reduction ({before} to {after} estimated tokens); the request still does not fit"));
                 (error, outcome.summary, outcome.usage, record)
             }
             Ok((outcome, _)) => (
@@ -672,7 +683,7 @@ impl RequestScope<'_> {
             context.messages.push(message.clone());
             self.sink.emit(AgentEvent::MessageEnd { message });
         }
-        reduced.then_some(request)
+        reduced.then_some((request, succeeded))
     }
 }
 
