@@ -158,7 +158,7 @@ pub(in crate::mcp) fn receive(
     };
     let mut events = Vec::new();
     match message.get("type") {
-        Some(kind) if kind == "gap" && cursor.is_some() || kind == "terminated" => (),
+        Some(kind) if kind == "gap" || kind == "terminated" => (),
         Some(_) => return Err(EventError::InvalidReply),
         None => {
             let entry: Occurrence = serde_json::from_value(message.clone())

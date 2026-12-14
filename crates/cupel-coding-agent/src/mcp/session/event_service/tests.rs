@@ -369,10 +369,20 @@ events = true
             Some("Production deployed")
         );
         assert_eq!(store.list().unwrap()[0].pending_turns, 0);
+        assert_eq!(
+            callback
+                .deliver("no-replay", json!({"type":"gap","cursor":null}), 0)
+                .await
+                .status(),
+            200
+        );
+        assert!(state().cursor.is_none());
         let mut older = event.clone();
         older["timestamp"] = json!("2026-02-19T15:29:00Z");
         older["eventId"] = json!("older");
+        older.as_object_mut().unwrap().remove("cursor");
         assert_eq!(callback.deliver("msg2", older, 0).await.status(), 200);
+        assert!(state().cursor.is_none());
         assert_eq!(
             callback
                 .deliver("gap", json!({"type":"gap","cursor":"reset"}), 0)
@@ -380,7 +390,7 @@ events = true
                 .status(),
             200
         );
-        assert_eq!((state().gaps, state().turns), (1, 1));
+        assert_eq!((state().gaps, state().turns), (2, 1));
         store
             .change_hook(&id, &sub.epoch, |s| {
                 s.lease.as_mut().unwrap().expires = 1;

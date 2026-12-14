@@ -246,10 +246,13 @@ async fn http_push_checkpoints_partial_frames_reconnects_on_silence_and_stops_on
             plugins.edit_event_subscription(&state().id,EventSubscriptionEdit::Resume).unwrap();
             let (req,mut socket) = streams.recv().await.unwrap();
             socket.write_all(header).await.unwrap();
-            let active = frame(&req,"active",json!({"cursor":"resumed","truncated":false,"heartbeatMs":10000}));
-            let occurrence = frame(&req,"event",json!({"eventId":"one","name":"deploy","timestamp":"2026-02-19T15:30:00Z","cursor":"end","data":{}}));
+            let active = frame(&req,"active",json!({"truncated":false,"heartbeatMs":10000}));
+            let occurrence = frame(&req,"event",json!({"eventId":"one","name":"deploy","timestamp":"2026-02-19T15:30:00Z","cursor":null,"data":{}}));
             socket.write_all(format!("{active}{occurrence}").as_bytes()).await.unwrap();
-            while state().queued == 0 { tokio::task::yield_now().await; }
+            while state().queued == 0 {
+                assert!(state().enabled, "push rejected a non-replayable stream");
+                tokio::task::yield_now().await;
+            }
             plugins.edit_event_subscription(&state().id,EventSubscriptionEdit::Pause).unwrap();
             assert_eq!(socket.read(&mut [0]).await.unwrap(),0);
             assert!(!state().enabled);
@@ -400,11 +403,14 @@ async fn poll_retry_preserves_checkpoint(status: &'static str) {
                     2 => {
                         assert!(first.get().unwrap().elapsed() >= Duration::from_secs(5));
                         assert_eq!(request.body()["params"]["cursor"], "before");
-                        reply(request, json!({"resultType":"complete", "cursor":"one", "truncated":false, "hasMore":false, "nextPollMs":0,
+                        reply(request, json!({"resultType":"complete", "truncated":false, "hasMore":false, "nextPollMs":0,
                             "events":[{"eventId":"one", "name":"deploy", "timestamp":"2026-02-19T15:30:00Z", "data":{}}]}))
                     }
-                    3 => FixtureReply::Send(Reply { status:"503 Service Unavailable", ..Reply::json(json!({"jsonrpc":"2.0", "id":request.body()["id"],
-                        "error":{"code":-32024, "message":"revoked"}})) }),
+                    3 => {
+                        assert!(request.body()["params"]["cursor"].is_null());
+                        FixtureReply::Send(Reply { status:"503 Service Unavailable", ..Reply::json(json!({"jsonrpc":"2.0", "id":request.body()["id"],
+                            "error":{"code":-32024, "message":"revoked"}})) })
+                    }
                     _ => panic!("subscription polled after revocation"),
                 }
             }
@@ -428,6 +434,10 @@ async fn poll_retry_preserves_checkpoint(status: &'static str) {
             assert_eq!(step.get(), 2);
             time::advance(Duration::from_secs(2)).await;
             time::resume();
+            while state().queued == 0 {
+                assert!(state().enabled, "poll rejected an omitted cursor");
+                tokio::task::yield_now().await;
+            }
             recv.recv().await.unwrap();
             assert_eq!(state().queued, 1);
             time::pause();
@@ -452,7 +462,7 @@ async fn poll_retry_preserves_checkpoint(status: &'static str) {
 }
 
 #[tokio::test]
-async fn pausing_cancels_in_flight_stdio_poll_or_reconnected_stream() {
+async fn stdio_poll_and_push_resume_after_eof_and_cancel_on_pause() {
     for mode in [DeliveryMode::Poll, DeliveryMode::Push] {
         check_stdio_cancellation(mode).await;
     }
@@ -478,10 +488,15 @@ for line in sys.stdin:
             params = {'cursor':'saved','truncated':False,'heartbeatMs':1000,
                 '_meta':{'io.modelcontextprotocol/subscriptionId':poll}}
             print(json.dumps({'jsonrpc':'2.0','method':'notifications/events/active','params':params}),flush=True)
-            if not Path('started').exists():
-                Path('started').touch()
-                sys.exit(0)
-            assert req['params']['cursor'] == 'saved'
+        elif req['params']['cursor'] is None:
+            assert not Path('started').exists()
+            result = {'resultType':'complete','events':[],'cursor':'saved','truncated':False,'hasMore':True,'nextPollMs':60000}
+            print(json.dumps({'jsonrpc':'2.0','id':poll,'result':result}),flush=True)
+            continue
+        if not Path('started').exists():
+            Path('started').touch()
+            sys.exit(0)
+        assert req['params']['cursor'] == 'saved'
         Path('poll-in-flight').touch()
         continue
     elif method == 'notifications/cancelled':
@@ -510,17 +525,19 @@ for line in sys.stdin:
     let (send, mut recv) = mpsc::channel(1);
     let checks = async {
         let in_flight = project.project.join("poll-in-flight");
-        if mode == DeliveryMode::Push {
-            while plugins.event_subscriptions().unwrap()[0].error.is_none() {
-                tokio::task::yield_now().await;
-            }
-            time::pause();
-            time::advance(Duration::from_secs(4)).await;
-            time::resume();
-        }
-        while !in_flight.is_file() {
+        while plugins.event_subscriptions().unwrap()[0].error.is_none() {
             tokio::task::yield_now().await;
         }
+        time::pause();
+        time::advance(Duration::from_secs(4)).await;
+        time::resume();
+        time::timeout(Duration::from_secs(5), async {
+            while !in_flight.is_file() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("stdio did not reconnect with the saved cursor");
         plugins
             .edit_event_subscription(&id, EventSubscriptionEdit::Pause)
             .unwrap();

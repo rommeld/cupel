@@ -4,6 +4,7 @@ Notable user-facing changes by release.
 
 ## [Unreleased]
 
+- Use `/plugin` to [subscribe to MCP events](https://cupel.si/documentation/plugins.html#mcp-event-notifications). Choose notifications or automatic turns while Cupel is open. A separate worker can receive signed webhooks and summarize events with the terminal closed.
 - Use `/model gpt-6.3-astra-persistent` for Persistent reasoning with an OpenAI API key or `/model codex/gpt-6.3-astra-persistent` for experimental support with a Codex subscription.
 - Use `/model` to select GPT-6.3 Astra as `gpt-6.3-astra` with an OpenAI API key or `codex/gpt-6.3-astra` with a Codex subscription that has access. Provider defaults are unchanged.
 - Update OpenRouter price estimates for `deepseek/deepseek-v4-pro-0813` and `tencent/hy4`.
