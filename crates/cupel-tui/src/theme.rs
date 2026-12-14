@@ -95,32 +95,35 @@ impl core::fmt::Display for Appearance {
     }
 }
 
-const NEON_GREEN: Color = Color::Rgb(0x39, 0xff, 0x14);
-const CUPEL_ANSWER: Style = Style::new()
-    .fg(Color::Rgb(0xff, 0xbc, 0x85))
-    .bg(Color::Rgb(0x30, 0x21, 0x25));
+// Pair fixed colors on both sides of a surface. Elsewhere let the terminal
+// supply its own foreground, background and ANSI accents.
+const INK: Color = Color::Rgb(0x13, 0x1c, 0x27);
+const SLATE: Color = Color::Rgb(0x23, 0x30, 0x40);
+const MINT: Color = Color::Rgb(0x8b, 0xe0, 0xc4);
+const SKY: Color = Color::Rgb(0x96, 0xd9, 0xff);
+const APRICOT: Color = Color::Rgb(0xff, 0xbf, 0x88);
+const PANEL: Style = Style::new().fg(Color::Rgb(0xe6, 0xef, 0xf8)).bg(SLATE);
+const ACCENT: Style = Style::new().fg(Color::Cyan);
 
-/// Cupel's own look: terminal colors, gray surfaces, and a neon reasoning accent.
+/// Cupel keeps prose on the terminal canvas and marks the final answer with a warm badge.
 pub const CUPEL: Theme = Theme {
     id: Cow::Borrowed("cupel"),
     name: Cow::Borrowed("Cupel"),
     appearance: Appearance::Terminal,
     file: None,
     base: Style::new(),
-    // An explicit foreground stays readable on this dark surface even in light terminals.
-    task: Style::new().fg(Color::White).bg(Color::Indexed(235)),
+    task: PANEL,
     question: Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
     assistant: Style::new(),
-    answer: CUPEL_ANSWER,
-    answer_label: CUPEL_ANSWER.add_modifier(Modifier::BOLD),
-    // Give neon text a dark surface even on light terminal backgrounds.
-    reasoning_header: Style::new()
-        .fg(NEON_GREEN)
-        .bg(Color::Indexed(235))
+    answer: Style::new(),
+    answer_label: Style::new()
+        .fg(INK)
+        .bg(APRICOT)
         .add_modifier(Modifier::BOLD),
-    // #767676 stays readable against both black and white terminal backgrounds.
-    reasoning: Style::new().fg(Color::Indexed(243)),
-    tool_header: Style::new().fg(Color::Cyan),
+    reasoning_header: PANEL.fg(MINT).add_modifier(Modifier::BOLD),
+    // A midtone that stays readable against both black and white.
+    reasoning: Style::new().fg(Color::Rgb(0x70, 0x77, 0x80)),
+    tool_header: ACCENT,
     detail: Style::new(),
     error: Style::new().fg(Color::Red),
     notice: Style::new().fg(Color::Yellow),
@@ -131,33 +134,31 @@ pub const CUPEL: Theme = Theme {
     input_border_busy: Style::new().fg(Color::Yellow),
     input_border_idle: Style::new().fg(Color::DarkGray),
     chrome: Style::new().add_modifier(Modifier::DIM),
-    scroll_marker: Style::new().fg(Color::Black).bg(Color::Yellow),
+    scroll_marker: Style::new()
+        .fg(INK)
+        .bg(Color::Rgb(0xff, 0xe6, 0x80))
+        .remove_modifier(Modifier::DIM),
     pane_border: Style::new().fg(Color::DarkGray),
-    // xtrem 256 index 237 (#3a3a3a).
-    selected: Style::new().bg(Color::Indexed(237)),
-    scrollbar_thumb: Style::new().fg(Color::DarkGray),
+    selected: Style::new().fg(INK).bg(SKY).remove_modifier(Modifier::DIM),
+    scrollbar_thumb: ACCENT,
     popup: Style::new(),
-    // The selected row inverts, selectable choices match the tool color.
-    popup_selected: Style::new().add_modifier(Modifier::REVERSED),
-    popup_row: Style::new().fg(Color::Cyan),
+    popup_selected: Style::new()
+        .add_modifier(Modifier::REVERSED)
+        .add_modifier(Modifier::BOLD),
+    popup_row: ACCENT,
     md_heading: Style::new()
         .add_modifier(Modifier::BOLD)
         .add_modifier(Modifier::UNDERLINED),
     md_bold: Style::new().add_modifier(Modifier::BOLD),
     md_italic: Style::new().add_modifier(Modifier::ITALIC),
     md_strike: Style::new().add_modifier(Modifier::CROSSED_OUT),
-    // cupel's cyan accent family (tools, popups).
-    md_code: Style::new().fg(Color::Cyan),
-    // Explicit foreground stays readable on this dark surface even in light terminals.
-    md_code_block: Style::new().fg(Color::White).bg(Color::Indexed(235)),
+    md_code: PANEL.fg(SKY),
+    md_code_block: PANEL,
     md_quote: Style::new()
         .add_modifier(Modifier::DIM)
         .add_modifier(Modifier::ITALIC),
-    md_bullet: Style::new().fg(Color::Cyan),
-    // The universal terminal convention for links.
-    md_link: Style::new()
-        .fg(Color::Blue)
-        .add_modifier(Modifier::UNDERLINED),
+    md_bullet: ACCENT,
+    md_link: ACCENT.add_modifier(Modifier::UNDERLINED),
     md_link_url: Style::new().add_modifier(Modifier::DIM),
     md_rule: Style::new().add_modifier(Modifier::DIM),
     md_table_header: Style::new().add_modifier(Modifier::BOLD),
@@ -559,15 +560,27 @@ mod tests {
 
     #[test]
     fn palette_text_is_readable_on_every_surface() {
-        assert_eq!(CUPEL.md_code_block.fg, Some(Color::White));
-        assert_eq!(CUPEL.md_code_block.bg, Some(Color::Indexed(235)));
+        for (role, style) in [
+            ("user message", CUPEL.task),
+            ("answer badge", CUPEL.answer_label),
+            ("reasoning headline", CUPEL.reasoning_header),
+            ("inline code", CUPEL.md_code),
+            ("code block", CUPEL.md_code_block),
+            ("selection", CUPEL.selected),
+            ("search hit", CUPEL.scroll_marker),
+        ] {
+            let ratio = contrast(style.fg, style.bg);
+            assert!(ratio >= 4.5, "cupel: {role} contrast {ratio:.2}");
+        }
+        for bg in [Color::Rgb(0, 0, 0), Color::Rgb(255, 255, 255)] {
+            assert!(contrast(CUPEL.reasoning.fg, Some(bg)) >= 4.5);
+        }
         for theme in example_themes()
             .iter()
             .filter(|t| t.appearance != Appearance::Terminal)
         {
             assert_ne!(
-                theme.reasoning_header.fg,
-                Some(NEON_GREEN),
+                theme.reasoning_header.fg, CUPEL.reasoning_header.fg,
                 "{}: reasoning_header should come from the palette",
                 theme.id
             );

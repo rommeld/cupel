@@ -755,8 +755,8 @@ fn render_cell(cell: &Cell, width: usize, selected: bool, theme: &Theme) -> Vec<
         return lines;
     }
     if selected {
-        // Spans can carry their own panel background. Tint both
-        // layers without changing foregrounds or Markdown modifiers.
+        // Spans can carry their own panel colors. Apply the selection to
+        // both layers so the highlight stays legible across inline styles.
         for line in &mut lines {
             line.style = line.style.patch(theme.selected);
             for span in &mut line.spans {

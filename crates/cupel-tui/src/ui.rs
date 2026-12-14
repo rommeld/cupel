@@ -1208,8 +1208,13 @@ pub(crate) mod tests {
         assert_eq!(style_of(&mut app, "pondering").fg, CUPEL.reasoning.fg);
 
         let answer = style_of(&mut app, "the answer");
-        assert_eq!(answer.fg, CUPEL.answer_label.fg);
-        assert_eq!(style_of(&mut app, "Answer").fg, CUPEL.answer_label.fg);
+        assert_eq!(
+            (answer.fg, answer.bg),
+            (Some(Color::Reset), Some(Color::Reset))
+        );
+        let badge = style_of(&mut app, "Answer");
+        assert_eq!(badge.fg, CUPEL.answer_label.fg);
+        assert_eq!(badge.bg, CUPEL.answer_label.bg);
     }
 
     #[test]
@@ -6557,12 +6562,18 @@ events = true
         assert!(!screen.contains("# Fazit"), "hashes are chrome: {screen}");
         assert!(!screen.contains("**"), "delimiters are consumed: {screen}");
         let prose = style_of(&mut app, "plain text");
-        assert_eq!(prose.fg, CUPEL.answer_label.fg);
+        assert_eq!(prose.fg, Some(Color::Reset));
         assert!(!prose.add_modifier.contains(Modifier::BOLD));
         assert_eq!(style_of(&mut app, "Answer").fg, CUPEL.answer_label.fg);
         let weight = style_of(&mut app, "weight");
         assert_eq!(weight.fg, prose.fg);
         assert!(weight.add_modifier.contains(Modifier::BOLD));
+
+        app.selected_cell = Some(0);
+        let selected = style_of(&mut app, "weight");
+        assert_eq!(selected.fg, CUPEL.selected.fg);
+        assert_eq!(selected.bg, CUPEL.selected.bg);
+        assert!(selected.add_modifier.contains(Modifier::BOLD));
     }
 
     /// Submit one line as a command (popup closed first, like a user
@@ -7160,7 +7171,7 @@ events = true
     }
 
     #[test]
-    fn answer_prose_matches_its_label_and_keeps_markdown_accents_in_every_theme() {
+    fn answer_prose_and_label_keep_their_styles_and_markdown_accents_in_every_theme() {
         use crate::app::ThemeRequest;
         use crate::sessions::Sessions;
 
@@ -7176,7 +7187,15 @@ events = true
             sessions.on_theme_request(ThemeRequest::Apply(Arc::clone(&theme)));
             let prose = sessions_style_of(&mut sessions, "plain prose");
             let label = sessions_style_of(&mut sessions, "Answer");
-            assert_eq!(prose.fg, label.fg, "{}", theme.id);
+            assert_eq!(
+                prose.fg,
+                theme.answer.fg.or(Some(Color::Reset)),
+                "{}",
+                theme.id
+            );
+            if theme.appearance != crate::theme::Appearance::Terminal {
+                assert_eq!(prose.fg, label.fg, "{}", theme.id);
+            }
             assert_eq!(label.fg, theme.answer_label.fg, "{}", theme.id);
             assert!(!prose.add_modifier.contains(Modifier::BOLD), "{}", theme.id);
             assert!(label.add_modifier.contains(Modifier::BOLD), "{}", theme.id);

@@ -9,7 +9,7 @@
 //! Styling model, every accent is a patch onto the cell's base style
 //! (patch set fields win, unset fields inherit), so plain text
 //! renders byte identical to the pre markdown path. Under CUPEL an Answer
-//! cell keeps its magenta identity under bold/italic, palette themes give
+//! cell keeps the terminal foreground under bold/italic, palette themes give
 //! headings, bold, and italic their own colors, like Zed's editor.
 //! Streaming, to_lines re renders every frame, so a not yet closed `**`
 //! or ``` simply styles the rest of the line/cell until the closing
@@ -522,8 +522,7 @@ fn split_list_marker(text: &str) -> Option<(String, &str)> {
 /// padded to the terminal width so the background forms one surface
 /// (a bg colors only the cells under its own characters).
 fn push_code_line(out: &mut Vec<Line<'static>>, line: &str, width: usize, theme: &Theme) {
-    // Deliberately not the cell's base style, code is code, in every
-    // cell. Terminal default fg on the indexed panel tint.
+    // Fenced code uses the same panel in every kind of cell.
     let style = theme.md_code_block;
     if width == 0 {
         out.push(Line::from(Span::styled(String::new(), style)));
@@ -843,7 +842,7 @@ mod tests {
                 .add_modifier
                 .contains(Modifier::ITALIC)
         );
-        assert_eq!(style_of(&lines, "code").fg, Some(Color::Cyan));
+        assert_eq!(style_of(&lines, "code"), CUPEL.md_code);
         assert!(
             style_of(&lines, "gone")
                 .add_modifier
@@ -1010,7 +1009,7 @@ mod tests {
             [" fn main() {}           ", " let x = 1;             "]
         );
         for line in &lines {
-            assert_eq!(line.spans[0].style.bg, Some(Color::Indexed(235)));
+            assert_eq!(line.spans[0].style, CUPEL.md_code_block);
             assert_eq!(display_width(&flat_text(std::slice::from_ref(line))[0]), 24);
         }
     }
@@ -1020,7 +1019,7 @@ mod tests {
         // The closing ``` has not arrived yet, everything after the fence
         // renders as code until it does.
         let lines = render("text\n```\nstill code", 20, Style::new(), &CUPEL);
-        assert_eq!(style_of(&lines, "still code").bg, Some(Color::Indexed(235)));
+        assert_eq!(style_of(&lines, "still code"), CUPEL.md_code_block);
     }
 
     #[test]
