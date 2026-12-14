@@ -325,7 +325,6 @@ fn render_transcript(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &T
         Paragraph::new(app.last_transcript_lines[start..end].to_vec()),
         inner,
     );
-    render_transcript_frames(frame, app, start..end, theme);
     if let Some(selection) = &app.text_selection {
         selection.highlight(frame.buffer_mut(), inner, start, theme.selected);
     }
@@ -379,55 +378,6 @@ fn render_transcript(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &T
             1,
         );
         frame.render_widget(marker, app.more_area);
-    }
-}
-
-fn render_transcript_frames(
-    frame: &mut Frame<'_>,
-    app: &App,
-    visible: std::ops::Range<usize>,
-    theme: &Theme,
-) {
-    let inner = app.last_transcript_inner;
-    let width = usize::from(inner.width);
-    let border = ratatui::symbols::border::ROUNDED;
-    let style = Style::reset().patch(theme.base).patch(theme.pane_border);
-    let buffer = frame.buffer_mut();
-    for (offset, row) in visible.enumerate() {
-        let Some(cell) = app.last_line_cells[row] else {
-            continue;
-        };
-        if app.transcript.cells()[cell].frame_inset(width) == 0 {
-            continue;
-        }
-        let Some((first, count)) = app.transcript_cache.cell_range(cell) else {
-            continue;
-        };
-        let y = inner.y + offset as u16;
-        // Use the full cell's range so scrolling never turns a clipped body
-        // row into a top or bottom edge.
-        let edge = if row == first {
-            Some((border.top_left, border.horizontal_top, border.top_right))
-        } else if row == first + count - 1 {
-            Some((
-                border.bottom_left,
-                border.horizontal_bottom,
-                border.bottom_right,
-            ))
-        } else {
-            None
-        };
-        if let Some((left, rule, right)) = edge {
-            buffer.set_string(
-                inner.x,
-                y,
-                format!("{left}{}{right}", rule.repeat(width - 2)),
-                style,
-            );
-        } else {
-            buffer.set_string(inner.x, y, border.vertical_left, style);
-            buffer.set_string(inner.right() - 1, y, border.vertical_right, style);
-        }
     }
 }
 
@@ -1325,8 +1275,8 @@ pub(crate) mod tests {
         assert_eq!(style_of(&mut app, "pondering").fg, CUPEL.reasoning.fg);
 
         let answer = style_of(&mut app, "the answer");
-        assert_eq!((answer.fg, answer.bg), (CUPEL.answer.fg, CUPEL.answer.bg));
-        assert_ne!(answer.bg, task.bg);
+        assert_eq!(answer.fg, CUPEL.answer.fg);
+        assert_eq!(answer.bg, Some(Color::Reset));
         let label = style_of(&mut app, "cupel:");
         assert_eq!(label.fg, CUPEL.answer_label.fg);
         assert_eq!(label.bg, answer.bg);
@@ -1409,9 +1359,8 @@ pub(crate) mod tests {
             );
             assert!(app.last_line_cells.iter().all(|cell| *cell == Some(0)));
             assert_eq!(app.transcript.copy_text(0), Some(source.as_str()));
-            let lines = &app.last_transcript_lines;
             assert!(
-                lines[1..lines.len() - 1]
+                app.last_transcript_lines
                     .iter()
                     .flat_map(|line| &line.spans)
                     .all(|span| span.style.fg == CUPEL.selected.fg)
@@ -1583,7 +1532,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn welcome_gives_way_to_a_framed_request_and_editor() {
+    fn welcome_gives_way_to_a_submitted_request_and_editor() {
         let mut app = test_app();
         assert!(!draw(&mut app, 28, 20).contains("/help"));
         assert!(!draw(&mut app, 80, 14).contains("/help"));
@@ -1607,7 +1556,7 @@ pub(crate) mod tests {
             format!("╰{}╯", "─".repeat(78))
         );
         assert!(
-            screen.lines().nth(2).unwrap().starts_with(" │ ❯ task"),
+            screen.lines().nth(2).unwrap().starts_with("  ❯ task"),
             "{screen}"
         );
         assert!(screen.lines().next().unwrap().trim().is_empty(), "{screen}");
@@ -1635,14 +1584,13 @@ pub(crate) mod tests {
         let screen = draw(&mut app, 80, 20);
         assert_eq!(app.last_transcript_inner, Rect::new(1, 1, 78, 12));
         assert!(
-            screen.lines().nth(1).unwrap().starts_with(" │ line 10"),
+            screen.lines().nth(1).unwrap().starts_with(" line 9 "),
             "{screen}"
         );
         assert!(
-            screen.lines().nth(11).unwrap().starts_with(" │ line 20"),
+            screen.lines().nth(12).unwrap().starts_with(" line 20 "),
             "{screen}"
         );
-        assert!(screen.lines().nth(12).unwrap().starts_with(" ╰─"));
         for y in [0, 13] {
             // The scrollbar may occupy the right edge, text stays inside the padding.
             assert!(
@@ -6316,7 +6264,7 @@ events = true
     }
 
     #[test]
-    fn the_transcript_frames_only_requests_and_final_answers() {
+    fn the_transcript_shows_borderless_messages_in_turn_order() {
         let mut app = test_app();
         app.transcript.push(Cell::User {
             text: "task".into(),
@@ -6349,26 +6297,16 @@ events = true
         assert!(row_of("let me look") < row_of("read src/main.rs"));
         assert!(row_of("read src/main.rs") < row_of("found it"));
         assert!(row_of("found it") < row_of("cupel:"));
-        let top = format!(" ╭{}╮ ", "─".repeat(76));
-        let bottom = format!(" ╰{}╯ ", "─".repeat(76));
-        for (first, last) in [
-            (row_of("task"), row_of("task")),
-            (row_of("cupel:"), row_of("the fix")),
-        ] {
-            assert_eq!(rows[first - 1], top, "{screen}");
-            assert_eq!(rows[last + 1], bottom, "{screen}");
-            assert!(
-                rows[first..=last]
-                    .iter()
-                    .all(|row| row.starts_with(" │ ") && row.ends_with("│ ")),
-                "{screen}"
-            );
-        }
-        for text in ["let me look", "read src/main.rs", "found it"] {
-            assert!(!rows[row_of(text)].starts_with(" │"), "{screen}");
-        }
-
         let inner = app.last_transcript_inner;
+        assert!(
+            rows[usize::from(inner.y)..usize::from(inner.bottom())]
+                .iter()
+                .all(|row| !row.contains(['╭', '╮', '╰', '╯', '─'])),
+            "{screen}"
+        );
+        assert_eq!(rows[row_of("task")].trim_end(), "  ❯ task", "{screen}");
+        assert_eq!(rows[row_of("the fix")].trim_end(), " the fix", "{screen}");
+
         let answer_row = row_of("the fix") as u16;
         for (kind, column) in [
             (MouseEventKind::Down(MouseButton::Left), inner.x),
@@ -6767,7 +6705,7 @@ events = true
         app.selected_cell = Some(0);
         let selected = style_of(&mut app, "weight");
         assert_eq!(selected.fg, CUPEL.selected.fg);
-        assert_eq!(selected.bg, CUPEL.answer.bg);
+        assert_eq!(selected.bg, weight.bg);
         assert!(selected.add_modifier.contains(Modifier::BOLD));
     }
 
@@ -7242,7 +7180,7 @@ events = true
     }
 
     #[test]
-    fn message_fills_cover_the_frame_interior_and_leave_the_surroundings_alone() {
+    fn questions_have_a_padded_fill_but_answers_use_the_base_background() {
         use crate::sessions::Sessions;
         for theme in &crate::theme::example_themes() {
             let mut sessions = Sessions::new(test_app());
@@ -7267,19 +7205,23 @@ events = true
                 .map(ratatui::buffer::Cell::symbol)
                 .collect();
             assert!(screen.contains("help"), "{screen}");
-            for x in 2..98 {
-                assert_eq!(Some(buffer[(x, 2)].bg), theme.task.bg, "{}", theme.id);
-                assert_eq!(Some(buffer[(x, 6)].bg), theme.answer.bg, "{}", theme.id);
-                let code_bg = if (3..97).contains(&x) {
-                    theme.md_code_block.bg
-                } else {
-                    theme.answer.bg
-                };
-                assert_eq!(Some(buffer[(x, 7)].bg), code_bg, "{}", theme.id);
+            let base_bg = theme.base.bg.unwrap_or(Color::Reset);
+            for x in 1..99 {
+                for y in 1..4 {
+                    assert_eq!(Some(buffer[(x, y)].bg), theme.task.bg, "{}", theme.id);
+                }
+                assert_eq!(buffer[(x, 4)].bg, base_bg, "{}", theme.id);
+                assert_eq!(buffer[(x, 5)].bg, base_bg, "{}", theme.id);
+                assert_eq!(
+                    Some(buffer[(x, 6)].bg),
+                    theme.md_code_block.bg,
+                    "{}",
+                    theme.id
+                );
             }
             for (index, cell) in buffer.content.iter().enumerate() {
                 if theme.appearance == crate::theme::Appearance::Terminal {
-                    if !matches!(index / 100, 2 | 6 | 7) || !(2..98).contains(&(index % 100)) {
+                    if !matches!(index / 100, 1..=3 | 6) || !(1..99).contains(&(index % 100)) {
                         assert_eq!(cell.bg, Color::Reset, "{cell:?}");
                     }
                     assert!(!cell.modifier.contains(Modifier::REVERSED), "{cell:?}");
@@ -7399,6 +7341,9 @@ events = true
             sessions.on_theme_request(ThemeRequest::Apply(Arc::clone(&theme)));
             let prose = sessions_style_of(&mut sessions, "plain prose");
             let label = sessions_style_of(&mut sessions, "cupel:");
+            let intermediate = sessions_style_of(&mut sessions, "intermediate prose");
+            assert_ne!(prose.fg, intermediate.fg, "{}", theme.id);
+            assert_eq!(prose.bg, intermediate.bg, "{}", theme.id);
             assert_eq!(
                 prose.fg,
                 theme.answer.fg.or(Some(Color::Reset)),

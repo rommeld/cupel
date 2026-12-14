@@ -96,8 +96,10 @@ impl core::fmt::Display for Appearance {
 
 const ACCENT: Style = Style::new().fg(Color::Cyan);
 const CODE: Style = Style::new().bg(Color::Rgb(15, 20, 30));
+// Midtone purple remains readable on black and white terminals.
+const ANSWER: Style = Style::new().fg(Color::Rgb(130, 107, 162));
 
-/// Cupel leaves the terminal background visible outside messages and code.
+/// Cupel leaves the terminal background visible outside user messages and code.
 pub const CUPEL: Theme = Theme {
     id: Cow::Borrowed("cupel"),
     name: Cow::Borrowed("Cupel"),
@@ -109,12 +111,8 @@ pub const CUPEL: Theme = Theme {
         .bg(Color::Rgb(23, 50, 66)),
     question: Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
     assistant: Style::new(),
-    answer: Style::new()
-        .fg(Color::Rgb(233, 232, 247))
-        .bg(Color::Rgb(39, 36, 57)),
-    answer_label: Style::new()
-        .fg(Color::Rgb(198, 173, 255))
-        .add_modifier(Modifier::BOLD),
+    answer: ANSWER,
+    answer_label: ANSWER.add_modifier(Modifier::BOLD),
     reasoning_header: Style::new().fg(Color::Green).add_modifier(Modifier::BOLD),
     // A midtone that stays readable against both black and white.
     reasoning: Style::new().fg(Color::Rgb(0x70, 0x77, 0x80)),
@@ -207,11 +205,8 @@ impl Theme {
             link,
         } = palette;
         let popup_accent = readable_on(readable_on(cyan, raised), bg);
-        let answer_bg = blend_quarter(bg, magenta);
-        let answer = Style::new()
-            .fg(readable_on(magenta, answer_bg))
-            .bg(answer_bg);
-        let accent = |color| readable_on(readable_on(color, surface), answer_bg);
+        let answer = Style::new().fg(readable_on(magenta, bg));
+        let accent = |color| readable_on(readable_on(color, surface), bg);
         Self {
             id: Cow::Borrowed(id),
             name: Cow::Borrowed(name),
@@ -525,7 +520,7 @@ mod tests {
         assert_eq!(gruvbox.name, "Gruvbox Dark");
         assert_eq!(gruvbox.appearance, Appearance::Dark);
         assert_eq!(gruvbox.base.bg, Some(Color::Rgb(0x28, 0x28, 0x28)));
-        assert_eq!(gruvbox.md_heading.fg, Some(Color::Rgb(203, 206, 97)));
+        assert_eq!(gruvbox.md_heading.fg, Some(Color::Rgb(184, 187, 38)));
         assert_eq!(
             gruvbox.file,
             Some(PathBuf::from("/home/u/.cupel/themes/gruvbox-dark.json"))
@@ -540,7 +535,7 @@ mod tests {
         let nightfox = find(&example_themes(), "nightfox").unwrap();
         assert_eq!(nightfox.base.fg, Some(Color::Rgb(0xd6, 0xd6, 0xd7)));
         assert_eq!(nightfox.md_heading.fg, Some(Color::Rgb(0x86, 0xab, 0xdc)));
-        assert_eq!(nightfox.md_bold.fg, Some(Color::Rgb(221, 144, 162)));
+        assert_eq!(nightfox.md_bold.fg, Some(Color::Rgb(208, 104, 129)));
         assert_eq!(nightfox.md_italic.fg, nightfox.md_bold.fg);
         assert_eq!(nightfox.md_link.fg, Some(Color::Rgb(0x86, 0xab, 0xdc)));
         // CUPEL sets no color here, so headings and emphasis keep the cell's.
@@ -572,21 +567,26 @@ mod tests {
         }
         for bg in [Color::Rgb(0, 0, 0), Color::Rgb(255, 255, 255)] {
             assert!(contrast(CUPEL.reasoning.fg, Some(bg)) >= 4.5);
+            assert!(contrast(CUPEL.answer.fg, Some(bg)) >= 4.5);
         }
         for theme in example_themes() {
-            assert_ne!(theme.task.bg, theme.answer.bg, "{}", theme.id);
-            for panel in [theme.task, theme.answer] {
-                assert_ne!(panel.bg, theme.base.bg, "{}", theme.id);
-                assert_ne!(panel.bg, theme.md_code_block.bg, "{}", theme.id);
-                for accent in [theme.md_heading, theme.md_bold, theme.md_italic] {
+            assert_eq!(theme.answer.bg, None, "{}", theme.id);
+            assert_eq!(theme.answer_label.bg, None, "{}", theme.id);
+            assert_ne!(theme.task.bg, theme.base.bg, "{}", theme.id);
+            assert_ne!(theme.task.bg, theme.md_code_block.bg, "{}", theme.id);
+            for accent in [theme.md_heading, theme.md_bold, theme.md_italic] {
+                for surface in [theme.task, theme.base.patch(theme.answer)] {
+                    if surface.bg.is_none() {
+                        continue;
+                    }
                     assert!(
-                        contrast(panel.patch(accent).fg, panel.bg) >= 4.5,
+                        contrast(surface.patch(accent).fg, surface.bg) >= 4.5,
                         "{}",
                         theme.id
                     );
                 }
             }
-            for style in [theme.task, theme.answer, theme.md_code, theme.md_code_block] {
+            for style in [theme.task, theme.md_code, theme.md_code_block] {
                 assert!(
                     contrast(style.fg, style.bg) >= 4.5,
                     "{}: {style:?}",
@@ -624,9 +624,10 @@ mod tests {
             assert_ne!(theme.popup.bg, theme.base.bg, "{}", theme.id);
             for (surface, ratio) in [
                 ("background", contrast(theme.base.fg, theme.base.bg)),
+                ("answer", contrast(theme.answer.fg, theme.base.bg)),
                 (
                     "answer label",
-                    contrast(theme.answer_label.fg, theme.answer.bg),
+                    contrast(theme.answer_label.fg, theme.base.bg),
                 ),
                 ("reasoning", contrast(theme.reasoning.fg, theme.base.bg)),
                 (
