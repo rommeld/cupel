@@ -4,6 +4,10 @@ Notable user-facing changes by release.
 
 ## [Unreleased]
 
+- Cupel can combine related file searches and reads in one `explore` call. The tool runs read-only Python in Monty and returns the selected results.
+- The terminal UI adds a welcome screen and highlights Markdown and code in the transcript. Submitted messages no longer have borders, and the footer shows usage again.
+- Stalled model calls now time out. Cupel stops reading a stream once the provider reports completion and skips pending tool calls when you cancel a turn.
+
 ## [v0.59.0] - 2026-12-14
 
 - Use `/plugin` to [subscribe to MCP events](https://cupel.si/documentation/plugins.html#mcp-event-notifications). Choose notifications or automatic turns while Cupel is open. A separate worker can receive signed webhooks and summarize events with the terminal closed.
