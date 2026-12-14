@@ -14,7 +14,28 @@ use crate::mcp::dispatch;
 use crate::mcp::http::{self, Connection, DiscoveryError};
 
 pub(in crate::mcp) mod poll;
+pub(in crate::mcp) mod push;
 pub(in crate::mcp) mod state;
+pub(in crate::mcp) mod turn;
+pub(in crate::mcp) mod webhook;
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WorkerConfig {
+    pub project: String,
+    pub origin: String,
+    pub model: String,
+}
+
+impl WorkerConfig {
+    pub(super) fn valid(&self, project: &std::path::Path) -> bool {
+        project.to_str() == Some(&self.project)
+            && !self.model.is_empty()
+            && reqwest::Url::parse(&self.origin).is_ok_and(|url| {
+                url.scheme() == "https" && url.origin().ascii_serialization() == self.origin
+            })
+    }
+}
 
 pub(super) const EXTENSION: &str = "io.modelcontextprotocol/events";
 const MAX_PAGES: usize = 8;
@@ -23,6 +44,22 @@ const MAX_CURSOR_BYTES: usize = 1024;
 const MAX_ARGUMENT_BYTES: usize = 16 * 1024;
 const MAX_SCHEMA_BYTES: usize = 32 * 1024;
 const PAGE_TIMEOUT: Duration = Duration::from_secs(3);
+
+// Leave space under the JSON decoder's recursion limit for the enclosing
+// subscription, queue and turn. An accepted value must remain readable on restart.
+fn fits_state(value: &Value, bytes: usize) -> bool {
+    fn within_depth(value: &Value, depth: usize) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        match value {
+            Value::Object(map) => map.values().all(|v| within_depth(v, depth - 1)),
+            Value::Array(items) => items.iter().all(|v| within_depth(v, depth - 1)),
+            _ => true,
+        }
+    }
+    value.is_object() && within_depth(value, 64) && value.to_string().len() <= bytes
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Capability {
@@ -79,6 +116,10 @@ pub enum EventError {
     Rejected(i64),
     #[error("MCP event connection failed")]
     Transport,
+    #[error("the server terminated event delivery")]
+    Terminated,
+    #[error("invalid or unavailable MCP event worker configuration")]
+    Worker,
     #[error("MCP event state requires a private Cupel home outside the project")]
     PrivateHome,
     #[error("could not read or write private MCP event state")]
@@ -133,9 +174,8 @@ impl EventType {
                 .iter()
                 .enumerate()
                 .any(|(i, mode)| descriptor.delivery[..i].contains(mode))
-            || !descriptor.payload_schema.is_object()
-            || !descriptor.input_schema.is_object()
-            || descriptor.input_schema.to_string().len() > MAX_SCHEMA_BYTES
+            || !fits_state(&descriptor.payload_schema, MAX_SCHEMA_BYTES)
+            || !fits_state(&descriptor.input_schema, MAX_SCHEMA_BYTES)
         {
             return None;
         }
@@ -192,10 +232,7 @@ impl EventType {
         if !self.delivery().contains(&mode) {
             return Err(EventError::DeliveryMode);
         }
-        if !arguments.is_object()
-            || arguments.to_string().len() > MAX_ARGUMENT_BYTES
-            || !self.input.is_valid(arguments)
-        {
+        if !fits_state(arguments, MAX_ARGUMENT_BYTES) || !self.input.is_valid(arguments) {
             return Err(EventError::Arguments);
         }
         let mut headers = HeaderMap::new();

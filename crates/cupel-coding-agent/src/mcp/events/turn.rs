@@ -4,19 +4,56 @@ use cupel_agent::types::{AgentTool, AgentToolResult, ToolError, ToolUpdateFn};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::mcp::Plugins;
+use crate::mcp::events::poll::Occurrence;
+use crate::mcp::events::state::Subscription;
+use crate::mcp::{EventError, Plugins};
 
 /// A single admitted occurrence. The prompt never interpolates server-controlled text.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct EventTurn {
-    pub(in crate::mcp) id: String,
-    pub(in crate::mcp) epoch: String,
-    pub(in crate::mcp) execution: String,
-    pub(in crate::mcp) instructions: String,
-    pub(in crate::mcp) data: Value,
+    id: String,
+    epoch: String,
+    execution: String,
+    instructions: String,
+    data: Value,
 }
 
 impl EventTurn {
+    pub(in crate::mcp) fn new(
+        id: &str,
+        sub: &Subscription,
+        entry: &Occurrence,
+        execution: String,
+    ) -> Result<Self, EventError> {
+        Ok(Self {
+            id: id.to_owned(),
+            epoch: sub.epoch.clone(),
+            execution,
+            instructions: sub.instructions.clone().ok_or(EventError::Storage)?,
+            data: json!({"server":sub.server,"subscription":id,"event":entry}),
+        })
+    }
+
+    pub(in crate::mcp) fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub(in crate::mcp) fn epoch(&self) -> &str {
+        &self.epoch
+    }
+
+    pub(in crate::mcp) fn execution(&self) -> &str {
+        &self.execution
+    }
+
+    pub(in crate::mcp) fn instructions(&self) -> &str {
+        &self.instructions
+    }
+
+    pub(in crate::mcp) fn data(&self) -> &Value {
+        &self.data
+    }
+
     #[must_use]
     pub fn prompt(&self) -> String {
         format!(

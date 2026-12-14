@@ -6,8 +6,8 @@
 //!    dominates the context and is mostly re derivable because the agent can
 //!    re run the tool. When pruning alone brings the estimate back under
 //!    the threshold, no LLM call happens at all.
-//! 2. **Summarization (one LLM call)**, replace the remaining old history
-//!    with a structured checkpoint summary.
+//! 2. **Summarization**, replace a bounded prefix with a structured checkpoint
+//!    summary. The loop can request another checkpoint if the turn still won't fit.
 
 use std::fmt::{self, Write as _};
 use std::sync::Arc;
@@ -279,10 +279,6 @@ const SUMMARIZATION_PROMPT: &str = "The messages above are a conversation to sum
 
 const UPDATE_SUMMARIZATION_PROMPT: &str = "The messages above are NEW conversation messages to incorporate into the existing summary provided in <previous-summary> tags.\n\nUpdate the existing structured summary with new information. RULES:\n- PRESERVE all existing information from the previous summary\n- ADD new progress, decisions, and context from the new messages\n- UPDATE the Progress section: move items from \"In Progress\" to \"Done\" when completed\n- UPDATE \"Next Steps\" based on what was accomplished\n- PRESERVE exact file paths, function names, and error messages\n- If something is no longer relevant, you may remove it\n\nUse the same EXACT format as the previous summary (Goal / Constraints & Preferences / Progress / Key Decisions / Next Steps / Critical Context).\n\nKeep each section concise. Preserve exact file paths, function names, and error messages.";
 
-/// Cap for tool results inside the serialized conversation. Full outputs
-/// would blow the summarization request itself.
-const SERIALIZED_TOOL_RESULT_CHARS: usize = 2000;
-
 struct Excerpt {
     text: String,
     limit: usize,
@@ -312,19 +308,29 @@ impl fmt::Write for Excerpt {
     }
 }
 
-/// Flatten a bounded excerpt without constructing a giant intermediate string.
-fn serialize_conversation<'a>(
-    messages: impl IntoIterator<Item = &'a AgentMessage>,
+/// Return the text and the number of records it covers. Only durable turns
+/// with a restoration notice can use an incomplete excerpt.
+fn serialize_conversation(
+    messages: &[AgentMessage],
     limit: usize,
     notice: Option<&str>,
-) -> String {
+) -> (String, usize) {
     let mut out = Excerpt {
         text: String::new(),
-        limit,
+        // One spare byte distinguishes an exact fit from a clipped write.
+        limit: limit + 1,
     };
-    for message in messages {
+    let mut boundary = (0, 0);
+    for (index, message) in messages.iter().enumerate() {
         if out.text.len() >= out.limit {
             break;
+        }
+        // Never start the retained tail with results detached from their calls.
+        if !matches!(
+            message,
+            AgentMessage::Metadata { .. } | AgentMessage::Llm(Message::ToolResult(_))
+        ) {
+            boundary = (out.text.len(), index);
         }
         match message {
             AgentMessage::Llm(Message::User(user)) => {
@@ -369,12 +375,7 @@ fn serialize_conversation<'a>(
                 let _ = writeln!(out, "[Tool result: {}]", result.tool_name);
                 for block in &result.content {
                     if let ToolResultContent::Text(t) = block {
-                        let text: String =
-                            t.text.chars().take(SERIALIZED_TOOL_RESULT_CHARS).collect();
-                        out.push_str(&text);
-                        if t.text.len() > text.len() {
-                            out.push_str("\n[...truncated]");
-                        }
+                        out.push_str(&t.text);
                         out.push('\n');
                     }
                 }
@@ -387,9 +388,14 @@ fn serialize_conversation<'a>(
         out.push('\n');
     }
     if out.text.len() >= out.limit {
-        out.text.push_str(notice.unwrap_or("\n[...truncated]"));
+        let Some(notice) = notice else {
+            out.text.truncate(boundary.0);
+            return (out.text, boundary.1);
+        };
+        out.text.truncate(out.text.floor_char_boundary(limit));
+        out.text.push_str(notice);
     }
-    out.text
+    (out.text, messages.len())
 }
 
 /// Why compaction failed. The loop treats failures as non fatal (the next
@@ -430,8 +436,8 @@ pub struct CompactionOutcome {
 /// Compact `context.messages` in place, cheapest tier first,
 /// 1. elide stale tool result bodies (free) and stop here when that
 ///    alone brings the estimate back under the compaction threshold,
-/// 2. otherwise summarize everything before the cut point via one LLM
-///    call, then splice `[summary user message] + kept tail`.
+/// 2. otherwise summarize the complete prefix that fits in one LLM call,
+///    then splice `[summary user message] + unsummarized tail`.
 pub async fn compact(
     context: &mut AgentContext,
     registry: &Arc<Registry>,
@@ -496,47 +502,40 @@ pub async fn compact_with_hooks(
     // The summary is built from the pruned messages, elided bodies cost the
     // summarization call almost nothing, and the key facts from tool output
     // live in the assistant's own text anyway.
-    let (to_summarize, kept) = context.messages.split_at(cut);
-
-    // Iterative update, if a previous compaction summary is in the section
-    // being summarized, feed it to the update prompt instead of losing it.
-    let previous_summary = to_summarize.iter().find_map(|m| match m {
-        AgentMessage::Llm(Message::User(user)) => match &user.content {
-            UserContentBody::Text(text) if text.starts_with(COMPACTION_MARKER) => {
-                Some(text[COMPACTION_MARKER.len()..].trim().to_string())
-            }
-            _ => None,
-        },
-        _ => None,
-    });
-
-    let history: Vec<_> = to_summarize
+    let history = &context.messages[..cut];
+    // The previous summary, if present, follows any preserved local records.
+    let first = history
         .iter()
-        .filter(|message| !is_legacy_summary(message))
-        .collect();
-    let conversation = serialize_conversation(history, MAX_CHECKPOINT_BYTES, None);
+        .take_while(|m| matches!(m, AgentMessage::Metadata { .. }))
+        .count();
+    let previous = history.get(first).and_then(legacy_summary);
+    let start = first + usize::from(previous.is_some());
+    let input = CheckpointInput::new(model, &config, previous);
+    let (conversation, covered) = serialize_conversation(&history[start..], input.remaining, None);
+    if conversation.is_empty() {
+        return Err(CompactionError::Refused(
+            "no complete exchange fits the checkpoint input allowance".into(),
+        ));
+    }
     let (summary, usage) = summarize(
         registry,
         model,
         api_key,
         cancel,
         hooks,
-        &config,
-        CheckpointInput {
-            previous: previous_summary.as_deref(),
-            conversation: &conversation,
-            excerpt_legacy: true,
-        },
+        input,
+        &conversation,
     )
     .await?;
 
     // Splice the private projection only after a successful checkpoint.
-    let summarized_messages = to_summarize.len();
+    let (to_summarize, kept) = context.messages.split_at(start + covered);
     let mut new_messages: Vec<_> = to_summarize
         .iter()
         .filter(|message| matches!(message, AgentMessage::Metadata { .. }))
         .cloned()
         .collect();
+    let summarized_messages = to_summarize.len() - new_messages.len();
     new_messages.push(AgentMessage::user_text(format!(
         "{COMPACTION_MARKER}\n\n{summary}"
     )));
@@ -554,8 +553,14 @@ pub async fn compact_with_hooks(
     })
 }
 
-fn is_legacy_summary(message: &AgentMessage) -> bool {
-    matches!(message, AgentMessage::Llm(Message::User(user)) if matches!(&user.content, UserContentBody::Text(text) if text.starts_with(COMPACTION_MARKER)))
+fn legacy_summary(message: &AgentMessage) -> Option<&str> {
+    let AgentMessage::Llm(Message::User(user)) = message else {
+        return None;
+    };
+    let UserContentBody::Text(text) = &user.content else {
+        return None;
+    };
+    text.strip_prefix(COMPACTION_MARKER).map(str::trim)
 }
 
 const MAX_CHECKPOINT_BYTES: usize = 32_768;
@@ -577,39 +582,46 @@ pub(crate) async fn checkpoint_refold(
         refold::closed_prefix(&context.messages),
         checkout,
     );
-    // One bounded input, one call. Do not mark later batches covered if they
-    // were not included. Giant turns get a bounded excerpt and an exact ID.
-    let count = (config.model.context_window / 768).clamp(1, 8) as usize;
-    eligible.truncate(count);
     if eligible.is_empty() {
         return Err(CompactionError::NothingToCompact);
-    }
-    let mut conversation = String::new();
-    for batch in &eligible {
-        conversation.push_str(&format!("[Recorded turn {}]\n", batch.id));
-        let excerpt = serialize_conversation(
-            &context.messages[batch.range.clone()],
-            BATCH_EXCERPT_BYTES,
-            Some("\n[...use recorded turn ID for exact content]\n"),
-        );
-        conversation.push_str(&excerpt);
     }
     let settings = config
         .compaction
         .for_context_window(config.model.context_window);
     let previous = context.messages.iter().find_map(refold::checkpoint_text);
+    let input = CheckpointInput::new(&config.model, &settings, previous);
+    // Archive notes have a fixed size. Choose the largest savings first, then
+    // restore transcript order for the prompt and non-overlapping splices.
+    eligible.sort_by_cached_key(|batch| {
+        std::cmp::Reverse(
+            context.messages[batch.range.clone()]
+                .iter()
+                .map(estimate_message_tokens)
+                .sum::<u64>(),
+        )
+    });
+    const NOTICE: &str = "\n[...use recorded turn ID for exact content]\n";
+    let header = "[Recorded turn ]\n".len() + eligible[0].id.len();
+    let per_batch = header + BATCH_EXCERPT_BYTES + NOTICE.len();
+    let count = (input.remaining / per_batch).clamp(1, 8);
+    eligible.truncate(count);
+    eligible.sort_by_key(|batch| batch.range.start);
+    let limit = BATCH_EXCERPT_BYTES.min(input.remaining.saturating_sub(header + NOTICE.len()));
+    let mut conversation = String::new();
+    for batch in &eligible {
+        conversation.push_str(&format!("[Recorded turn {}]\n", batch.id));
+        let (excerpt, _) =
+            serialize_conversation(&context.messages[batch.range.clone()], limit, Some(NOTICE));
+        conversation.push_str(&excerpt);
+    }
     let (summary, usage) = summarize(
         registry,
         &config.model,
         config.api_key.clone(),
         cancel,
         hooks,
-        &settings,
-        CheckpointInput {
-            previous,
-            conversation: &conversation,
-            excerpt_legacy: false,
-        },
+        input,
+        &conversation,
     )
     .await?;
     let tokens_before = estimate_context_tokens(context);
@@ -627,10 +639,45 @@ pub(crate) async fn checkpoint_refold(
     Ok((outcome, record))
 }
 
-struct CheckpointInput<'a> {
-    previous: Option<&'a str>,
-    conversation: &'a str,
-    excerpt_legacy: bool,
+struct CheckpointInput {
+    prompt: String,
+    remaining: usize,
+    max_tokens: u64,
+}
+
+impl CheckpointInput {
+    const SUFFIX: &str = "\n</conversation>";
+
+    fn new(model: &Model, config: &CompactionConfig, previous: Option<&str>) -> Self {
+        let max_tokens = (config.reserve_tokens * 8 / 10)
+            .clamp(1, 1536)
+            .min(model.max_tokens.max(1));
+        let instruction = if previous.is_some() {
+            UPDATE_SUMMARIZATION_PROMPT
+        } else {
+            SUMMARIZATION_PROMPT
+        };
+        let mut prompt = String::new();
+        if let Some(previous) = previous {
+            prompt.push_str(&format!(
+                "<previous-summary>\n{previous}\n</previous-summary>\n\n"
+            ));
+        }
+        prompt.push_str(instruction);
+        prompt.push_str("\n\n<conversation>\n");
+        let allowance = (model
+            .context_window
+            .saturating_sub(max_tokens + (model.context_window / 16).max(64))
+            .saturating_mul(3) as usize)
+            .min(MAX_CHECKPOINT_BYTES);
+        let fixed = prompt.len() + Self::SUFFIX.len() + SUMMARIZATION_SYSTEM_PROMPT.len();
+        let remaining = allowance.saturating_sub(fixed);
+        Self {
+            prompt,
+            remaining,
+            max_tokens,
+        }
+    }
 }
 
 async fn summarize(
@@ -639,54 +686,21 @@ async fn summarize(
     api_key: Option<String>,
     cancel: &CancellationToken,
     hooks: &dyn AgentHooks,
-    config: &CompactionConfig,
-    input: CheckpointInput<'_>,
+    input: CheckpointInput,
+    conversation: &str,
 ) -> Result<(String, cupel_core::types::Usage), CompactionError> {
     let CheckpointInput {
-        previous,
-        conversation,
-        excerpt_legacy,
+        mut prompt,
+        remaining,
+        max_tokens,
     } = input;
-    let max_tokens = (config.reserve_tokens * 8 / 10)
-        .clamp(1, 1536)
-        .min(model.max_tokens.max(1));
-    let instruction = if previous.is_some() {
-        UPDATE_SUMMARIZATION_PROMPT
-    } else {
-        SUMMARIZATION_PROMPT
-    };
-    let mut prompt = String::new();
-    if let Some(previous) = previous {
-        prompt.push_str(&format!(
-            "<previous-summary>\n{previous}\n</previous-summary>\n\n"
-        ));
-    }
-    prompt.push_str(instruction);
-    prompt.push_str("\n\n<conversation>\n");
-    let suffix = "\n</conversation>";
-    let allowance = (model
-        .context_window
-        .saturating_sub(max_tokens + (model.context_window / 16).max(64))
-        .saturating_mul(3) as usize)
-        .min(MAX_CHECKPOINT_BYTES);
-    let fixed = prompt.len() + suffix.len() + SUMMARIZATION_SYSTEM_PROMPT.len();
-    let remaining = allowance.saturating_sub(fixed);
-    if fixed > allowance || (!excerpt_legacy && remaining < conversation.len()) {
+    if remaining < conversation.len() {
         return Err(CompactionError::Refused(
             "new history and previous checkpoint exceed the checkpoint input allowance".into(),
         ));
     }
-    if remaining < conversation.len() {
-        let marker = "\n[...history excerpt truncated]";
-        let cut = conversation.floor_char_boundary(remaining.saturating_sub(marker.len()));
-        prompt.push_str(&conversation[..cut]);
-        if remaining >= marker.len() {
-            prompt.push_str(marker);
-        }
-    } else {
-        prompt.push_str(conversation);
-    }
-    prompt.push_str(suffix);
+    prompt.push_str(conversation);
+    prompt.push_str(CheckpointInput::SUFFIX);
     let summarization_context = Context {
         system_prompt: Some(SUMMARIZATION_SYSTEM_PROMPT.to_string()),
         messages: vec![Message::User(cupel_core::types::UserMessage {
@@ -816,8 +830,8 @@ mod tests {
             serialize_conversation(std::slice::from_ref(&ordinary), MAX_CHECKPOINT_BYTES, None);
         context.messages.push(ordinary);
         assert_eq!(
-            serialize_conversation(&context.messages, MAX_CHECKPOINT_BYTES, None),
-            expected
+            serialize_conversation(&context.messages, MAX_CHECKPOINT_BYTES, None).0,
+            expected.0
         );
         let decoded: AgentMessage =
             serde_json::from_str(&serde_json::to_string(&metadata).unwrap()).unwrap();
@@ -1162,7 +1176,12 @@ mod tests {
         let big = "x".repeat(40_000);
         let mut context = AgentContext {
             system_prompt: String::new(),
-            messages: vec![user(&big), tool_result(10_000), user("recent")],
+            messages: vec![
+                user("first"),
+                user(&big),
+                tool_result(10_000),
+                user("recent"),
+            ],
             tools: Vec::new(),
         };
         let config = CompactionConfig {
@@ -1182,7 +1201,7 @@ mod tests {
         .expect_err("still over threshold - summarization attempted");
         assert!(matches!(err, CompactionError::SummarizationFailed { .. }));
         // Tier 1 still did its (kept) work before tier 2 failed.
-        assert_eq!(result_text(&context.messages[1]), ELIDED_TOOL_RESULT);
+        assert_eq!(result_text(&context.messages[2]), ELIDED_TOOL_RESULT);
     }
 
     struct RefuseRequests;
@@ -1201,6 +1220,7 @@ mod tests {
         let mut context = AgentContext {
             system_prompt: String::new(),
             messages: vec![
+                user("first"),
                 user(&"x".repeat(40_000)),
                 tool_result(10_000),
                 user("recent"),
@@ -1223,11 +1243,11 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(error, CompactionError::Refused(_)));
+        assert!(matches!(error, CompactionError::Refused(reason) if reason == "budget exhausted"));
     }
 
     #[test]
-    fn serialization_truncates_tool_results() {
+    fn only_restorable_excerpts_can_split_a_tool_exchange() {
         let long_result =
             AgentMessage::Llm(Message::ToolResult(cupel_core::types::ToolResultMessage {
                 tool_call_id: "c".into(),
@@ -1239,8 +1259,12 @@ mod tests {
                 is_error: false,
                 timestamp: 0,
             }));
-        let text = serialize_conversation(&[long_result], MAX_CHECKPOINT_BYTES, None);
-        assert!(text.contains("[...truncated]"));
-        assert!(text.len() < 5_000);
+        let messages = [user("before"), user("exchange"), long_result];
+        let (text, covered) = serialize_conversation(&messages, BATCH_EXCERPT_BYTES, None);
+        assert_eq!(covered, 1);
+        assert_eq!(text, "[User]\nbefore\n");
+        let (text, _) = serialize_conversation(&messages, BATCH_EXCERPT_BYTES, Some("[restore]"));
+        assert!(text.ends_with("[restore]"));
+        assert_eq!(text.len(), BATCH_EXCERPT_BYTES + "[restore]".len());
     }
 }

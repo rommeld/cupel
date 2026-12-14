@@ -296,6 +296,24 @@ events = true
     }
     drop(session);
 
+    let mut offline = McpSession {
+        config: Some(config.clone()),
+        ..McpSession::default()
+    };
+    offline.servers.insert(
+        "tracker".into(),
+        Arc::new(ServerState::Unavailable(
+            crate::mcp::session::Unavailable::AttemptTimedOut,
+        )),
+    );
+    time::pause();
+    let stopped = time::timeout(Duration::from_secs(2), renew(&offline, &store, &worker)).await;
+    time::resume();
+    assert!(
+        matches!(stopped, Ok(Err(EventError::Unavailable))),
+        "{stopped:?}"
+    );
+
     let session = connect(&config, issuer).await;
     let store = Store::for_project(&config).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -369,14 +387,22 @@ events = true
                 Ok(())
             })
             .unwrap();
+        let mut replay = event.clone();
+        replay["eventId"] = json!("during-renewal");
         assert_eq!(
-            callback.deliver("expired", event.clone(), 0).await.status(),
-            410
+            callback
+                .deliver("expired", replay.clone(), 0)
+                .await
+                .status(),
+            503
         );
+        assert_eq!(state().turns, 1);
         register(&EventPolls(&session), &store, &id, &state())
             .await
             .unwrap();
         assert_eq!(requests.recv().await.unwrap()["cursor"], "reset");
+        assert_eq!(callback.deliver("expired", replay, 0).await.status(), 200);
+        assert_eq!(state().turns, 2);
         assert_eq!(
             callback
                 .deliver(

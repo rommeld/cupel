@@ -348,6 +348,49 @@ fn big_history(count: usize) -> Vec<AgentMessage> {
 }
 
 #[tokio::test]
+async fn checkpoints_cover_complete_messages_and_stop_when_the_turn_fits() {
+    for (window, count, calls) in [(16_000, 16, 1), (3000, 5, 3), (3000, 8, 4)] {
+        let provider = Arc::new(CompactionAwareProvider::new(0, ""));
+        let history = big_history(count);
+        let mut agent = stateful_agent(Arc::clone(&provider), window, history.clone());
+        let events = prompt_agent(&mut agent, "current question").await;
+        let summaries = provider.summary_requests.lock().unwrap();
+        let requests = serde_json::to_string(&*summaries).unwrap();
+        let retained = agent.state().messages;
+        for original in history {
+            let AgentMessage::Llm(Message::User(user)) = &original else {
+                panic!("expected a user message")
+            };
+            let UserContentBody::Text(text) = &user.content else {
+                panic!("expected text history")
+            };
+            assert_eq!(
+                requests.matches(text).count() + usize::from(retained.contains(&original)),
+                1,
+                "{} must be summarized in full or retained verbatim",
+                &text[..11]
+            );
+        }
+        assert_eq!(summaries.len(), calls);
+        assert_eq!(requests.matches("Summarized history.").count(), calls - 1);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event,
+                    AgentEvent::MessageEnd { message: AgentMessage::Metadata { kind, .. } }
+                    if kind == cupel_agent::compaction::USAGE_RECORD_KIND
+                ))
+                .count(),
+            calls
+        );
+        assert_eq!(
+            provider.turn_calls.load(Ordering::SeqCst),
+            u32::from(count != 8)
+        );
+    }
+}
+
+#[tokio::test]
 async fn threshold_compaction_shrinks_the_request() {
     let provider = Arc::new(CompactionAwareProvider::new(0, ""));
     // Window 3000, reserve capped at 750 → threshold 2250 estimated tokens.
@@ -361,7 +404,7 @@ async fn threshold_compaction_shrinks_the_request() {
 
     assert_eq!(
         compaction_events(&events),
-        vec![(CompactionReason::Threshold, true)]
+        vec![(CompactionReason::Threshold, true); 3]
     );
     // Exactly one turn request, and it was the compacted one, it starts with
     // the summary marker and carries far fewer messages than 5 + prompt.
@@ -372,14 +415,13 @@ async fn threshold_compaction_shrinks_the_request() {
         first_text.starts_with(COMPACTION_MARKER),
         "request should start with the summary, got: {first_text:.60}"
     );
-    assert!(
-        *message_count <= 3,
-        "5 history messages should have collapsed, got {message_count}"
+    assert_eq!(
+        *message_count, 4,
+        "expected summary, two untouched messages and prompt"
     );
     assert!(matches!(events.last(), Some(AgentEvent::AgentEnd { .. })));
-    // User text history has nothing to prune, so this path did pay one
-    // summarization call. This is the counterpart of the pruning test below.
-    assert_eq!(provider.summarization_calls.load(Ordering::SeqCst), 1);
+    // Each checkpoint fits one complete history message in this window.
+    assert_eq!(provider.summarization_calls.load(Ordering::SeqCst), 3);
     assert!(events.iter().any(|e| matches!(
         e,
         AgentEvent::CompactionEnd { summary: Some(summary), .. } if !summary.is_empty()
@@ -399,15 +441,15 @@ async fn default_compaction_fits_a_small_context_window() {
 
     assert_eq!(
         compaction_events(&events),
-        vec![(CompactionReason::Threshold, true)]
+        vec![(CompactionReason::Threshold, true); 2]
     );
-    assert_eq!(provider.summarization_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.summarization_calls.load(Ordering::SeqCst), 2);
     assert_eq!(
         *provider
             .summarization_max_tokens
             .lock()
             .expect("test mutex"),
-        vec![Some(819)],
+        vec![Some(819); 2],
         "summary output is limited to 80% of the 1024-token reserve"
     );
     let seen = provider.seen_turn_requests.lock().expect("test mutex");
@@ -750,9 +792,14 @@ async fn assert_compaction_persists(reason: CompactionReason) {
     ));
     let mut agent = stateful_agent(Arc::clone(&provider), window, big_history(5));
     let first = prompt_agent(&mut agent, "current question").await;
+    let checkpoints = if reason == CompactionReason::Threshold {
+        3
+    } else {
+        1
+    };
     assert_eq!(
         compaction_events(&first),
-        vec![(reason, true)],
+        vec![(reason, true); checkpoints],
         "first prompt must compact for the expected reason"
     );
 
@@ -763,7 +810,11 @@ async fn assert_compaction_persists(reason: CompactionReason) {
         "state must apply the replacement before later message appends"
     );
     assert!(
-        retained.len() < 7 + fail_first_turns as usize,
+        retained
+            .iter()
+            .filter(|m| matches!(m, AgentMessage::Llm(_)))
+            .count()
+            < 7,
         "old history must be replaced, not appended"
     );
     assert!(
@@ -781,8 +832,8 @@ async fn assert_compaction_persists(reason: CompactionReason) {
             .iter()
             .filter(|e| matches!(e, AgentEvent::MessageEnd { .. }))
             .count(),
-        3 + fail_first_turns as usize,
-        "recording events must also contain one checkpoint usage record"
+        2 + checkpoints + fail_first_turns as usize,
+        "recording events must contain one usage record per checkpoint"
     );
 
     let second = prompt_agent(&mut agent, "next question").await;
@@ -792,8 +843,8 @@ async fn assert_compaction_persists(reason: CompactionReason) {
     );
     assert_eq!(
         provider.summarization_calls.load(Ordering::SeqCst),
-        1,
-        "only one summarization call across both prompts"
+        checkpoints as u32,
+        "no repeated summarization on the second prompt"
     );
     assert_eq!(
         provider.turn_calls.load(Ordering::SeqCst),
@@ -822,31 +873,32 @@ async fn assert_compaction_persists(reason: CompactionReason) {
 #[tokio::test]
 async fn seeded_history_does_not_trust_usage_it_did_not_observe() {
     let provider = Arc::new(CompactionAwareProvider::new(0, ""));
-    let model = mock_model(3000);
+    // Leave room for the follow-up alongside two retained history messages.
+    let model = mock_model(3200);
     let mut history = big_history(5);
     let mut reply = assistant(
         &model,
         vec![AssistantContent::Text(TextContent::plain("done"))],
     );
-    // Window 3000, threshold 2250, five ~1000 token messages exceed it, but
+    // Window 3200, threshold 2400, five ~1000 token messages exceed it, but
     // this anchor from a compacted request says the context held 200 tokens.
     reply.usage.input = 200;
     reply.usage.total_tokens = 20_000;
     reply.usage.context_tokens = Some(200);
     history.push(AgentMessage::Llm(Message::Assistant(reply)));
-    let mut agent = stateful_agent(Arc::clone(&provider), 3000, history);
+    let mut agent = stateful_agent(Arc::clone(&provider), model.context_window, history);
 
     let first = prompt_agent(&mut agent, "next question").await;
     assert_eq!(
         compaction_events(&first),
-        vec![(CompactionReason::Threshold, true)],
+        vec![(CompactionReason::Threshold, true); 3],
         "the reloaded history must be estimated from its content"
     );
 
     // The reply to the compacted request reports the real size again.
     let second = prompt_agent(&mut agent, "and then?").await;
     assert!(compaction_events(&second).is_empty());
-    assert_eq!(provider.summarization_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.summarization_calls.load(Ordering::SeqCst), 3);
 }
 
 #[tokio::test]
@@ -866,7 +918,7 @@ async fn pruning_persists_even_when_summarization_fails() {
         if fail_summarization {
             // Pruning alone cannot remove this user text bulk, so the
             // summarization tier runs and fails after the tool bodies changed.
-            history.insert(0, AgentMessage::user_text("x".repeat(20_000)));
+            history.splice(..0, big_history(5));
         }
         let mut agent = stateful_agent(Arc::clone(&provider), 3000, history);
         let first = prompt_agent(&mut agent, "current question").await;
@@ -971,6 +1023,38 @@ fn saved_agent(provider: Arc<CompactionAwareProvider>, system: String) -> Agent 
     )];
     options.messages.extend(saved_reads(&model, "first-giant"));
     Agent::new(options)
+}
+
+#[tokio::test]
+async fn saved_checkpoint_prioritizes_large_reads_over_a_full_batch_of_small_ones() {
+    let provider = Arc::new(CompactionAwareProvider::new(0, ""));
+    let model = mock_model(4096);
+    let mut registry = Registry::new();
+    registry.register(Arc::clone(&provider) as Arc<dyn Provider>);
+    let mut options = AgentOptions::new(model.clone(), Arc::new(registry));
+    options.hooks = Arc::new(SavedSession);
+    for i in 0..5 {
+        let mut batch = saved_reads(&model, "file");
+        let AgentMessage::Llm(Message::ToolResult(result)) = &mut batch[1] else {
+            panic!("expected a read result")
+        };
+        result.content = vec![ToolResultContent::Text(TextContent::plain(format!(
+            "[Observation: old]\n\nrow {i}"
+        )))];
+        options.messages.extend(batch.drain(..2));
+    }
+    options.messages.extend(saved_reads(&model, "file"));
+    let mut agent = Agent::new(options);
+    let events = prompt_agent(&mut agent, "Continue").await;
+    assert_eq!(
+        compaction_events(&events),
+        [(CompactionReason::Threshold, true)]
+    );
+    assert_eq!(provider.summarization_calls.load(Ordering::SeqCst), 1);
+    let turns = provider.seen_turn_messages.lock().unwrap();
+    assert_eq!(turns.len(), 1);
+    let sent = serde_json::to_string(&turns[0]).unwrap();
+    assert!(sent.contains("current file") && !sent.contains(&"file".repeat(200)));
 }
 
 #[tokio::test]

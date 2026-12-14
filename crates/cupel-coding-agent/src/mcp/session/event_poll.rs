@@ -1,5 +1,5 @@
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,11 +10,13 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio::time::{self, Instant};
 
-use crate::mcp::events::poll;
-use crate::mcp::events::state::{Store, Subscription};
+use crate::mcp::events::state::{PendingNotice, Store, Subscription};
+use crate::mcp::events::webhook::Lease;
+use crate::mcp::events::{WorkerConfig, poll, push};
 use crate::mcp::grants::{self, GrantAccount};
+use crate::mcp::http::Connection;
 use crate::mcp::session::{McpSession, ReadyServer, ServerState};
-use crate::mcp::{DeliveryMode, EventCatalog, EventError, Transport};
+use crate::mcp::{DeliveryMode, EventCatalog, EventError, EventTurn, Transport};
 
 const MAX_AGE_MS: u64 = 300_000;
 const CHECK_INTERVAL: Duration = Duration::from_secs(1);
@@ -26,9 +28,57 @@ pub struct EventPollReview {
     arguments: Value,
     project: String,
     binding: String,
+    mode: DeliveryMode,
+    instructions: Option<String>,
+    worker: Option<WorkerConfig>,
 }
 
 impl EventPollReview {
+    pub(in crate::mcp) fn into_subscription(
+        self,
+        epoch: String,
+    ) -> Result<Subscription, EventError> {
+        Ok(Subscription {
+            server: self.server,
+            event: self.event,
+            binding: self.binding,
+            arguments: self.arguments,
+            instructions: self.instructions,
+            turns: 0,
+            last_turn_ms: 0,
+            lease: self.worker.map(Lease::new).transpose()?,
+            max_age_ms: MAX_AGE_MS,
+            epoch,
+            enabled: true,
+            mode: self.mode,
+            cursor: None,
+            seen: VecDeque::new(),
+            pending: PendingNotice::default(),
+            queue: VecDeque::new(),
+            gaps: 0,
+            dropped: 0,
+            last_delivery: None,
+            error: None,
+        })
+    }
+
+    #[must_use]
+    pub fn mode(&self) -> DeliveryMode {
+        self.mode
+    }
+
+    #[must_use]
+    pub fn instructions(&self) -> Option<&str> {
+        self.instructions.as_deref()
+    }
+
+    #[must_use]
+    pub fn worker(&self) -> Option<(&str, &str)> {
+        self.worker
+            .as_ref()
+            .map(|w| (w.origin.as_str(), w.model.as_str()))
+    }
+
     #[must_use]
     pub fn project(&self) -> &str {
         &self.project
@@ -77,7 +127,19 @@ impl EventPolls<'_> {
         id: &str,
         name: &str,
         arguments: Value,
+        mode: DeliveryMode,
+        instructions: Option<String>,
     ) -> Result<EventPollReview, EventError> {
+        if instructions.as_ref().is_some_and(|s| {
+            s.trim().is_empty() || s.len() > 2048 || s.chars().any(char::is_control)
+        }) {
+            return Err(EventError::Arguments);
+        }
+        let worker = if mode == DeliveryMode::Webhook {
+            Some(self.worker_for(id).ok_or(EventError::Worker)?)
+        } else {
+            None
+        };
         self.event_store()?;
         let project = self
             .0
@@ -96,8 +158,11 @@ impl EventPolls<'_> {
             .iter()
             .find(|event| event.name() == name)
             .ok_or(EventError::Changed)?;
-        event.validate_arguments(DeliveryMode::Poll, &arguments)?;
+        event.validate_arguments(mode, &arguments)?;
         Ok(EventPollReview {
+            mode,
+            instructions,
+            worker,
             server: id.to_owned(),
             event: name.to_owned(),
             arguments,
@@ -120,18 +185,36 @@ impl EventPolls<'_> {
         if project != review.project || binding != review.binding {
             return Err(EventError::Changed);
         }
-        self.event_store()?.add(
-            review.server,
-            review.event,
-            review.binding,
-            review.arguments,
-            MAX_AGE_MS,
-        )
+        if review.worker.is_some() && self.worker_for(&review.server) != review.worker {
+            return Err(EventError::Changed);
+        }
+        self.event_store()?.add(review)
     }
 
-    fn live_event_binding(&self, id: &str) -> Result<(&ReadyServer, String), EventError> {
+    pub(in crate::mcp) fn worker_for(&self, id: &str) -> Option<WorkerConfig> {
+        let config = self.0.config()?;
+        let server = config.registry.servers.get(id)?;
+        let worker = config.registry.event_worker.as_ref()?;
+        if !server.has_managed_account() || !worker.valid(&config.project) {
+            return None;
+        }
+        let crate::mcp::session::LiveRegistry::Current(live) = self.0.live_registry() else {
+            return None;
+        };
+        (live.event_worker.as_ref() == Some(worker)
+            && live
+                .selection(id, &config.project, &BTreeMap::new(), None)
+                .0)
+            .then(|| worker.clone())
+    }
+
+    pub(super) fn live_event_binding(
+        &self,
+        id: &str,
+    ) -> Result<(&ReadyServer, String), EventError> {
         let config = self.0.config.as_ref().ok_or(EventError::Unavailable)?;
         if self.0.workspace.is_protected()
+            || config.project.canonicalize().as_ref().ok() != Some(&config.project)
             || !crate::project_trust::is_trusted(config.home.as_deref(), &config.project)
         {
             return Err(EventError::Unavailable);
@@ -174,9 +257,22 @@ impl EventPolls<'_> {
         Ok((server, binding))
     }
 
-    fn permits(&self, subscription: &Subscription) -> bool {
+    pub(in crate::mcp) fn permits(&self, subscription: &Subscription) -> bool {
         self.live_event_binding(&subscription.server)
             .is_ok_and(|(_, binding)| binding == subscription.binding)
+            && subscription.lease.as_ref().is_none_or(|lease| {
+                self.worker_for(&subscription.server).as_ref() == Some(&lease.worker)
+            })
+    }
+
+    pub(in crate::mcp) fn turn_current(&self, store: &Store, turn: &EventTurn) -> bool {
+        store.subscription(turn.id()).is_ok_and(|saved| {
+            saved.is_some_and(|sub| {
+                sub.epoch == turn.epoch()
+                    && sub.dispatchable(cupel_core::types::now_ms())
+                    && self.permits(&sub)
+            })
+        })
     }
 
     pub(in crate::mcp) async fn run_event_polls(
@@ -184,6 +280,112 @@ impl EventPolls<'_> {
         notices: mpsc::Sender<()>,
     ) -> Result<(), EventError> {
         let store = self.event_store()?;
+        tokio::select! {
+            result = self.run_push(&store, &notices) => result,
+            result = self.run_polls(&store, &notices) => result,
+        }
+    }
+
+    async fn run_push(&self, store: &Store, notices: &mpsc::Sender<()>) -> Result<(), EventError> {
+        let mut streams = stream::FuturesUnordered::new();
+        let mut tick = time::interval(CHECK_INTERVAL);
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    for (id, sub) in store.active()? {
+                        if sub.mode == DeliveryMode::Push && self.permits(&sub)
+                            && let Some(owner) = store.try_own(&id)? {
+                            streams.push(self.drive_stream(store, id, owner, notices));
+                        }
+                    }
+                }
+                Some(result) = streams.next(), if !streams.is_empty() => result?,
+            }
+        }
+    }
+
+    async fn drive_stream(
+        &self,
+        store: &Store,
+        id: String,
+        _owner: File,
+        notices: &mpsc::Sender<()>,
+    ) -> Result<(), EventError> {
+        let mut failures = 0_u32;
+        while let Some(sub) = store.subscription(&id)? {
+            let current = || self.permits(&sub) && store.still_active(&id, &sub.epoch);
+            if !current() {
+                break;
+            }
+            let run = async {
+                let (server, _) = self.live_event_binding(&sub.server)?;
+                let connection = &server.connection;
+                if let Connection::Stdio { transport, .. } = connection {
+                    let (cmd, args) = server.registration.stdio().ok_or(EventError::Changed)?;
+                    let project = &self.0.config().ok_or(EventError::Changed)?.project;
+                    time::timeout(
+                        Duration::from_secs(8),
+                        transport.reconnect(cmd, args, project, current),
+                    )
+                    .await
+                    .map_err(|_elapsed| EventError::Timeout)??;
+                }
+                let catalog = EventCatalog::list(connection, current).await?;
+                let event = catalog
+                    .events
+                    .iter()
+                    .find(|e| e.name() == sub.event)
+                    .ok_or(EventError::Changed)?;
+                push::receive(connection, event, &sub, current, |frame| {
+                    let expected = store
+                        .subscription(&id)?
+                        .filter(|s| s.epoch == sub.epoch)
+                        .ok_or(EventError::Changed)?;
+                    match frame {
+                        Ok(batch) => {
+                            if store.intake(&id, &expected, batch)? {
+                                let _ = notices.try_send(());
+                            }
+                            // Opening and immediately dropping must not defeat the backoff.
+                            if expected.cursor != sub.cursor {
+                                failures = 0;
+                            }
+                            Ok(())
+                        }
+                        Err(error) => store.mark_error(&id, &expected, &error, false),
+                    }
+                })
+                .await
+            };
+            let error = tokio::select! {
+                result = run => result.err().unwrap_or(EventError::Transport),
+                () = wait_for_pause(current) => break,
+            };
+            if !current() {
+                break;
+            }
+            let Some(latest) = store.subscription(&id)?.filter(|s| s.epoch == sub.epoch) else {
+                break;
+            };
+            let terminal = !poll::transient(&error);
+            match store.mark_error(&id, &latest, &error, terminal) {
+                Err(EventError::Changed) => break,
+                result => result?,
+            }
+            if terminal {
+                break;
+            }
+            failures = (failures + 1).min(6);
+            let jitter = getrandom::u32().map_or(0, |n| u64::from(n % 1000));
+            tokio::select! {
+                () = time::sleep(Duration::from_millis((1000 << failures) + jitter)) => (),
+                () = wait_for_pause(current) => break,
+            }
+        }
+        Ok(())
+    }
+
+    async fn run_polls(&self, store: &Store, notices: &mpsc::Sender<()>) -> Result<(), EventError> {
         let floor = self
             .0
             .config()
@@ -205,7 +407,7 @@ impl EventPolls<'_> {
                 .collect();
             if active
                 .iter()
-                .any(|(_, subscription)| !subscription.pending.is_empty())
+                .any(|(_, s)| !s.pending.is_empty() || s.turns > 0 && s.lease.is_none())
             {
                 let _ = notices.try_send(());
             }
@@ -215,6 +417,9 @@ impl EventPolls<'_> {
             // Dropping the owner future also drops any in-flight requests.
             let mut due = Vec::new();
             for (id, mut subscription) in active {
+                if subscription.mode != DeliveryMode::Poll {
+                    continue;
+                }
                 let slot = match schedule.entry(id.clone()) {
                     Entry::Occupied(entry) => entry.into_mut(),
                     Entry::Vacant(entry) => {
@@ -243,12 +448,9 @@ impl EventPolls<'_> {
                 }
             }
             let work = stream::iter(due)
-                .map(|(id, subscription)| {
-                    let store = &store;
-                    async move {
-                        let result = self.poll_subscription(store, &id, &subscription).await;
-                        (id, result)
-                    }
+                .map(|(id, subscription)| async move {
+                    let result = self.poll_subscription(store, &id, &subscription).await;
+                    (id, result)
                 })
                 .buffer_unordered(4);
             let mut work = std::pin::pin!(work);

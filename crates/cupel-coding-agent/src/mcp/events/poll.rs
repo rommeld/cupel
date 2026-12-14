@@ -24,6 +24,18 @@ pub(in crate::mcp) struct Occurrence {
     pub data: Value,
 }
 
+impl Occurrence {
+    pub(in crate::mcp) fn valid(&self, name: &str, schema: &jsonschema::Validator) -> bool {
+        !self.event_id.is_empty()
+            && self.event_id.len() <= MAX_ID_BYTES
+            && self.name == name
+            && self.timestamp.len() <= 64
+            && self.timestamp.parse::<Timestamp>().is_ok()
+            && crate::mcp::events::fits_state(&self.data, MAX_EVENT_BYTES)
+            && schema.is_valid(&self.data)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::mcp) struct Batch {
@@ -51,7 +63,10 @@ pub(in crate::mcp) async fn receive(
     if !permits() {
         return Err(EventError::Unavailable);
     }
-    let mut batch: Batch =
+    if result.get("cursor").is_none() {
+        return Err(EventError::InvalidReply);
+    }
+    let batch: Batch =
         serde_json::from_value(result).map_err(|_malformed| EventError::InvalidReply)?;
     if batch.events.len() > MAX_EVENTS
         || batch
@@ -59,20 +74,13 @@ pub(in crate::mcp) async fn receive(
             .as_ref()
             .is_some_and(|cursor| cursor.len() > MAX_CURSOR_BYTES)
         || (batch.has_more && (batch.cursor.is_none() || batch.cursor == subscription.cursor))
-        || batch.events.iter().any(|entry| {
-            entry.event_id.is_empty()
-                || entry.event_id.len() > MAX_ID_BYTES
-                || entry.name != event.name()
-                || entry.timestamp.len() > 64
-                || entry.timestamp.parse::<Timestamp>().is_err()
-                || !entry.data.is_object()
-                || entry.data.to_string().len() > MAX_EVENT_BYTES
-                || !event.payload.is_valid(&entry.data)
-        })
+        || batch
+            .events
+            .iter()
+            .any(|entry| !entry.valid(event.name(), &event.payload))
     {
         return Err(EventError::InvalidReply);
     }
-    batch.truncated &= batch.cursor.is_some();
     Ok(batch)
 }
 

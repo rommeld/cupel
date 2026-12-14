@@ -45,7 +45,9 @@ use crate::tools::ask_user::{Answer, McpReview, PendingQuestion};
 use crate::workspace_execution::WorkspaceExecution;
 
 pub(super) mod event_poll;
+pub(super) mod event_service;
 mod skill_read;
+use event_poll::EventPolls;
 pub use event_poll::{EventPollNotice, EventPollReview};
 use skill_read::SessionSkills;
 #[cfg(test)]
@@ -66,6 +68,8 @@ pub(crate) enum StartupError {
     Directory { path: PathBuf, source: io::Error },
     #[error(transparent)]
     Selection(#[from] ConfigError),
+    #[error("could not invalidate pending MCP event notices: {0}")]
+    EventState(#[source] EventError),
 }
 
 #[derive(Debug, Error)]
@@ -408,6 +412,27 @@ impl McpSession {
                 && !retained.contains_key(id)
             {
                 server.retired.store(true, Ordering::Release);
+            }
+        }
+        if let Some(current) = &self.config {
+            for (id, server) in &current.registry.servers {
+                if server.events
+                    && current.selection(id).0
+                    && (!config.selection(id).0
+                        || config
+                            .registry
+                            .servers
+                            .get(id)
+                            .is_none_or(|next| !server.same_binding(next)))
+                {
+                    match EventPolls(self)
+                        .event_store()
+                        .and_then(|store| store.invalidate_server(id))
+                    {
+                        Ok(()) | Err(EventError::PrivateHome) => {}
+                        Err(error) => return Err(StartupError::EventState(error)),
+                    }
+                }
             }
         }
         let mut next = Self::discover_selected(

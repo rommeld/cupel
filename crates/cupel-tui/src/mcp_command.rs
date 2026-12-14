@@ -7,7 +7,7 @@ use cupel_coding_agent::resources;
 
 use crate::AppError;
 
-const USAGE: &str = "usage: cupel mcp add <name> -- <command> [args...]\n       cupel mcp add <name> --url <https-url> [--all-tools] [--broker | --anonymous | --oauth | --oauth-client-id <id> [--oauth-client-secret <secret>] | --bearer-token-env-var <name>]\n       cupel mcp broker <upstream-registration> <loopback-port> --policy <file.json>";
+const USAGE: &str = "usage: cupel mcp add <name> -- <command> [args...]\n       cupel mcp add <name> --url <https-url> [--all-tools] [--broker | --anonymous | --oauth | --oauth-client-id <id> [--oauth-client-secret <secret>] | --bearer-token-env-var <name>]\n       cupel mcp broker <upstream-registration> <loopback-port> --policy <file.json>\n       cupel mcp event-worker <loopback-port>";
 const HELP: &str = "Cupel launches an enabled local MCP command over stdio in a trusted project. The agent can call every tool it provides.\nFor a hosted HTTPS server, --all-tools lets the TUI ask for confirmation before any call outside the approved reads.\nHTTPS authentication defaults to OAuth. Use --oauth-client-id for a preregistered client, --anonymous for public access, or --broker for a Cupel approval broker.\nA client secret is stored in the Cupel home config.toml. Command-line values may be visible to local processes.\nOpen /plugin to sign in if needed and enable the registration.";
 
 pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), AppError> {
@@ -19,6 +19,31 @@ pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), AppE
         .collect::<Result<_, _>>()?;
     let mut args = args.iter().map(String::as_str);
     let action = args.next();
+    if action == Some("event-worker") {
+        let usage = "usage: cupel mcp event-worker <loopback-port>";
+        if matches!(args.clone().next(), Some("-h" | "--help")) {
+            let _ = writeln!(std::io::stdout(), "{usage}");
+            return Ok(());
+        }
+        let port = args
+            .next()
+            .and_then(|s| s.parse().ok())
+            .filter(|_| args.next().is_none())
+            .ok_or_else(|| AppError::Arguments(usage.into()))?;
+        let project = std::env::current_dir().map_err(AppError::CurrentDirectory)?;
+        // The MCP subcommands run before normal TUI tracing is configured. Do not
+        // enable provider or HTTP diagnostics in the unattended service log.
+        tracing_subscriber::fmt()
+            .with_env_filter("cupel_coding_agent::mcp::session::event_service=info")
+            .with_writer(std::io::stderr)
+            .try_init()
+            .map_err(|_subscriber| {
+                AppError::Session("cannot initialize event worker logging".into())
+            })?;
+        return cupel_coding_agent::mcp::serve_events(&home()?, &project, port)
+            .await
+            .map_err(|error| AppError::Session(error.to_string()));
+    }
     if matches!(action, Some("--help" | "-h"))
         || (matches!(action, Some("add" | "broker"))
             && args

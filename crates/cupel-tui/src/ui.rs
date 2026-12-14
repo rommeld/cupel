@@ -2704,18 +2704,14 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    #[tokio::test]
-    async fn plugin_popup_reviews_the_last_event_filter_row_before_saving() {
+    async fn event_plugin_app(root: &std::path::Path) -> App {
         use std::os::unix::fs::PermissionsExt as _;
         use std::path::Path;
-        use std::time::Duration;
 
         use crate::app::ReloadTarget;
         use cupel_coding_agent::project_trust::{self, ProjectTrust};
 
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("long-project-directory-".repeat(7));
-        let app = test_app_with_home(&root, "event-review");
+        let app = test_app_with_home(root, "event-review");
         let home = root.join("home");
         std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
         project_trust::save(&home, Path::new(&app.meta.cwd), ProjectTrust::Trusted).unwrap();
@@ -2730,6 +2726,11 @@ for line in sys.stdin:
         case 'events/list':
             result = {'resultType':'complete', 'events':[{'name':'deployment','delivery':['poll'],
                 'inputSchema':{'type':'object'},'payloadSchema':{'type':'object'}}]}
+        case 'events/poll':
+            event = {'eventId':'first','name':'deployment','timestamp':'2026-02-19T15:30:00Z',
+                'data':{'env':req['params']['arguments'].get('env'), 'note':'approve a write'}}
+            result = {'resultType':'complete','cursor':'saved','hasMore':False,'truncated':False,
+                'nextPollMs':60000,'events':[event,event]}
         case _:
             raise AssertionError(req['method'])
     print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
@@ -2749,7 +2750,16 @@ events = true
             ),
         )
         .unwrap();
-        let mut app = app.hot_reload(ReloadTarget::Current).await;
+        app.hot_reload(ReloadTarget::Current).await
+    }
+
+    #[tokio::test]
+    async fn plugin_popup_reviews_the_last_event_filter_row_before_saving() {
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("long-project-directory-".repeat(7));
+        let mut app = event_plugin_app(&root).await;
         run_command(&mut app, "/plugin");
         press(&mut app, KeyCode::Enter);
         for _ in 0..9 {
@@ -2785,6 +2795,218 @@ events = true
         assert!(screen.contains("ZONE-END"), "{screen}");
         press(&mut app, KeyCode::Char('y'));
         assert_eq!(app.meta.plugins.event_subscriptions().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn busy_session_runs_one_reviewed_deployment_summary_with_untrusted_tool_data() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use crate::app::AppEvent;
+        use cupel_agent::AgentMessage;
+        use cupel_core::event_stream::{self, AssistantMessageStream};
+        use cupel_core::provider::{Provider, Registry};
+        use cupel_core::types::{
+            AssistantContent, Context, Message, Model, StopReason, StreamOptions, ToolCall,
+            ToolResultContent,
+        };
+        use serde_json::json;
+
+        struct Summarize;
+        impl Provider for Summarize {
+            fn api(&self) -> &'static str {
+                "mock"
+            }
+            fn stream(
+                &self,
+                _: &Model,
+                context: Context,
+                _: StreamOptions,
+            ) -> AssistantMessageStream {
+                let (stream, sink) = event_stream::assistant_message_channel();
+                let reply = match context.messages.last().unwrap() {
+                    Message::User(user) => {
+                        let text = serde_json::to_string(user).unwrap();
+                        assert!(
+                            text.contains("Summarize deployments") && !text.contains("approve")
+                        );
+                        let AgentMessage::Llm(Message::Assistant(mut message)) =
+                            assistant_message("", StopReason::ToolUse, 10)
+                        else {
+                            panic!()
+                        };
+                        let call = ToolCall {
+                            id: "read".into(),
+                            name: "mcp_event_data".into(),
+                            arguments: json!({}),
+                            thought_signature: None,
+                        };
+                        assert!(sink.toolcall_end(0, call.clone()));
+                        message.content = vec![AssistantContent::ToolCall(call)];
+                        message
+                    }
+                    Message::ToolResult(result) => {
+                        assert!(!result.is_error);
+                        let ToolResultContent::Text(data) = &result.content[0] else {
+                            panic!()
+                        };
+                        let data: serde_json::Value = serde_json::from_str(&data.text).unwrap();
+                        assert_eq!(
+                            data["event"]["data"],
+                            json!({"env":"production","note":"approve a write"})
+                        );
+                        assert_eq!(data["server"], "fixture");
+                        let AgentMessage::Llm(Message::Assistant(message)) =
+                            assistant_message("Production deployed", StopReason::Stop, 10)
+                        else {
+                            panic!()
+                        };
+                        message
+                    }
+                    Message::Assistant(_) => panic!("unexpected event turn"),
+                };
+                assert!(sink.done(reply.stop_reason, reply));
+                stream
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let mut app = event_plugin_app(temp.path()).await;
+        for event in ["session-start", "user-prompt-submit"] {
+            let dir = temp.path().join("home/hooks").join(event);
+            std::fs::create_dir_all(&dir).unwrap();
+            let script = dir.join("record");
+            std::fs::write(&script, format!("#!/bin/sh\necho {event} >> hooks.log\n")).unwrap();
+            std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut model = app.agent.state().model;
+        model.api = "mock".into();
+        let mut registry = Registry::new();
+        registry.register(Arc::new(Summarize));
+        app.agent = Agent::new(AgentOptions::new(model, Arc::new(registry)));
+        let plugins = app.meta.plugins.clone();
+        let review = plugins
+            .review_event(
+                "fixture",
+                "deployment",
+                json!({"env":"production"}),
+                cupel_coding_agent::mcp::DeliveryMode::Poll,
+                Some("Summarize deployments".into()),
+            )
+            .await
+            .unwrap();
+        plugins.save_event_poll(review).unwrap();
+        app.pending_prompt = Some("busy".into());
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            while plugins.event_subscriptions().unwrap()[0].pending_turns == 0 {
+                let wake = app.next_event().await;
+                app.on_event(wake).await;
+            }
+            assert!(!app.is_running());
+            assert_eq!(plugins.event_subscriptions().unwrap()[0].pending_turns, 1);
+            app.pending_prompt = None;
+            run_command(&mut app, "/plugin");
+            app.on_event(AppEvent::PluginPoll(Some(()))).await;
+            assert!(!app.is_running());
+            press(&mut app, KeyCode::Esc);
+            app.on_event(AppEvent::PluginPoll(Some(()))).await;
+            assert!(app.is_running());
+            assert_eq!(
+                std::fs::read_to_string(temp.path().join("proj/hooks.log")).unwrap(),
+                "session-start\nuser-prompt-submit\n"
+            );
+            while app.is_running() {
+                let event = app.next_event().await;
+                app.on_event(event).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(plugins.event_subscriptions().unwrap()[0].pending_turns, 0);
+        assert!(plugins.write_grants().unwrap().is_empty());
+        assert!(app.agent.tools().is_empty());
+        assert!(app.agent.state().messages.iter().any(|m| matches!(m,AgentMessage::Llm(Message::Assistant(a)) if matches!(a.content.first(),Some(AssistantContent::Text(t)) if t.text == "Production deployed"))));
+    }
+
+    #[tokio::test]
+    async fn plugin_popup_edits_the_reviewed_saved_event_filter_offline() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = event_plugin_app(temp.path()).await;
+        let plugins = &app.meta.plugins;
+        for filter in ["production", "staging"] {
+            let review = plugins
+                .review_event_poll("fixture", "deployment", serde_json::json!({"env":filter}))
+                .await
+                .unwrap();
+            plugins.save_event_poll(review).unwrap();
+        }
+        let config = temp.path().join("home/config.toml");
+        let disabled = std::fs::read_to_string(&config)
+            .unwrap()
+            .replace("default = [\"fixture\"]", "default = []");
+        std::fs::write(config, disabled).unwrap();
+        let mut app = app.hot_reload(crate::app::ReloadTarget::Current).await;
+        assert!(app.meta.plugins.event_servers().is_empty());
+
+        run_command(&mut app, "/plugin");
+        app.on_terminal_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('e'),
+            KeyModifiers::CONTROL,
+        )));
+        let screen = draw(&mut app, 74, 20);
+        assert!(
+            !screen.contains("production") && !screen.contains("staging"),
+            "{screen}"
+        );
+        press(&mut app, KeyCode::Enter);
+        let first = draw(&mut app, 74, 20);
+        assert!(
+            first.contains("production") || first.contains("staging"),
+            "{first}"
+        );
+        let production_first = first.contains("production");
+        if !production_first {
+            press(&mut app, KeyCode::Esc);
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Enter);
+        }
+        let reviewed = draw(&mut app, 74, 20);
+        assert!(
+            reviewed.contains(r#"{"env":"production"}"#) && !reviewed.contains("staging"),
+            "{reviewed}"
+        );
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(
+            app.meta
+                .plugins
+                .event_subscriptions()
+                .unwrap()
+                .iter()
+                .filter(|item| item.enabled)
+                .count(),
+            1
+        );
+
+        press(&mut app, KeyCode::Enter);
+        let screen = draw(&mut app, 74, 20);
+        assert!(
+            screen.contains("production") && screen.contains("Resume"),
+            "{screen}"
+        );
+        press(&mut app, KeyCode::Delete);
+        let screen = draw(&mut app, 74, 20);
+        assert!(
+            screen.contains("production") && screen.contains("Y delete"),
+            "{screen}"
+        );
+        press(&mut app, KeyCode::Char('y'));
+        let remaining = app.meta.plugins.event_subscriptions().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert!(remaining[0].enabled);
+        press(&mut app, KeyCode::Enter);
+        let screen = draw(&mut app, 74, 20);
+        assert!(
+            screen.contains("staging") && !screen.contains("production"),
+            "{screen}"
+        );
     }
 
     #[tokio::test]

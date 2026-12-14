@@ -488,10 +488,18 @@ impl HttpIssuer {
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
-            .timeout(Duration::from_secs(15))
             .build()
             .map_err(|_client| AuthError::IssuerUnavailable)?;
-        Ok(Self::with_send(move |request| {
+        Ok(Self::with_send(move |mut request| {
+            // The Events reader bounds startup and then uses the negotiated heartbeat.
+            // A client-wide timeout would also expire that response body mid-stream.
+            if request
+                .headers()
+                .get("mcp-method")
+                .is_none_or(|method| method != "events/stream")
+            {
+                request.timeout_mut().get_or_insert(Duration::from_secs(15));
+            }
             let client = client.clone();
             async move {
                 client
