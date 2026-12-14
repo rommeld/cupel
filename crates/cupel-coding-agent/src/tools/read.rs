@@ -204,6 +204,61 @@ impl AgentTool for ReadTool {
         cancel: CancellationToken,
         _on_update: Option<ToolUpdateFn>,
     ) -> Result<AgentToolResult, ToolError> {
+        let (content, details) = match ReadOutput::fetch(self, args, cancel, None).await? {
+            ReadOutput::Image(image) => (
+                vec![
+                    ToolResultContent::Text(TextContent::plain(format!(
+                        "Read image file [{}]",
+                        image.mime_type
+                    ))),
+                    ToolResultContent::Image(image),
+                ],
+                None,
+            ),
+            ReadOutput::Text {
+                header,
+                text,
+                suffix,
+                snapshot,
+                details,
+                ..
+            } => {
+                let mut content = vec![ToolResultContent::Text(TextContent::plain(format!(
+                    "{header}\n\n{text}{suffix}"
+                )))];
+                if let Some(notice) = snapshot {
+                    content.push(ToolResultContent::Text(TextContent::plain(notice)));
+                }
+                (content, Some(details))
+            }
+        };
+        Ok(AgentToolResult {
+            content,
+            details,
+            terminate: false,
+        })
+    }
+}
+
+pub(super) enum ReadOutput {
+    Image(ImageContent),
+    Text {
+        path: String,
+        header: String,
+        text: String,
+        suffix: String,
+        snapshot: Option<String>,
+        details: Value,
+    },
+}
+
+impl ReadOutput {
+    pub(super) async fn fetch(
+        reader: &ReadTool,
+        args: Value,
+        cancel: CancellationToken,
+        workspace: Option<&std::path::Path>,
+    ) -> Result<Self, ToolError> {
         let args: ReadArgs = serde_json::from_value(args)?;
         let start_line_display = args.offset.unwrap_or(1);
         let Some(start_line) = start_line_display.checked_sub(1) else {
@@ -212,13 +267,22 @@ impl AgentTool for ReadTool {
         if args.limit == Some(0) {
             return Err("limit must be at least 1".into());
         }
-        let absolute_path = resolve_to_root(&args.path, &self.cwd);
+        let absolute_path = resolve_to_root(&args.path, &reader.cwd);
 
         if cancel.is_cancelled() {
             return Err("Operation aborted".into());
         }
 
         if let Some(mime_type) = image_mime_type(&absolute_path) {
+            let absolute_path = if let Some(root) = workspace {
+                let path = tokio::fs::canonicalize(absolute_path).await?;
+                if !path.starts_with(root) || !tokio::fs::metadata(&path).await?.is_file() {
+                    return Err("expected a workspace image file".into());
+                }
+                path
+            } else {
+                absolute_path
+            };
             let file = tokio::fs::File::open(&absolute_path)
                 .await
                 .map_err(|e| format!("Could not read image file: {} ({e})", args.path))?;
@@ -251,32 +315,25 @@ impl AgentTool for ReadTool {
                 .into());
             }
             let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            return Ok(AgentToolResult {
-                content: vec![
-                    ToolResultContent::Text(TextContent::plain(format!(
-                        "Read image file [{mime_type}]"
-                    ))),
-                    ToolResultContent::Image(ImageContent {
-                        data,
-                        mime_type: mime_type.to_string(),
-                    }),
-                ],
-                details: None,
-                terminate: false,
-            });
+            return Ok(ReadOutput::Image(ImageContent {
+                data,
+                mime_type: mime_type.to_string(),
+            }));
         }
 
         // Resolve identities before reading, then hash exactly these read bytes.
         // In particular, do not canonicalize a potentially retargeted symlink
         // after reading and attach that identity to an earlier observation.
-        let checkout = tokio::fs::canonicalize(&self.cwd).await.map_err(|error| {
-            format!(
-                "Could not identify checkout {}: {error}",
-                self.cwd.display()
-            )
-        })?;
+        let checkout = tokio::fs::canonicalize(&reader.cwd)
+            .await
+            .map_err(|error| {
+                format!(
+                    "Could not identify checkout {}: {error}",
+                    reader.cwd.display()
+                )
+            })?;
         let read_error = |error| format!("Could not read file: {} ({error})", args.path);
-        let cached_path = match &self.instructions {
+        let cached_path = match &reader.instructions {
             Some(cache) => cache.lock().await.source_path(&absolute_path),
             None => None,
         };
@@ -286,7 +343,10 @@ impl AgentTool for ReadTool {
                 .await
                 .map_err(read_error)?,
         };
-        let instruction = match &self.instructions {
+        if workspace.is_some_and(|root| root != checkout || !source_path.starts_with(root)) {
+            return Err("expected a workspace file".into());
+        }
+        let instruction = match &reader.instructions {
             Some(cache) => cache
                 .lock()
                 .await
@@ -331,11 +391,11 @@ impl AgentTool for ReadTool {
             start: start_line_display,
             end: end_line,
         });
-        let observation = self
+        let observation = reader
             .observations
             .record_revision(&checkout, &source_path, view.revision)
             .await?;
-        let output = if let Some(first_line_size) = view.oversized_first_line {
+        let suffix = if let Some(first_line_size) = view.oversized_first_line {
             let first_line_size = format_size(first_line_size);
             format!(
                 "[Line {start_line_display} is {first_line_size}, exceeds the {} read limit.]",
@@ -356,23 +416,17 @@ impl AgentTool for ReadTool {
                 )
             };
             if end_line_display < total_file_lines {
-                format!(
-                    "{}\n\n[{reason} Use offset={next_offset} to continue.]",
-                    view.content
-                )
+                format!("\n\n[{reason} Use offset={next_offset} to continue.]")
             } else {
-                view.content
+                String::new()
             }
         } else if end_line < total_file_lines {
             // The user's limit stopped early but the file continues.
             let remaining = total_file_lines - end_line;
             let next_offset = end_line + 1;
-            format!(
-                "{}\n\n[{remaining} more lines in file. Use offset={next_offset} to continue.]",
-                view.content
-            )
+            format!("\n\n[{remaining} more lines in file. Use offset={next_offset} to continue.]")
         } else {
-            view.content
+            String::new()
         };
 
         let mut details = json!({
@@ -386,10 +440,7 @@ impl AgentTool for ReadTool {
         });
         let path = source_locator(&source_path, &checkout);
         let header = observation_header(&observation.id, &path, range, total_file_lines);
-        let mut content = vec![ToolResultContent::Text(TextContent::plain(format!(
-            "{header}\n\n{output}"
-        )))];
-        if let Some(instruction) = instruction {
+        let snapshot = instruction.map(|instruction| {
             if range.is_some()
                 && let Some(name) = instruction.skill_name
             {
@@ -402,12 +453,15 @@ impl AgentTool for ReadTool {
                 notice.push('\n');
                 notice.push_str(&warning);
             }
-            content.push(ToolResultContent::Text(TextContent::plain(notice)));
-        }
-        Ok(AgentToolResult {
-            content,
-            details: Some(details),
-            terminate: false,
+            notice
+        });
+        Ok(ReadOutput::Text {
+            path,
+            header,
+            text: view.content,
+            suffix,
+            snapshot,
+            details,
         })
     }
 }

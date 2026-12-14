@@ -208,20 +208,21 @@ fn search_blocking(
         .hidden(false)
         .git_ignore(true)
         .git_exclude(true)
-        .filter_entry(|entry| entry.file_name() != ".git")
         .sort_by_file_path(Path::cmp);
 
+    let mut filter = OverrideBuilder::new(&search_path);
     if let Some(glob) = &query.glob {
-        let mut overrides = OverrideBuilder::new(&search_path);
-        overrides
+        filter
             .add(glob)
             .map_err(|e| SearchError::InvalidGlob(e.to_string()))?;
-        walker.overrides(
-            overrides
-                .build()
-                .map_err(|e| SearchError::InvalidGlob(e.to_string()))?,
-        );
     }
+    let filter = filter
+        .build()
+        .map_err(|e| SearchError::InvalidGlob(e.to_string()))?;
+    walker.filter_entry(move |entry| {
+        let directory = entry.file_type().is_some_and(|kind| kind.is_dir());
+        entry.file_name() != ".git" && !filter.matched(entry.path(), directory).is_ignore()
+    });
 
     let context = match query.limit {
         SearchLimit::Matches(_) => query.context.min(MAX_CONTEXT_LINES),
@@ -531,9 +532,17 @@ mod tests {
         );
         // .gitignore applies to repositories, init a fake .git dir.
         std::fs::create_dir_all(root.join(".git")).unwrap();
-        let outcome = run(&root, base_query("secret"));
-        assert_eq!(outcome.matches.len(), 1);
-        assert!(outcome.matches[0].path.ends_with("kept.txt"));
+        for glob in [None, Some("*.txt".to_owned())] {
+            let outcome = run(
+                &root,
+                SearchQuery {
+                    glob,
+                    ..base_query("secret")
+                },
+            );
+            assert_eq!(outcome.matches.len(), 1);
+            assert!(outcome.matches[0].path.ends_with("kept.txt"));
+        }
     }
 
     #[test]

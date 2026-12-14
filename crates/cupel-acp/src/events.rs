@@ -23,7 +23,7 @@ fn text_chunk(text: &str) -> acp::ContentChunk {
 fn tool_kind(name: &str) -> acp::ToolKind {
     match name {
         "read" => acp::ToolKind::Read,
-        "grep" => acp::ToolKind::Search,
+        "grep" | "explore" => acp::ToolKind::Search,
         "apply_patch" => acp::ToolKind::Edit,
         "bash" => acp::ToolKind::Execute,
         _ => acp::ToolKind::Other,

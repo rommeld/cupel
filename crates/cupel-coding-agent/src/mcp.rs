@@ -20,7 +20,7 @@ mod plugins;
 mod session;
 mod skills;
 mod stdio;
-mod worker;
+pub(crate) mod worker;
 
 #[cfg(test)]
 mod tests;

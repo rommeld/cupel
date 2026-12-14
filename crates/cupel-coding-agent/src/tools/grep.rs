@@ -58,6 +58,40 @@ enum OutputMode {
     Files,
 }
 
+impl GrepArgs {
+    fn query(self) -> Result<(SearchQuery, usize), ToolError> {
+        if self.pattern.is_empty() {
+            return Err("pattern must not be empty".into());
+        }
+        if self.limit == Some(0) {
+            return Err("limit must be at least 1".into());
+        }
+        let count = self.limit.unwrap_or(match self.output_mode {
+            OutputMode::Content => DEFAULT_LIMIT,
+            OutputMode::Files => FILES_DEFAULT_LIMIT,
+        });
+        let limit = match self.output_mode {
+            OutputMode::Content => SearchLimit::Matches(count),
+            OutputMode::Files => SearchLimit::Files {
+                max_files: count,
+                per_file: FILES_PER_FILE_CAP,
+            },
+        };
+        Ok((
+            SearchQuery {
+                pattern: self.pattern,
+                path: self.path,
+                glob: self.glob,
+                ignore_case: self.ignore_case,
+                literal: self.literal,
+                context: self.context.min(MAX_CONTEXT_LINES as u64) as usize,
+                limit,
+            },
+            count,
+        ))
+    }
+}
+
 pub struct GrepTool {
     cwd: PathBuf,
     backend: Arc<dyn CodeSearch>,
@@ -96,6 +130,57 @@ impl GrepTool {
         let checkout = tokio::fs::canonicalize(&self.cwd).await.ok()?;
         let scope = tokio::fs::canonicalize(root).await.ok()?;
         Some((checkout.to_str()?.into(), scope.to_str()?.into()))
+    }
+
+    pub(super) async fn hits(
+        &self,
+        args: Value,
+        workspace: &Path,
+        cancel: CancellationToken,
+    ) -> Result<(Value, String), ToolError> {
+        let mut identity = Sha256::new();
+        identity.update(args.to_string());
+        let (mut query, count) = serde_json::from_value::<GrepArgs>(args)?.query()?;
+        if count > 1000 || query.context.saturating_mul(count) > 4000 {
+            return Err("search too large".into());
+        }
+        let scope = resolve_to_root(query.path.as_deref().unwrap_or("."), workspace);
+        let scope = tokio::fs::canonicalize(scope).await?;
+        if !scope.starts_with(workspace) {
+            return Err("expected a workspace search path".into());
+        }
+        query.path = Some(scope.to_str().ok_or("invalid path")?.to_owned());
+        let outcome = self.backend.search(query, cancel).await?;
+        identity.update(search_snapshot(&outcome));
+        let mut hits = Vec::new();
+        let mut bytes = 0;
+        let mut add = |path: &Path, line: u64, text: &str, context: bool| {
+            let path = source_locator(path, workspace);
+            let (text, truncated) = truncate_line(text, GREP_MAX_LINE_LENGTH);
+            bytes += path.len() + text.len() + 64;
+            if bytes > DEFAULT_MAX_BYTES {
+                return Err("search too large");
+            }
+            hits.push(json!({"path":path,"line":line,"text":text,"context":context,"truncated":truncated}));
+            Ok(())
+        };
+        for file in &outcome.ranked_files {
+            add(&file.path, file.preview_line_number, &file.preview, false)?;
+        }
+        for (path, rows) in content_rows(&outcome.matches, &outcome.context) {
+            for (line, (separator, text)) in rows {
+                add(path, line, text, separator == '-')?;
+            }
+        }
+        if outcome.limit_reached
+            && let Some(last) = hits.last_mut()
+        {
+            last["more"] = json!(true);
+        }
+        Ok((
+            Value::Array(hits),
+            crate::source_observations::hex(&identity.finalize()),
+        ))
     }
 }
 
@@ -186,23 +271,7 @@ impl AgentTool for GrepTool {
     ) -> Result<AgentToolResult, ToolError> {
         let query_args = self.record_identity.then(|| args.to_string());
         let args: GrepArgs = serde_json::from_value(args)?;
-        if args.pattern.is_empty() {
-            return Err("pattern must not be empty".into());
-        }
-        if args.limit == Some(0) {
-            return Err("limit must be at least 1".into());
-        }
-        let effective_limit = args.limit.unwrap_or(match args.output_mode {
-            OutputMode::Content => DEFAULT_LIMIT,
-            OutputMode::Files => FILES_DEFAULT_LIMIT,
-        });
-        let limit = match args.output_mode {
-            OutputMode::Content => SearchLimit::Matches(effective_limit),
-            OutputMode::Files => SearchLimit::Files {
-                max_files: effective_limit,
-                per_file: FILES_PER_FILE_CAP,
-            },
-        };
+        let mode = args.output_mode;
 
         // The scope, spelled out for the no match message, a model that sees
         // what was searched where fixes a bad glob instead of retrying blind.
@@ -214,15 +283,7 @@ impl AgentTool for GrepTool {
                 .as_deref()
                 .map_or_else(String::new, |glob| format!(" ({glob})"))
         );
-        let query = SearchQuery {
-            pattern: args.pattern,
-            path: args.path,
-            glob: args.glob,
-            ignore_case: args.ignore_case,
-            literal: args.literal,
-            context: args.context.min(MAX_CONTEXT_LINES as u64) as usize,
-            limit,
-        };
+        let (query, effective_limit) = args.query()?;
         let root = resolve_to_root(query.path.as_deref().unwrap_or("."), &self.cwd);
         let before = if self.record_identity {
             self.search_identity(&root).await
@@ -252,7 +313,7 @@ impl AgentTool for GrepTool {
             None
         };
 
-        if args.output_mode == OutputMode::Files {
+        if mode == OutputMode::Files {
             let mut result = render_files(
                 &outcome.ranked_files,
                 outcome.matched_files,
@@ -335,12 +396,10 @@ fn search_snapshot(outcome: &SearchOutcome) -> String {
     crate::source_observations::hex(&hash.finalize())
 }
 
-fn render_content(
-    matches: &[SearchMatch],
-    context: &[SearchMatch],
-    format_path: impl Fn(&Path) -> String,
-    cancel: &CancellationToken,
-) -> Result<(Vec<String>, bool), ToolError> {
+fn content_rows<'a>(
+    matches: &'a [SearchMatch],
+    context: &'a [SearchMatch],
+) -> BTreeMap<&'a Path, BTreeMap<u64, (char, &'a str)>> {
     let mut files = BTreeMap::new();
     let rows = context
         .iter()
@@ -352,6 +411,16 @@ fn render_content(
             .or_insert_with(BTreeMap::new)
             .insert(row.line_number, (separator, row.line.as_str()));
     }
+    files
+}
+
+fn render_content(
+    matches: &[SearchMatch],
+    context: &[SearchMatch],
+    format_path: impl Fn(&Path) -> String,
+    cancel: &CancellationToken,
+) -> Result<(Vec<String>, bool), ToolError> {
+    let files = content_rows(matches, context);
     let mut output = Vec::new();
     let mut output_bytes = 0_usize;
     let mut lines_truncated = false;

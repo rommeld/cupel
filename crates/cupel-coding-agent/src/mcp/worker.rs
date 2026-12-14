@@ -17,15 +17,26 @@ use tokio_util::sync::CancellationToken;
 use crate::mcp::outcomes::MAX_CALLS;
 
 pub(super) const MAX_CODE_BYTES: usize = 16 * 1024;
-const MAX_RESULT_BYTES: usize = 16 * 1024;
+const MCP_BUDGET: Budget = Budget {
+    calls: MAX_CALLS,
+    result_bytes: 16 * 1024,
+};
 const MAX_ARGUMENT_BYTES: usize = 16 * 1024;
 const MAX_JSON_DEPTH: usize = 48;
 const RUN_BUDGET: Duration = Duration::from_secs(10);
 const TURN_BUDGET: Duration = Duration::from_secs(2);
-const SCRIPT_NAME: &str = "mcp.py";
+const SCRIPT_NAME: &str = "script.py";
+
+#[derive(Clone, Copy)]
+pub(crate) struct Budget {
+    pub calls: usize,
+    pub result_bytes: usize,
+}
 
 #[derive(Debug, Error)]
-pub(super) enum RunError {
+pub(crate) enum RunError {
+    #[error("{0}")]
+    Workspace(&'static str),
     #[error("MCP code execution requires a compatible Monty worker")]
     WorkerUnavailable,
     #[error("MCP code exceeds the byte limit")]
@@ -36,7 +47,7 @@ pub(super) enum RunError {
     Timeout,
     #[error("MCP Python script failed; check the declarations and execution limits")]
     Script,
-    #[error("{0}")]
+    #[error("MCP {0}")]
     ScriptFailure(ScriptFailure),
     #[error("MCP script exceeded the host call limit")]
     CallLimit,
@@ -87,7 +98,7 @@ pub(super) enum RunError {
 }
 
 #[derive(Debug)]
-pub(super) struct ScriptFailure {
+pub(crate) struct ScriptFailure {
     kind: &'static str,
     line: Option<usize>,
     guidance: &'static str,
@@ -95,7 +106,7 @@ pub(super) struct ScriptFailure {
 
 impl fmt::Display for ScriptFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "MCP Python {}", self.kind)?;
+        write!(f, "Python {}", self.kind)?;
         if let Some(line) = self.line {
             write!(f, " at line {line}")?;
         }
@@ -103,7 +114,7 @@ impl fmt::Display for ScriptFailure {
     }
 }
 
-pub(super) fn installed_path() -> Option<PathBuf> {
+pub(crate) fn installed_path() -> Option<PathBuf> {
     let version = monty_types::MONTY_VERSION;
     let path = std::env::current_exe().ok()?.with_file_name(format!(
         "cupel-monty-{version}{}",
@@ -117,9 +128,14 @@ pub(super) struct VerifiedWorker(PathBuf);
 
 impl VerifiedWorker {
     pub(super) async fn probe(path: PathBuf) -> Result<Self, RunError> {
-        let probe = execute(&path, "None".to_owned(), &[], String::new(), |_, _| async {
-            Err(RunError::Denied)
-        });
+        let probe = execute(
+            &path,
+            MCP_BUDGET,
+            "None".to_owned(),
+            &[],
+            String::new(),
+            |_, _| async { Err(RunError::Denied) },
+        );
         if !matches!(time::timeout(TURN_BUDGET, probe).await, Ok(Ok(Value::Null))) {
             return Err(RunError::WorkerUnavailable);
         }
@@ -166,10 +182,28 @@ pub(super) async fn run<F>(
 where
     F: Future<Output = Result<Value, RunError>> + Send,
 {
+    run_script(
+        &worker.0, MCP_BUDGET, code, functions, stubs, cancel, dispatch,
+    )
+    .await
+}
+
+pub(crate) async fn run_script<F>(
+    path: &Path,
+    budget: Budget,
+    code: String,
+    functions: &[&str],
+    stubs: String,
+    cancel: &CancellationToken,
+    dispatch: impl FnMut(String, Value) -> F + Send,
+) -> Result<Value, RunError>
+where
+    F: Future<Output = Result<Value, RunError>> + Send,
+{
     if code.len() > MAX_CODE_BYTES {
         return Err(RunError::CodeLimit);
     }
-    let execution = execute(&worker.0, code, functions, stubs, dispatch);
+    let execution = execute(path, budget, code, functions, stubs, dispatch);
     tokio::select! {
         biased;
         () = cancel.cancelled() => Err(RunError::Cancelled),
@@ -179,6 +213,7 @@ where
 
 async fn execute<F>(
     path: &Path,
+    budget: Budget,
     code: String,
     functions: &[&str],
     stubs: String,
@@ -208,7 +243,7 @@ where
                 .max_turn_duration(TURN_BUDGET)
                 .max_memory(32 * 1024 * 1024)
                 .max_recursion_depth(96)
-                .max_suspensions(MAX_CALLS + 1),
+                .max_suspensions(budget.calls + 1),
         ),
         type_check: true,
         type_check_stubs: Some(stubs),
@@ -226,14 +261,14 @@ where
     let event = checkout
         .feed(code, inputs, Vec::new(), false, &mut quiet)
         .await;
-    let mut remaining_calls = MAX_CALLS;
+    let mut remaining_calls = budget.calls;
     let mut event = script_event(event, source_lines)?;
     loop {
         match event {
             TurnEvent::Complete(value) => {
-                let mut budget = MAX_RESULT_BYTES;
-                let selected = json_value(value.as_ref(), 0, &mut budget)?;
-                if selected.to_string().len() > MAX_RESULT_BYTES {
+                let mut remaining = budget.result_bytes;
+                let selected = json_value(value.as_ref(), 0, &mut remaining)?;
+                if selected.to_string().len() > budget.result_bytes {
                     return Err(RunError::ResultLimit);
                 }
                 return Ok(selected);
@@ -295,7 +330,7 @@ fn script_event(
             } else {
                 (
                     "type check failed",
-                    "match the declarations from describe and narrow JSON values before use",
+                    "match the function declarations and narrow JSON values before use",
                     line,
                 )
             }

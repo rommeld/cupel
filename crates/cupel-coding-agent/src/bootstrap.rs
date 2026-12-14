@@ -30,6 +30,7 @@ use crate::tools::{
     apply_patch::ApplyPatchTool,
     ask_user::{AskUserTool, QuestionReceiver},
     bash::BashTool,
+    explore::ExploreTool,
     grep::GrepTool,
     jobs::JobsTool,
     read::ReadTool,
@@ -282,13 +283,19 @@ pub(crate) fn workspace_tools(
     if let Some(undo) = undo {
         patch = patch.with_undo(Arc::clone(undo));
     }
-    vec![
-        Arc::new(reader.with_observations(Arc::clone(observations))),
+    let reader = Arc::new(reader.with_observations(Arc::clone(observations)));
+    let grep = Arc::new(GrepTool::new(cwd, backend).with_history_identity());
+    let mut tools: Vec<Arc<dyn AgentTool>> = vec![
+        Arc::<ReadTool>::clone(&reader),
         Arc::new(BashTool::new(cwd).with_jobs(Arc::clone(jobs))),
         Arc::new(patch),
-        Arc::new(GrepTool::new(cwd, backend).with_history_identity()),
+        Arc::<GrepTool>::clone(&grep),
         Arc::new(JobsTool::new(Arc::clone(jobs))),
-    ]
+    ];
+    if let Some(worker) = crate::mcp::worker::installed_path() {
+        tools.push(Arc::new(ExploreTool::new(cwd, reader, grep, worker)));
+    }
+    tools
 }
 
 /// Session policy for tool calls, credentials, undo, and request history.

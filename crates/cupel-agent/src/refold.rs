@@ -37,7 +37,8 @@ fn record_id(prefix: char, record: &impl serde::Serialize) -> Option<String> {
 }
 
 fn observation_id(result: &ToolResultMessage) -> Option<String> {
-    matches!(result.tool_name.as_str(), "read" | "grep").then(|| record_id('O', result))?
+    matches!(result.tool_name.as_str(), "read" | "grep" | "explore")
+        .then(|| record_id('O', result))?
 }
 
 fn note(kind: &str, text: String) -> AgentMessage {
@@ -114,6 +115,18 @@ fn preview<'a>(result: &'a ToolResultMessage, checkout: &str) -> Option<Preview<
                 return None;
             }
             (identity, "", text.text.as_str())
+        }
+        "explore" if details.get("checkout")?.as_str()? == checkout => {
+            details.get("searches")?.as_array()?;
+            for read in details.get("reads")?.as_array()? {
+                if read.get("checkout")?.as_str()? != checkout {
+                    return None;
+                }
+                read.get("path")?.as_str()?;
+                read.get("revision")?.as_str()?;
+                read.get("observation")?.as_str()?;
+            }
+            (details, "", text.text.as_str())
         }
         _ => return None,
     };
@@ -238,7 +251,6 @@ fn complete_batch<'a>(
     calls.is_empty().then_some((assistant, results))
 }
 
-/// Only successful read/grep-only batches are foldable and restorable by T ID.
 fn batch_id<'a>(messages: impl IntoIterator<Item = &'a Message>) -> Option<String> {
     let (assistant, results) = complete_batch(messages)?;
     let ids = results
@@ -259,10 +271,18 @@ fn batch_id<'a>(messages: impl IntoIterator<Item = &'a Message>) -> Option<Strin
     )
 }
 
-fn read_path(result: &ToolResultMessage) -> Option<(&Value, &str)> {
-    let details = result.details.as_ref()?;
-    (result.tool_name == "read" && !result.is_error)
-        .then_some((details.get("checkout")?, details.get("path")?.as_str()?))
+fn read_paths<'a>(
+    result: &'a ToolResultMessage,
+    checkout: &'a str,
+) -> impl Iterator<Item = &'a str> {
+    let reads = match (&result.details, result.tool_name.as_str()) {
+        (Some(details), "read") => std::slice::from_ref(details),
+        (Some(details), "explore") => details["reads"].as_array().map_or(&[][..], Vec::as_slice),
+        _ => &[],
+    };
+    reads.iter().filter_map(move |read| {
+        (!result.is_error && read["checkout"] == checkout).then(|| read["path"].as_str())?
+    })
 }
 
 pub(crate) struct Batch {
@@ -449,11 +469,10 @@ impl Prefix {
 pub(crate) fn eligible(messages: &[AgentMessage], end: usize, checkout: &str) -> Vec<Batch> {
     let mut latest = HashMap::new();
     for (index, message) in messages.iter().enumerate() {
-        if let Some(Message::ToolResult(result)) = as_llm(message)
-            && let Some((worktree, path)) = read_path(result)
-            && worktree.as_str() == Some(checkout)
-        {
-            latest.insert(path, index);
+        if let Some(Message::ToolResult(result)) = as_llm(message) {
+            for path in read_paths(result, checkout) {
+                latest.insert(path, index);
+            }
         }
     }
     let mut batches = Vec::new();
@@ -466,7 +485,7 @@ pub(crate) fn eligible(messages: &[AgentMessage], end: usize, checkout: &str) ->
                 return true;
             };
             preview(result, checkout).is_none()
-                || read_path(result).is_some_and(|(_, path)| latest.get(path) == Some(&index))
+                || read_paths(result, checkout).any(|path| latest.get(path) == Some(&index))
         }) {
             continue;
         }

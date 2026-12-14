@@ -300,6 +300,7 @@ mod tests {
         recorder: &mut SessionRecorder,
         cwd: &str,
         path: &str,
+        tool: &str,
     ) -> ToolResultContent {
         let model = agent.state().model;
         let reply = AssistantMessage {
@@ -328,18 +329,26 @@ mod tests {
             ),
         ] {
             let id = format!("{path}-{revision}");
+            let read =
+                json!({"checkout":cwd,"path":path,"revision":revision,"observation":revision});
+            let (args, details) = if tool == "explore" {
+                (
+                    json!({"code":format!("read({{'path':'{path}'}})")}),
+                    json!({"checkout":cwd,"reads":[read],"searches":[]}),
+                )
+            } else {
+                (json!({"path":path}), read)
+            };
             let assistant = AgentMessage::Llm(Message::Assistant(AssistantMessage {
-                content: vec![call(id.clone(), "read", json!({"path":path}))],
+                content: vec![call(id.clone(), tool, args)],
                 stop_reason: StopReason::ToolUse,
                 ..reply.clone()
             }));
             let result = AgentMessage::Llm(Message::ToolResult(ToolResultMessage {
                 tool_call_id: id,
-                tool_name: "read".into(),
+                tool_name: tool.into(),
                 content: vec![content],
-                details: Some(
-                    json!({"checkout":cwd,"path":path,"revision":revision,"observation":revision}),
-                ),
+                details: Some(details),
                 is_error: false,
                 timestamp: 0,
             }));
@@ -372,6 +381,7 @@ mod tests {
             &mut recorder,
             cwd.to_str().unwrap(),
             "covered-first",
+            "explore",
         );
         let saved = recorder.transcript().unwrap().to_path_buf();
         let (_, before_checkpoint) = session::load_transcript(&saved).unwrap();
@@ -389,7 +399,13 @@ mod tests {
             1,
             "resume must not repeat checkpoint work"
         );
-        seed_reads(&agent, &mut recorder, cwd.to_str().unwrap(), "new-second");
+        seed_reads(
+            &agent,
+            &mut recorder,
+            cwd.to_str().unwrap(),
+            "new-second",
+            "read",
+        );
         live.merge(&run(&mut agent, &mut recorder, "Continue.").await);
         let (_, history) = session::load_transcript(&saved).unwrap();
         drop(agent);
@@ -397,7 +413,13 @@ mod tests {
 
         let (mut agent, mut recorder) = build(&project, &provider, history).await;
         agent.set_model(model);
-        seed_reads(&agent, &mut recorder, cwd.to_str().unwrap(), "new-third");
+        seed_reads(
+            &agent,
+            &mut recorder,
+            cwd.to_str().unwrap(),
+            "new-third",
+            "read",
+        );
         live.merge(&run(&mut agent, &mut recorder, "Continue.").await);
         let summaries = std::mem::take(&mut *provider.summaries.lock().unwrap());
         let [first, second, rejected] = summaries.as_slice() else {

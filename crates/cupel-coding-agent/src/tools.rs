@@ -25,6 +25,7 @@ pub mod apply_patch;
 pub mod ask_user;
 pub mod bash;
 pub(crate) mod bash_spill;
+pub(crate) mod explore;
 pub mod file_queue;
 pub mod grep;
 pub mod grep_rank;
