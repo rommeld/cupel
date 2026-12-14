@@ -7,7 +7,7 @@ publish = false
 
 [dependencies]
 anyhow = "1"
-ra-ap-rustc_lexer = "0.186.0"
+ra-ap-rustc_lexer = "0.189.0"
 
 [dev-dependencies]
 tempfile = "3"
