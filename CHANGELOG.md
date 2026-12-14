@@ -2,12 +2,74 @@
 
 Notable user-facing changes by release.
 
-## [Unreleased]
+## [v0.59.0] - 2026-12-14
 
 - Use `/plugin` to [subscribe to MCP events](https://cupel.si/documentation/plugins.html#mcp-event-notifications). Choose notifications or automatic turns while Cupel is open. A separate worker can receive signed webhooks and summarize events with the terminal closed.
+
+- Link the MCP Events guide and announce subscriptions in the changelog
+- Resume stdio polling after disconnects and accept events without replay cursors
+- Merge branch 'main'
+- Bump grep-searcher from 0.1.17 to 0.1.18
+- Bump ra-ap-rustc_lexer from 0.186.0 to 0.189.0
+- Bump jsonschema from 0.64.1 to 0.65.0
+- Bump agent-client-protocol from 5.6.1 to 5.8.0
+- Bump aws-config from 1.13.4 to 1.14.0
+- Bump taiki-e/install-action from 2.90.16 to 2.90.19
+- Keep unsummarized history and prioritize large saved turns during compaction
+- Keep MCP review and turn fields private and box the TUI review result
+- Fix webhook recovery and schedule event turns fairly with session hooks
+- Add MCP push streams, approved event turns and signed webhook delivery
+- Fix MCP poll retry and saved subscription review
+- Fix MCP event delivery and subscription review (DEN-30, DEN-31, DEN-32)
+- Add opt-in MCP event discovery and local polling
+- Fix MCP event delivery and subscription review (DEN-30, DEN-31, DEN-32)
+- Keep README and CONTRIBUTING as the only project guides
+- Keep README and CONTRIBUTING as the only project guides
+- Add opt-in MCP event discovery and local polling
+- Make the README the single user guide
+- Make MCP Python arguments positional-only (DEN-55)
+- Address MCP code-mode review findings
+- Improve MCP code-mode discovery, diagnostics, and verification
+- Honor scoped MCP read approvals in Python (DEN-58)
+- Reject unresolved parent traversal in patches (DEN-61)
+- Fix patch matching, mutation locks, and Bash truncation
+- Use create_dir_all for MCP test fixtures
+- Group remembered write approvals by target (DEN-42)
+- Size broker pages using the actual cursor (DEN-41)
+- Paginate MCP broker catalogs within the reply limit (DEN-41)
+- Fall back to legacy MCP discovery on method not found (DEN-40)
+- Recheck MCP broker policy at request admission (DEN-39)
+- Allow hosted MCP reads for the current session (DEN-56)
+- Verify each Apple architecture separately (DEN-38)
+- Retire legacy required check aliases (DEN-48)
+- Consolidate CI checks and release packaging (DEN-38, DEN-43 through DEN-48)
+
+## [v0.58.1] - 2026-12-11
+
 - Use `/model gpt-6.3-astra-persistent` for Persistent reasoning with an OpenAI API key or `/model codex/gpt-6.3-astra-persistent` for experimental support with a Codex subscription.
+
+- Add experimental Persistent mode for GPT-6.3 Astra on Codex
+- Fix ReFold checkpoint resume and accounting (DEN-37)
+- Add opt-in Persistent mode for GPT-6.3 Astra
+
+## [v0.58.0] - 2026-12-11
+
 - Use `/model` to select GPT-6.3 Astra as `gpt-6.3-astra` with an OpenAI API key or `codex/gpt-6.3-astra` with a Codex subscription that has access. Provider defaults are unchanged.
 - Update OpenRouter price estimates for `deepseek/deepseek-v4-pro-0813` and `tencent/hy4`.
+
+- Add GPT-6.3 Astra to OpenAI and Codex
+- Implement reversible context folding (DEN-37)
+- Run CI on pushes to main
+- Update rustls to 0.23.48
+- Document hybrid TLS negotiation on public routes
+- Remove redundant Bedrock comments
+- Require HTTPS for remote provider inference
+- Keep release metadata on tags and run CI for every PR
+- Avoid release builds for verified bot syncs
+- Run Clippy before tests on each CI runner
+- Restore the required PR audit check name
+- Gate CI on dependency security checks
+- Show API key hints for failed model calls
 
 ## [v0.57.0] - 2026-12-11
 
