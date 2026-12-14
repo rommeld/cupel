@@ -9,12 +9,13 @@
 use std::sync::Arc;
 
 use futures_util::StreamExt as _;
-use serde_json::Value;
+use futures_util::future::{Either, join_all, ready};
 use tokio_util::sync::CancellationToken;
 
 use cupel_core::{
     error::{InferenceError, MessageStreamError},
     provider::Registry,
+    providers::error_message,
     types::{
         AssistantContent, AssistantMessage, AssistantMessageEvent, Context, ErrorKind, Message,
         StopReason, StreamOptions, ToolCall, ToolResultMessage, now_ms,
@@ -26,7 +27,7 @@ use crate::refold;
 use crate::request::{self, RequestBudget};
 use crate::types::{
     AgentContext, AgentEvent, AgentHooks, AgentLoopConfig, AgentMessage, AgentTool,
-    AgentToolResult, CompactionReason, ToolExecutionMode, ToolUpdateFn,
+    AgentToolResult, CompactionReason, ToolError, ToolExecutionMode, ToolUpdateFn,
 };
 
 /// Consumer handle for a run's events. `AgentEnd` is the final event.
@@ -89,14 +90,11 @@ pub async fn agent_loop(
             *message = AgentMessage::metadata(std::mem::take(kind), payload.take(), *timestamp);
         }
     }
-    let mut new_messages: Vec<AgentMessage> = prompts.clone();
-    context.messages.extend(prompts.iter().cloned());
+    let mut new_messages = Vec::new();
     hooks.on_user_messages(&prompts).await;
 
-    for prompt in &prompts {
-        sink.emit(AgentEvent::MessageEnd {
-            message: prompt.clone(),
-        });
+    for prompt in prompts {
+        record_message(&mut context, &mut new_messages, &sink, prompt);
     }
 
     run_loop(
@@ -164,20 +162,15 @@ async fn run_loop(
     // Outer loop, restarts when follow up messages arrive after the agent
     // would otherwise stop.
     loop {
-        let mut has_more_tool_calls = true;
-
         // Inner loop, one iteration = one "turn" (assistant response plus
         // its tool executions).
-        while has_more_tool_calls || !pending_messages.is_empty() {
-            // TODO, Cost reducition due to `.clone()`
+        loop {
             // Inject queued messages before the next assistant response.
             if !pending_messages.is_empty() {
                 hooks.on_user_messages(&pending_messages).await;
             }
             for message in pending_messages.drain(..) {
-                context.messages.push(message.clone());
-                new_messages.push(message.clone());
-                sink.emit(AgentEvent::MessageEnd { message });
+                record_message(&mut context, new_messages, sink, message);
             }
 
             let request_messages = hooks.request_messages().await;
@@ -205,12 +198,11 @@ async fn run_loop(
             // still stops everything) but can also be cancelled alone. Steering does
             // that, and the run goes on.
             let turn = cancel.child_token();
-            let (message, dispatched_tokens) = match request {
+            let (response, dispatched_tokens) = match request {
                 Ok(request) => {
                     let tokens = request::estimate(&request);
                     (
                         stream_assistant_response(
-                            &mut context,
                             &scopes,
                             request,
                             &turn,
@@ -220,45 +212,65 @@ async fn run_loop(
                         Some(tokens),
                     )
                 }
-                Err(error) => {
-                    let message = error_assistant_message(&config, &error);
-                    emit_final_message(&mut context, sink, message.clone(), false);
-                    (message, None)
-                }
+                Err(error) => (Err(error), None),
             };
-            new_messages.push(AgentMessage::Llm(Message::Assistant(message.clone())));
+            let mut message = response.unwrap_or_else(|error| error_message(&config.model, &error));
+            if turn.is_cancelled() && message.stop_reason != StopReason::Aborted {
+                message.stop_reason = StopReason::Aborted;
+                message.error_kind = Some(ErrorKind::Aborted);
+                message.error_message = Some(InferenceError::Aborted.to_string());
+            }
+            let reply = AgentMessage::Llm(Message::Assistant(message.clone()));
+            record_message(&mut context, new_messages, sink, reply.clone());
+            let failed = matches!(message.stop_reason, StopReason::Error | StopReason::Aborted);
+            let batch = if failed {
+                ExecutedToolCallBatch::default()
+            } else {
+                execute_tool_calls(
+                    &context,
+                    &message,
+                    config.tool_execution,
+                    hooks.as_ref(),
+                    &cancel,
+                    sink,
+                )
+                .await
+            };
+            for result in &batch.messages {
+                record_message(
+                    &mut context,
+                    new_messages,
+                    sink,
+                    AgentMessage::Llm(Message::ToolResult(result.clone())),
+                );
+            }
+            sink.emit(AgentEvent::TurnEnd {
+                message: Box::new(reply),
+                tool_results: batch.messages.clone(),
+            });
+
+            if cancel.is_cancelled() {
+                return;
+            }
 
             // Steering cut this reply short. The partial reply stays in the transcript
             // but never goes over the wire again (aborted turns are skipped when
             // messages are converted for the provider). Its tool calls were never
             // executed. The next request carries the steering messages instead.
-            if message.stop_reason == StopReason::Aborted
-                && turn.is_cancelled()
-                && !cancel.is_cancelled()
-            {
+            if message.stop_reason == StopReason::Aborted && turn.is_cancelled() {
                 tracing::info!("reply interrupted by steering");
-                sink.emit(AgentEvent::TurnEnd {
-                    message: Box::new(AgentMessage::Llm(Message::Assistant(message.clone()))),
-                    tool_results: Vec::new(),
-                });
                 pending_messages = hooks.steering_messages().await;
                 // Request again even if the user took the message back in the
                 // meantime, the interrupted reply still needs an answer.
-                has_more_tool_calls = true;
                 continue;
             }
 
-            if matches!(message.stop_reason, StopReason::Error | StopReason::Aborted) {
+            if failed {
                 tracing::warn!(
                     stop_reason = ?message.stop_reason,
                     error = message.error_message.as_deref().unwrap_or(""),
                     "turn failed"
                 );
-                sink.emit(AgentEvent::TurnEnd {
-                    message: Box::new(AgentMessage::Llm(Message::Assistant(message.clone()))),
-                    tool_results: Vec::new(),
-                });
-
                 // The pre turn estimate is a heuristic, when it undershoots,
                 // the provider rejects the request as too large. That error
                 // is checked before transient retry. The waiting and resending the same oversized
@@ -273,7 +285,6 @@ async fn run_loop(
                     {
                         overflow_retry = true;
                         recovery_limit = Some(tokens);
-                        has_more_tool_calls = true;
                         continue;
                     }
                     return;
@@ -300,7 +311,6 @@ async fn run_loop(
                         "thinking blocks bound to an edited history; retrying without them"
                     );
                     thinking_stripped = true;
-                    has_more_tool_calls = true;
                     continue;
                 }
 
@@ -337,11 +347,6 @@ async fn run_loop(
                             core::time::Duration::from_millis(delay_ms),
                         ) => {}
                     }
-                    // Re enter the turn loop, the context still ends with the
-                    // user/tool result message that triggered this request.
-                    // Forcing the flag keeps the `while` condition true even
-                    // when this turn was entered via a steering message.
-                    has_more_tool_calls = true;
                     continue;
                 }
                 return;
@@ -360,48 +365,17 @@ async fn run_loop(
             thinking_stripped = false;
             turns_since_rebuild += 1;
 
-            let tool_calls: Vec<ToolCall> = message
-                .content
-                .iter()
-                .filter_map(|block| match block {
-                    AssistantContent::ToolCall(tc) => Some(tc.clone()),
-                    _ => None,
-                })
-                .collect();
-
-            let mut tool_results: Vec<ToolResultMessage> = Vec::new();
-            has_more_tool_calls = false;
-            if !tool_calls.is_empty() {
-                let batch = execute_tool_calls(
-                    &context, &message, tool_calls, &config, &hooks, &cancel, sink,
-                )
-                .await;
-                has_more_tool_calls = !batch.terminate;
-                for result in batch.messages {
-                    let message = AgentMessage::Llm(Message::ToolResult(result.clone()));
-                    context.messages.push(message.clone());
-                    new_messages.push(message.clone());
-                    sink.emit(AgentEvent::MessageEnd { message });
-                    tool_results.push(result);
-                }
-            }
-
-            sink.emit(AgentEvent::TurnEnd {
-                message: Box::new(AgentMessage::Llm(Message::Assistant(message.clone()))),
-                tool_results: tool_results.clone(),
-            });
-
-            // A cancelled tool has finished cleaning up its child processes.
-            // Do not start another model request even if it asked for more tools.
-            if cancel.is_cancelled() {
-                return;
-            }
-
-            if hooks.should_stop_after_turn(&message, &tool_results).await {
+            if hooks
+                .should_stop_after_turn(&message, &batch.messages)
+                .await
+            {
                 break;
             }
 
             pending_messages = hooks.steering_messages().await;
+            if !batch.continue_turns && pending_messages.is_empty() {
+                break;
+            }
         }
 
         // The agent would stop here, follow up messages restart it.
@@ -708,17 +682,12 @@ fn strip_thinking_blocks(context: &mut AgentContext) -> bool {
         })
 }
 
-/// Stream one assistant response from the validated request.
-///
-/// Failures never propagate as `Err`, they come back as an
-/// [`AssistantMessage`] with `stop_reason` set to `Error` or `Aborted`.
 async fn stream_assistant_response(
-    context: &mut AgentContext,
     scope: &RequestScope<'_>,
     llm_context: Context,
     cancel: &CancellationToken,
     output_room: Option<u64>,
-) -> AssistantMessage {
+) -> Result<AssistantMessage, InferenceError> {
     let RequestScope {
         config,
         hooks,
@@ -729,19 +698,13 @@ async fn stream_assistant_response(
 
     // A checkpoint may have changed the session's inference allowance.
     if let Some(problem) = hooks.model_request_problem().await {
-        let message = error_assistant_message(config, &InferenceError::Config(problem));
-        emit_final_message(context, sink, message.clone(), false);
-        return message;
+        return Err(InferenceError::Config(problem));
     }
 
     // Resolve the API key fresh for every call (expiring OAuth tokens).
     let api_key = tokio::select! {
         biased;
-        () = cancel.cancelled() => {
-            let message = error_assistant_message(config, &InferenceError::Aborted);
-            emit_final_message(context, sink, message.clone(), false);
-            return message;
-        }
+        () = cancel.cancelled() => return Err(InferenceError::Aborted),
         key = hooks.api_key(config.model.provider.as_str()) => key.or_else(|| config.api_key.clone()),
     };
 
@@ -758,125 +721,61 @@ async fn stream_assistant_response(
         }),
         context_output_limit: output_room,
         api_key,
-        signal: Some(cancel.clone()),
+        signal: Some(cancel.child_token()),
         session_id: config.session_id.clone(),
         reasoning: config.thinking_level,
         ..StreamOptions::default()
     };
 
-    let stream = match registry.stream(&config.model, llm_context, options) {
-        Ok(stream) => stream,
-        Err(err) => {
-            // No provider registered for this API. Synthesize the error
-            // message the provider would have produced.
-            let message = error_assistant_message(config, &err);
-            emit_final_message(context, sink, message.clone(), false);
-            return message;
-        }
-    };
-
-    let mut stream = stream;
-    let mut started = false;
-    let mut final_message: Option<AssistantMessage> = None;
+    let mut stream = registry.stream(&config.model, llm_context, options)?;
     // One wait for the whole reply. pin! fixes the future in place, so each pass of
     // the loop below polls the same wait through `&mut` instead of starting a new one.
     let mut steering = core::pin::pin!(hooks.steering_arrived());
+    let mut cancellation_deadline = core::pin::pin!(async {
+        cancel.cancelled().await;
+        tokio::time::sleep(core::time::Duration::from_secs(1)).await;
+    });
 
-    loop {
+    let message = loop {
         tokio::select! {
+            biased;
+            () = &mut cancellation_deadline => return Err(InferenceError::Aborted),
+            () = &mut steering, if !cancel.is_cancelled() => cancel.cancel(),
             event = stream.next() => {
-                let Some(event) = event else { break };
-                match event {
-                    AssistantMessageEvent::Start => {
-                        started = true;
-                    }
-                    AssistantMessageEvent::Done { message, .. } => {
-                        final_message = Some(message);
-                        break;
-                    }
-                    AssistantMessageEvent::Error { error, .. } => {
-                        final_message = Some(error);
-                        break;
-                    }
-                    other => {
-                         sink.emit(AgentEvent::MessageUpdate { event: other });
-                    }
+                match event.ok_or(MessageStreamError::ClosedBeforeTerminalEvent)? {
+                    AssistantMessageEvent::Start => {}
+                    AssistantMessageEvent::Done { message, .. }
+                    | AssistantMessageEvent::Error { error: message, .. } => break message,
+                    other if !cancel.is_cancelled() => sink.emit(AgentEvent::MessageUpdate { event: other }),
+                    _ => {}
                 }
             }
-            // Cancel only this reply. The provider sees its signal fire and ends the
-            // stream with an aborted message, which the arm above receives like any
-            // other ending. The `if` switches this arm off once the token is
-            // cancelled, a finished future must not be polled again.
-            () = &mut steering, if !cancel.is_cancelled() => cancel.cancel(),
         }
-    }
-
-    let message = final_message.unwrap_or_else(|| {
-        // Channel closed without a terminal event, a provider bug, but the
-        // loop must still terminate cleanly.
-        error_assistant_message(
-            config,
-            &InferenceError::Stream(MessageStreamError::ClosedBeforeTerminalEvent),
-        )
-    });
+    };
     hooks.observe_usage(Some(&message.usage)).await;
-    emit_final_message(context, sink, message.clone(), started);
-    message
+    Ok(message)
 }
 
-/// An empty assistant message shell used for `MessageStart` announcements.
-fn error_shell(config: &AgentLoopConfig) -> AssistantMessage {
-    AssistantMessage {
-        content: Vec::new(),
-        api: config.model.api.clone(),
-        provider: config.model.provider.clone(),
-        model: config.model.id.clone(),
-        response_model: None,
-        response_id: None,
-        replay_items: None,
-        usage: cupel_core::types::Usage::default(),
-        stop_reason: StopReason::Stop,
-        error_message: None,
-        error_kind: None,
-        timestamp: now_ms(),
-    }
-}
-
-fn error_assistant_message(config: &AgentLoopConfig, error: &InferenceError) -> AssistantMessage {
-    let kind = error.kind();
-    AssistantMessage {
-        stop_reason: if kind == ErrorKind::Aborted {
-            StopReason::Aborted
-        } else {
-            StopReason::Error
-        },
-        error_message: Some(error.to_string()),
-        error_kind: Some(kind),
-        ..error_shell(config)
-    }
-}
-
-fn emit_final_message(
+fn record_message(
     context: &mut AgentContext,
+    new_messages: &mut Vec<AgentMessage>,
     sink: &AgentEventSink,
-    message: AssistantMessage,
-    _already_started: bool,
+    message: AgentMessage,
 ) {
-    context
-        .messages
-        .push(AgentMessage::Llm(Message::Assistant(message.clone())));
-    sink.emit(AgentEvent::MessageEnd {
-        message: AgentMessage::Llm(Message::Assistant(message)),
-    });
+    context.messages.push(message.clone());
+    new_messages.push(message.clone());
+    sink.emit(AgentEvent::MessageEnd { message });
 }
 
+#[derive(Default)]
 struct ExecutedToolCallBatch {
     messages: Vec<ToolResultMessage>,
-    terminate: bool,
+    continue_turns: bool,
 }
 
 struct FinalizedToolCall {
-    tool_call: ToolCall,
+    tool_call_id: String,
+    tool_name: String,
     result: AgentToolResult,
     is_error: bool,
 }
@@ -884,245 +783,94 @@ struct FinalizedToolCall {
 async fn execute_tool_calls(
     context: &AgentContext,
     assistant: &AssistantMessage,
-    tool_calls: Vec<ToolCall>,
-    config: &AgentLoopConfig,
-    hooks: &Arc<dyn AgentHooks>,
+    mode: ToolExecutionMode,
+    hooks: &dyn AgentHooks,
     cancel: &CancellationToken,
     sink: &AgentEventSink,
 ) -> ExecutedToolCallBatch {
+    let calls: Vec<_> = assistant
+        .content
+        .iter()
+        .filter_map(|block| {
+            let AssistantContent::ToolCall(call) = block else {
+                return None;
+            };
+            let tool = context.tools.iter().find(|tool| tool.name() == call.name);
+            Some((call, tool.map(Arc::as_ref)))
+        })
+        .collect();
     // One sequential only tool in the batch forces sequential execution for
     // the whole batch (a mutating tool next to a read only one, say).
-    let has_sequential_tool = tool_calls.iter().any(|tc| {
-        context
-            .tools
-            .iter()
-            .find(|t| t.name() == tc.name)
-            .is_some_and(|t| t.execution_mode() == Some(ToolExecutionMode::Sequential))
-    });
-
-    if config.tool_execution == ToolExecutionMode::Sequential || has_sequential_tool {
-        execute_tool_calls_sequential(context, assistant, tool_calls, hooks, cancel, sink).await
-    } else {
-        execute_tool_calls_parallel(context, assistant, tool_calls, hooks, cancel, sink).await
-    }
-}
-
-async fn execute_tool_calls_sequential(
-    context: &AgentContext,
-    assistant: &AssistantMessage,
-    tool_calls: Vec<ToolCall>,
-    hooks: &Arc<dyn AgentHooks>,
-    cancel: &CancellationToken,
-    sink: &AgentEventSink,
-) -> ExecutedToolCallBatch {
-    let mut finalized_calls: Vec<FinalizedToolCall> = Vec::new();
-    let mut messages: Vec<ToolResultMessage> = Vec::new();
-
-    for tool_call in tool_calls {
-        let finalized = match prepare_tool_call(context, assistant, &tool_call, hooks, cancel).await
-        {
-            Preparation::Immediate { result, is_error } => FinalizedToolCall {
-                tool_call,
-                result,
-                is_error,
-            },
-            Preparation::Ready { tool, args } => {
-                let executed = execute_prepared(&tool, &tool_call, args, cancel, sink).await;
-                finalize_executed(tool_call, executed)
-            }
-        };
-
-        sink.emit(AgentEvent::ToolExecutionEnd {
-            tool_call_id: finalized.tool_call.id.clone(),
-            tool_name: finalized.tool_call.name.clone(),
-            result: finalized.result.clone(),
-            is_error: finalized.is_error,
+    let sequential = mode == ToolExecutionMode::Sequential
+        || calls.iter().any(|(_, tool)| {
+            tool.is_some_and(|t| t.execution_mode() == Some(ToolExecutionMode::Sequential))
         });
-        let message = tool_result_message(&finalized);
-        messages.push(message);
-        finalized_calls.push(finalized);
-
-        if cancel.is_cancelled() {
-            break;
+    let mut finalized = Vec::new();
+    let mut pending = Vec::new();
+    for (call, tool) in calls {
+        let work = match prepare_tool_call(tool, assistant, call, hooks, cancel).await {
+            Ok(tool) => Either::Left(execute_prepared(tool, call, cancel, sink)),
+            Err(error) => Either::Right(ready(finalize(call, Err(error), sink))),
+        };
+        if sequential {
+            finalized.push(work.await);
+        } else {
+            pending.push(work);
         }
     }
+    let finalized = if sequential {
+        finalized
+    } else {
+        join_all(pending).await
+    };
 
     ExecutedToolCallBatch {
-        terminate: should_terminate(&finalized_calls),
-        messages,
+        continue_turns: finalized.iter().any(|call| !call.result.terminate),
+        messages: finalized.into_iter().map(tool_result_message).collect(),
     }
 }
 
-async fn execute_tool_calls_parallel(
-    context: &AgentContext,
-    assistant: &AssistantMessage,
-    tool_calls: Vec<ToolCall>,
-    hooks: &Arc<dyn AgentHooks>,
-    cancel: &CancellationToken,
-    sink: &AgentEventSink,
-) -> ExecutedToolCallBatch {
-    // Phase 1, prepare sequentially (start events + before hooks run in
-    // assistant source order, so permission prompts appear predictably).
-    // Preparation results are either finished outcomes or ready to run work.
-    enum Entry {
-        Finalized(FinalizedToolCall),
-        Ready {
-            tool: Arc<dyn AgentTool>,
-            tool_call: ToolCall,
-            args: Value,
-        },
-    }
-    let mut entries: Vec<Entry> = Vec::new();
-
-    for tool_call in tool_calls {
-        match prepare_tool_call(context, assistant, &tool_call, hooks, cancel).await {
-            Preparation::Immediate { result, is_error } => {
-                // Preparation failures resolve immediately. Emit their end
-                // event right now, in order.
-                sink.emit(AgentEvent::ToolExecutionEnd {
-                    tool_call_id: tool_call.id.clone(),
-                    tool_name: tool_call.name.clone(),
-                    result: result.clone(),
-                    is_error,
-                });
-                entries.push(Entry::Finalized(FinalizedToolCall {
-                    tool_call,
-                    result,
-                    is_error,
-                }));
-            }
-            Preparation::Ready { tool, args } => entries.push(Entry::Ready {
-                tool,
-                tool_call,
-                args,
-            }),
-        }
-        if cancel.is_cancelled() {
-            break;
-        }
-    }
-
-    // Phase 2, run the ready entries concurrently. `ToolExecutionEnd` fires
-    // in completion order (that's the point of parallel mode)...
-    let mut ordered: Vec<Option<FinalizedToolCall>> = Vec::new();
-    let mut running = futures_util::stream::FuturesUnordered::new();
-
-    for entry in entries {
-        match entry {
-            Entry::Finalized(finalized) => ordered.push(Some(finalized)),
-            Entry::Ready {
-                tool,
-                tool_call,
-                args,
-            } => {
-                let slot = ordered.len();
-                ordered.push(None);
-                let cancel = cancel.clone();
-                let sink = sink.clone();
-                running.push(async move {
-                    let executed = execute_prepared(&tool, &tool_call, args, &cancel, &sink).await;
-                    let finalized = finalize_executed(tool_call, executed);
-                    sink.emit(AgentEvent::ToolExecutionEnd {
-                        tool_call_id: finalized.tool_call.id.clone(),
-                        tool_name: finalized.tool_call.name.clone(),
-                        result: finalized.result.clone(),
-                        is_error: finalized.is_error,
-                    });
-                    (slot, finalized)
-                });
-            }
-        }
-    }
-    while let Some((slot, finalized)) = running.next().await {
-        ordered[slot] = Some(finalized);
-    }
-
-    // ...but tool result messages are emitted in assistant source order, so
-    // the transcript stays aligned with the tool_use blocks.
-    let finalized_calls: Vec<FinalizedToolCall> = ordered.into_iter().flatten().collect();
-    let mut messages: Vec<ToolResultMessage> = Vec::new();
-    for finalized in &finalized_calls {
-        let message = tool_result_message(finalized);
-        messages.push(message);
-    }
-
-    ExecutedToolCallBatch {
-        terminate: should_terminate(&finalized_calls),
-        messages,
-    }
-}
-
-/// Outcome of the preflight phase for one tool call.
-enum Preparation {
-    Immediate {
-        result: AgentToolResult,
-        is_error: bool,
-    },
-    Ready {
-        tool: Arc<dyn AgentTool>,
-        args: Value,
-    },
-}
-
-async fn prepare_tool_call(
-    context: &AgentContext,
+async fn prepare_tool_call<'a>(
+    tool: Option<&'a dyn AgentTool>,
     assistant: &AssistantMessage,
     tool_call: &ToolCall,
-    hooks: &Arc<dyn AgentHooks>,
+    hooks: &dyn AgentHooks,
     cancel: &CancellationToken,
-) -> Preparation {
-    let error = |text: String| Preparation::Immediate {
-        result: AgentToolResult::failure(text, None),
-        is_error: true,
-    };
-
-    let Some(tool) = context
-        .tools
-        .iter()
-        .find(|t| t.name() == tool_call.name)
-        .cloned()
-    else {
-        return error(format!("Tool {} not found", tool_call.name));
-    };
+) -> Result<&'a dyn AgentTool, ToolError> {
+    if cancel.is_cancelled() {
+        return Err("Operation aborted".into());
+    }
+    let tool = tool.ok_or_else(|| format!("Tool {} not found", tool_call.name))?;
 
     // Arguments must at least be a JSON object, field level validation is
     // the tool's own serde deserialization.
     if !tool_call.arguments.is_object() {
-        return error(format!(
-            "Tool {} arguments must be a JSON object",
-            tool_call.name
-        ));
+        return Err(format!("Tool {} arguments must be a JSON object", tool_call.name).into());
     }
 
-    if let Some(before) = hooks.before_tool_call(assistant, tool_call).await {
-        if cancel.is_cancelled() {
-            return error("Operation aborted".to_string());
-        }
-        if before.block {
-            return error(
-                before
-                    .reason
-                    .unwrap_or_else(|| "Tool execution was blocked".to_string()),
-            );
-        }
+    let before = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err("Operation aborted".into()),
+        before = hooks.before_tool_call(assistant, tool_call) => before,
+    };
+    if let Some(blocked) = before.filter(|before| before.block) {
+        return Err(blocked
+            .reason
+            .unwrap_or_else(|| "Tool execution was blocked".into())
+            .into());
     }
-    if cancel.is_cancelled() {
-        return error("Operation aborted".to_string());
-    }
-
-    Preparation::Ready {
-        tool,
-        args: tool_call.arguments.clone(),
-    }
+    Ok(tool)
 }
 
 async fn execute_prepared(
-    tool: &Arc<dyn AgentTool>,
+    tool: &dyn AgentTool,
     tool_call: &ToolCall,
-    args: Value,
     cancel: &CancellationToken,
     sink: &AgentEventSink,
-) -> (AgentToolResult, bool) {
+) -> FinalizedToolCall {
+    if cancel.is_cancelled() {
+        return finalize(tool_call, Err("Operation aborted".into()), sink);
+    }
     sink.emit(AgentEvent::ToolExecutionStart {
         tool_call_id: tool_call.id.clone(),
         tool_name: tool_call.name.clone(),
@@ -1140,53 +888,52 @@ async fn execute_prepared(
         })
     };
 
-    if cancel.is_cancelled() {
-        return (
-            AgentToolResult::failure("Operation aborted".into(), None),
-            true,
-        );
-    }
-
     let started = std::time::Instant::now();
     tracing::debug!(tool = %tool_call.name, tool_call_id = %tool_call.id, "tool execution start");
-    let (result, is_error) = match tool
-        .execute(&tool_call.id, args, cancel.clone(), Some(on_update))
-        .await
-    {
-        Ok(result) => (result, false),
-        Err(err) => (AgentToolResult::from_tool_error(err), true),
-    };
+    let result = tool
+        .execute(
+            &tool_call.id,
+            tool_call.arguments.clone(),
+            cancel.clone(),
+            Some(on_update),
+        )
+        .await;
     tracing::info!(
         tool = %tool_call.name,
         duration_ms = started.elapsed().as_millis() as u64,
-        is_error,
+        is_error = result.is_err(),
         "tool executed"
     );
-    (result, is_error)
+    finalize(tool_call, result, sink)
 }
 
-fn finalize_executed(
-    tool_call: ToolCall,
-    (result, is_error): (AgentToolResult, bool),
+fn finalize(
+    tool_call: &ToolCall,
+    outcome: Result<AgentToolResult, ToolError>,
+    sink: &AgentEventSink,
 ) -> FinalizedToolCall {
+    let is_error = outcome.is_err();
+    let result = outcome.unwrap_or_else(AgentToolResult::from_tool_error);
+    sink.emit(AgentEvent::ToolExecutionEnd {
+        tool_call_id: tool_call.id.clone(),
+        tool_name: tool_call.name.clone(),
+        result: result.clone(),
+        is_error,
+    });
     FinalizedToolCall {
-        tool_call,
+        tool_call_id: tool_call.id.clone(),
+        tool_name: tool_call.name.clone(),
         result,
         is_error,
     }
 }
 
-/// Early termination requires every tool in the batch to ask for it.
-fn should_terminate(finalized: &[FinalizedToolCall]) -> bool {
-    !finalized.is_empty() && finalized.iter().all(|f| f.result.terminate)
-}
-
-fn tool_result_message(finalized: &FinalizedToolCall) -> ToolResultMessage {
+fn tool_result_message(finalized: FinalizedToolCall) -> ToolResultMessage {
     ToolResultMessage {
-        tool_call_id: finalized.tool_call.id.clone(),
-        tool_name: finalized.tool_call.name.clone(),
-        content: finalized.result.content.clone(),
-        details: finalized.result.details.clone(),
+        tool_call_id: finalized.tool_call_id,
+        tool_name: finalized.tool_name,
+        content: finalized.result.content,
+        details: finalized.result.details,
         is_error: finalized.is_error,
         timestamp: now_ms(),
     }

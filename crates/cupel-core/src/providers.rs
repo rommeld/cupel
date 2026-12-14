@@ -251,7 +251,7 @@ pub(crate) fn new_output_message(model: &Model) -> AssistantMessage {
 /// Build the minimal error message emitted when a provider task fails before
 /// (or instead of) producing a terminal event.
 #[must_use]
-pub(crate) fn error_message(model: &Model, error: &InferenceError) -> AssistantMessage {
+pub fn error_message(model: &Model, error: &InferenceError) -> AssistantMessage {
     let kind = error.kind();
     AssistantMessage {
         stop_reason: if kind == ErrorKind::Aborted {

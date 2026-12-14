@@ -575,10 +575,8 @@ async fn forward_events(
                     state.pending_tool_calls.remove(tool_call_id);
                 }
                 AgentEvent::TurnEnd { message, .. } => {
-                    if let AgentMessage::Llm(Message::Assistant(assistant)) = message.as_ref()
-                        && let Some(error) = &assistant.error_message
-                    {
-                        state.error_message = Some(error.clone());
+                    if let AgentMessage::Llm(Message::Assistant(assistant)) = message.as_ref() {
+                        state.error_message.clone_from(&assistant.error_message);
                     }
                 }
                 _ => {}

@@ -18,7 +18,7 @@ mod tests {
         Api, AssistantContent, AssistantMessage, Context, Message, Model, StopReason,
         StreamOptions, TextContent, ToolCall, ToolResultContent, Usage,
     };
-    use cupel_tui::app::{App, Status};
+    use cupel_tui::app::{App, Delivery, Status};
     use serde_json::{Value, json};
 
     // Separate processes measure real BashTool overlap, independently of UI events.
@@ -45,6 +45,7 @@ finally:
 
     struct Script {
         requests: Mutex<Vec<Value>>,
+        finish_after_steering: Option<tokio::sync::Notify>,
     }
 
     impl Provider for Script {
@@ -121,7 +122,7 @@ finally:
                     StopReason::Stop,
                 )
             };
-            let message = AssistantMessage {
+            let mut message = AssistantMessage {
                 content,
                 api: model.api.clone(),
                 provider: model.provider.clone(),
@@ -137,7 +138,18 @@ finally:
             };
             let (stream, sink) = assistant_message_channel();
             assert!(sink.start());
-            assert!(sink.done(stop_reason, message));
+            if turn == 0
+                && let Some(ready) = &self.finish_after_steering
+            {
+                ready.notify_one();
+                tokio::spawn(async move {
+                    signal.unwrap().cancelled().await;
+                    message.usage.output = 17;
+                    let _ = sink.done(stop_reason, message);
+                });
+            } else {
+                assert!(sink.done(stop_reason, message));
+            }
             stream
         }
     }
@@ -258,6 +270,7 @@ finally:
         std::fs::write(root.join("project/overlap.py"), OVERLAP).unwrap();
         let script = Arc::new(Script {
             requests: Mutex::new(Vec::new()),
+            finish_after_steering: None,
         });
         let mut registry = Registry::new();
         registry.register(Arc::clone(&script) as Arc<dyn Provider>);
@@ -405,6 +418,68 @@ finally:
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[tokio::test]
+    async fn steering_prevents_late_model_completion_from_running_tools() {
+        let root = OwnedRoot::new();
+        let cwd = root.0.join("project");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(cwd.join("overlap.py"), OVERLAP).unwrap();
+        let script = Arc::new(Script {
+            requests: Mutex::new(Vec::new()),
+            finish_after_steering: Some(tokio::sync::Notify::new()),
+        });
+        let mut registry = Registry::new();
+        registry.register(Arc::clone(&script) as Arc<dyn Provider>);
+        let mut app = app(&root.0, Arc::new(registry), false, Vec::new());
+        app.recorder.before_prompt("run both").await;
+        app.start_run("run both");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            script
+                .finish_after_steering
+                .as_ref()
+                .unwrap()
+                .notified()
+                .await;
+            app.send("explain instead", Delivery::Steer);
+            while app.is_running() {
+                let event = app.next_event().await;
+                app.on_event(event).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!cwd.join("overlap.json").exists(), "stale tools ran");
+        assert_eq!(app.last_answer, Status::Done);
+        app.recorder.end_session().await;
+        let (_, history) = load_transcript(app.recorder.transcript().unwrap()).unwrap();
+        let state = app.agent.state();
+        assert_eq!(history, state.messages);
+        assert_eq!(state.error_message, None);
+        let [
+            AgentMessage::Llm(Message::User(_)),
+            AgentMessage::Llm(Message::Assistant(interrupted)),
+            AgentMessage::Llm(Message::User(_)),
+            AgentMessage::Llm(Message::Assistant(answer)),
+        ] = history.as_slice()
+        else {
+            panic!("unexpected history: {history:?}");
+        };
+        assert_eq!(interrupted.stop_reason, StopReason::Aborted);
+        assert_eq!(interrupted.usage.output, 17);
+        assert_eq!(answer.stop_reason, StopReason::Stop);
+        let requests = script.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let model: Model = serde_json::from_value(requests[1]["model"].clone()).unwrap();
+        let messages: Vec<Message> =
+            serde_json::from_value(requests[1]["context"]["messages"].clone()).unwrap();
+        let replay = cupel_core::transform::transform_messages(&messages, &model, None);
+        assert_eq!(
+            replay,
+            [messages[0].clone(), messages.last().unwrap().clone()]
+        );
+        assert_eq!(json!(replay[1])["content"], "explain instead");
     }
 
     #[tokio::test]

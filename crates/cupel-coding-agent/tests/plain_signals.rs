@@ -74,6 +74,14 @@ mod tests {
                 error_kind: None,
                 timestamp: now_ms(),
             };
+            if self.pipe_mode.is_empty() {
+                message.content.push(AssistantContent::ToolCall(ToolCall {
+                    thought_signature: None,
+                    id: "queued".into(),
+                    name: "bash".into(),
+                    arguments: serde_json::json!({"command": "touch queued-ran"}),
+                }));
+            }
             if self.pipe_mode == "tools" {
                 // Finish a parallel tool only after the reader closes stdout,
                 // forcing EPIPE while the silent sleep is still running.
@@ -128,6 +136,9 @@ mod tests {
             pipe_mode: pipe_mode.clone(),
         }));
         let mut options = AgentOptions::new(model.clone(), Arc::new(registry));
+        if pipe_mode.is_empty() {
+            options.tool_execution = cupel_agent::ToolExecutionMode::Sequential;
+        }
         options.tools = vec![Arc::new(BashTool::new(&root)) as Arc<dyn AgentTool>];
         let home = Path::new(&root).join("home");
         let recorder = SessionRecorder::new(Some(home), root.as_ref(), "signal-test", "mock");
@@ -372,6 +383,19 @@ mod tests {
                 assert!(messages.iter().any(|message| matches!(message, AgentMessage::Llm(Message::ToolResult(result)) if result.tool_call_id == "sleep" && result.is_error)));
                 if matches!(shutdown, Shutdown::PipeTools) {
                     assert!(messages.iter().any(|message| matches!(message, AgentMessage::Llm(Message::ToolResult(result)) if result.tool_call_id == "output" && !result.is_error)));
+                } else {
+                    assert!(!root.join("queued-ran").exists());
+                    assert_eq!(messages.len(), 4, "{messages:?}");
+                    let AgentMessage::Llm(Message::ToolResult(skipped)) = &messages[3] else {
+                        panic!("expected a result for the queued tool: {messages:?}");
+                    };
+                    assert_eq!(skipped.tool_call_id, "queued");
+                    assert_eq!(skipped.tool_name, "bash");
+                    assert!(skipped.is_error);
+                    assert_eq!(
+                        skipped.details.as_ref().unwrap()["failureReason"],
+                        "Operation aborted"
+                    );
                 }
             } else {
                 assert!(

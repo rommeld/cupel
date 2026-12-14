@@ -29,6 +29,7 @@ use cupel_core::{
 #[derive(Clone, Copy)]
 enum Reply {
     Slow(usize),
+    Stalled,
     Tool,
 }
 
@@ -75,6 +76,10 @@ impl Provider for ScriptedProvider {
         tokio::spawn(async move {
             let _ = sink.start();
             match reply {
+                Reply::Stalled => {
+                    let _ = sink.text_delta(0, "first word".into());
+                    core::future::pending::<()>().await;
+                }
                 Reply::Tool => {
                     let call = AssistantContent::ToolCall(ToolCall {
                         thought_signature: None,
@@ -258,6 +263,30 @@ async fn steering_waits_for_a_running_tool_and_interrupts_nothing() {
         ]
     );
     assert_eq!(contexts.lock().unwrap().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn abort_bounds_the_wait_for_a_stalled_provider() {
+    let (mut agent, contexts) = agent_with(vec![Reply::Stalled]);
+    let mut events = agent.prompt_text("build it").unwrap();
+    while let Some(event) = events.next().await {
+        if matches!(event, AgentEvent::MessageUpdate { .. }) {
+            break;
+        }
+    }
+    let start = tokio::time::Instant::now();
+    agent.abort();
+    tokio::time::timeout(std::time::Duration::from_secs(2), agent.wait_for_idle())
+        .await
+        .expect("provider held the run open after abort");
+    assert_eq!(start.elapsed(), std::time::Duration::from_secs(1));
+    assert_eq!(contexts.lock().unwrap().len(), 1);
+    let remaining = events.collect::<Vec<_>>().await;
+    assert!(matches!(remaining.as_slice(), [
+        AgentEvent::MessageEnd { message: AgentMessage::Llm(Message::Assistant(reply)) },
+        AgentEvent::TurnEnd { tool_results, .. },
+        AgentEvent::AgentEnd { .. },
+    ] if reply.stop_reason == StopReason::Aborted && tool_results.is_empty()));
 }
 
 #[tokio::test]
