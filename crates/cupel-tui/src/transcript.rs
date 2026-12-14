@@ -16,7 +16,7 @@
 
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use cupel_coding_agent::mcp::ServerStatus;
 use cupel_coding_agent::skills::{Skill, SkillOrigin};
@@ -27,6 +27,8 @@ use crate::theme::Theme;
 use std::time::{Duration, Instant};
 
 const TOOL_PREVIEW_LINES: usize = 6;
+/// The live prompt and submitted requests share a gutter. `$` denotes shell calls.
+pub(crate) const PROMPT: &str = " ❯ ";
 
 /// Tool output visibility. Diffs remain visible in every mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -908,12 +910,7 @@ fn cell_lines(cell: &Cell, width: usize, theme: &Theme) -> Vec<Line<'static>> {
             out.extend(crate::markdown::render(text, width, theme.assistant, theme));
         }
         Cell::Answer { text } => {
-            let label = if width >= 16 {
-                " Answer / Cupel "
-            } else {
-                "Answer"
-            };
-            out.push(plain_header(label, width, theme.answer_label));
+            out.push(plain_header("cupel:", width, theme.answer_label));
             out.extend(crate::markdown::render(text, width, theme.answer, theme));
         }
         Cell::Thinking { text, collapsed } => {
@@ -1024,25 +1021,22 @@ fn reasoning_title(line: &str) -> Option<&str> {
     (!title.is_empty()).then_some(title)
 }
 
-/// A full width user surface with one column of padding on each side and a `>>`
-/// marker on the first content row.
+/// Align wrapped requests with the text after the live prompt.
 fn user_lines(text: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
-    let prefix = " >> ";
-    let content_width = width.saturating_sub(prefix.len() + 1).max(1);
+    let gutter = PROMPT.width();
+    let content_width = width.saturating_sub(gutter + 1).max(1);
     crate::markdown::render_user_request(text, content_width, theme)
         .into_iter()
         .enumerate()
         .map(|(index, mut line)| {
-            let trailing = width.saturating_sub(prefix.len() + line.width());
+            let trailing = width.saturating_sub(gutter + line.width());
             line.style = theme.task.patch(line.style);
-            line.spans.insert(
-                0,
-                Span::raw(if index == 0 {
-                    prefix.to_string()
-                } else {
-                    " ".repeat(prefix.len())
-                }),
-            );
+            let prefix = if index == 0 {
+                Span::styled(PROMPT, theme.prompt)
+            } else {
+                Span::raw(" ".repeat(gutter))
+            };
+            line.spans.insert(0, prefix);
             line.spans.push(Span::raw(" ".repeat(trailing)));
             line
         })
@@ -1425,11 +1419,10 @@ mod tests {
         for line in &rendered.lines {
             assert_eq!(line.width(), 48, "the surface fills the column");
         }
-        for (index, symbol) in [(0, "▄"), (3, "▀")] {
+        for index in [0, 3] {
             let line = &rendered.lines[index];
-            assert_eq!(line_text(line), symbol.repeat(48));
-            assert_eq!(line.style.fg, CUPEL.task.bg);
-            assert_eq!(line.style.bg, CUPEL.base.bg);
+            assert_eq!(line_text(line), " ".repeat(48));
+            assert_eq!(line.style, CUPEL.base);
         }
         for line in &rendered.lines[1..3] {
             assert_eq!(line.style.fg, CUPEL.task.fg);
@@ -1438,13 +1431,14 @@ mod tests {
         let prose = &rendered.lines[1];
         assert_eq!(
             line_text(prose).trim_end(),
-            " >> plain **bold** and *italic* with code"
+            " ❯ plain **bold** and *italic* with code"
         );
         assert_eq!(
-            prose.spans[0].content, " >> ",
+            prose.spans[0].content, " ❯ ",
             "the marker has one column of left padding"
         );
-        for span in &prose.spans {
+        assert_eq!(prose.spans[0].style, CUPEL.prompt);
+        for span in &prose.spans[1..] {
             let expected = if span.content == "code" {
                 CUPEL.task.patch(CUPEL.md_code)
             } else {
@@ -1459,8 +1453,7 @@ mod tests {
             .iter()
             .find(|span| span.content.contains("fn main"))
             .unwrap();
-        assert_eq!(fenced.style.patch(code.style).fg, CUPEL.task.fg);
-        assert_eq!(code.style.bg, CUPEL.md_code_block.bg);
+        assert_eq!(fenced.style.patch(code.style), CUPEL.md_code_block);
         assert_eq!(
             transcript.copy_text(0),
             Some(source),
@@ -1485,14 +1478,14 @@ mod tests {
             };
             let rendered = transcript.to_lines(48, None, &CUPEL);
             let rows = &rendered.lines[1..rendered.lines.len() - 1];
-            let text: Vec<_> = rows
+            let text: Vec<String> = rows
                 .iter()
-                .map(|line| line_text(line)[4..].trim_end().to_owned())
+                .map(|line| line_text(line).trim_end().chars().skip(3).collect())
                 .collect();
             assert_eq!(text, source.split('\n').collect::<Vec<_>>(), "{source:?}");
             assert!(
                 rows.iter()
-                    .flat_map(|line| &line.spans)
+                    .flat_map(|line| &line.spans[1..])
                     .all(|span| { CUPEL.task.patch(span.style) == CUPEL.task })
             );
         }
@@ -1545,7 +1538,7 @@ mod tests {
                 if is_user {
                     assert_eq!(
                         line_text(&rendered.lines[1]).trim_end(),
-                        " >>      **literal**"
+                        " ❯      **literal**"
                     );
                     assert_eq!(line_text(&rendered.lines[2]), " ".repeat(32));
                     assert!(rendered.lines.iter().all(|line| line.width() == 32));
@@ -1567,8 +1560,8 @@ mod tests {
         };
         let rendered = transcript.to_lines(11, None, &CUPEL);
         assert_eq!(rendered.lines.len(), 4);
-        assert_eq!(line_text(&rendered.lines[1]), " >> 日本語 ");
-        assert_eq!(line_text(&rendered.lines[2]), "    日本語 ");
+        assert_eq!(line_text(&rendered.lines[1]), " ❯ 日本語  ");
+        assert_eq!(line_text(&rendered.lines[2]), "   日本語  ");
         assert!(rendered.lines.iter().all(|line| line.width() == 11));
     }
 
@@ -1582,8 +1575,8 @@ mod tests {
         };
         let rendered = transcript.to_lines(16, None, &CUPEL);
         assert_eq!(rendered.lines.len(), 4);
-        assert_eq!(line_text(&rendered.lines[1]), " >> abcdefghijk ");
-        assert_eq!(line_text(&rendered.lines[2]), "    lm          ");
+        assert_eq!(line_text(&rendered.lines[1]), " ❯ abcdefghijkl ");
+        assert_eq!(line_text(&rendered.lines[2]), "   m            ");
         assert_eq!(rendered.cell_at, vec![Some(0); 4]);
     }
 
@@ -1603,10 +1596,10 @@ mod tests {
             .collect();
         assert_eq!(
             lines,
-            vec![" >> hello", "    brave new", "    world", "    next line"]
+            vec![" ❯ hello brave", "   new world", "   next line"]
         );
         assert!(rendered.lines.iter().all(|line| line.width() == 16));
-        assert_eq!(rendered.cell_at, vec![Some(0); 6]);
+        assert_eq!(rendered.cell_at, vec![Some(0); 5]);
         assert_eq!(transcript.copy_text(0), Some(source));
     }
 
@@ -1644,7 +1637,7 @@ mod tests {
     }
 
     #[test]
-    fn selected_user_messages_highlight_the_surface_prose_and_code() {
+    fn selected_user_messages_highlight_prose_and_code_but_not_padding() {
         let transcript = Transcript {
             cells: vec![Cell::User {
                 text: "**bold**\n```rust\nlet x = 1;\n```".into(),
@@ -1653,15 +1646,14 @@ mod tests {
         };
         let rendered = transcript.to_lines(40, Some(0), &CUPEL);
         for index in [0, rendered.lines.len() - 1] {
-            assert_eq!(rendered.lines[index].style.fg, CUPEL.selected.bg);
-            assert_eq!(rendered.lines[index].style.bg, CUPEL.base.bg);
+            assert_eq!(rendered.lines[index].style, CUPEL.base);
         }
         for line in &rendered.lines[1..rendered.lines.len() - 1] {
-            assert_eq!(line.style.bg, CUPEL.selected.bg);
+            assert_eq!(line.style.fg, CUPEL.selected.fg);
             assert!(
                 line.spans
                     .iter()
-                    .all(|span| span.style.bg == CUPEL.selected.bg)
+                    .all(|span| span.style.fg == CUPEL.selected.fg)
             );
         }
     }
@@ -2192,13 +2184,13 @@ mod tests {
     }
 
     #[test]
-    fn selected_cell_lines_carry_the_highlight_background() {
+    fn selected_cell_lines_carry_the_highlight_foreground() {
         let mut t = Transcript::default();
         t.append_assistant("hello world");
         let selected = t.to_lines(40, Some(0), &CUPEL);
-        assert_eq!(selected.lines[0].style.bg, CUPEL.selected.bg);
+        assert_eq!(selected.lines[0].style.fg, CUPEL.selected.fg);
         let unselected = t.to_lines(40, None, &CUPEL);
-        assert_eq!(unselected.lines[0].style.bg, None);
+        assert_eq!(unselected.lines[0].style.fg, None);
     }
 
     #[test]

@@ -52,8 +52,7 @@ pub struct Theme {
     pub diff_add: Style,
     pub diff_del: Style,
     pub diff_ctx: Style,
-    pub input_border_busy: Style,
-    pub input_border_idle: Style,
+    pub prompt: Style,
     pub chrome: Style,
     pub scroll_marker: Style,
     pub pane_border: Style,
@@ -95,32 +94,22 @@ impl core::fmt::Display for Appearance {
     }
 }
 
-// Pair fixed colors on both sides of a surface. Elsewhere let the terminal
-// supply its own foreground, background and ANSI accents.
-const INK: Color = Color::Rgb(0x13, 0x1c, 0x27);
-const SLATE: Color = Color::Rgb(0x23, 0x30, 0x40);
-const MINT: Color = Color::Rgb(0x8b, 0xe0, 0xc4);
-const SKY: Color = Color::Rgb(0x96, 0xd9, 0xff);
-const APRICOT: Color = Color::Rgb(0xff, 0xbf, 0x88);
-const PANEL: Style = Style::new().fg(Color::Rgb(0xe6, 0xef, 0xf8)).bg(SLATE);
 const ACCENT: Style = Style::new().fg(Color::Cyan);
+const CODE: Style = Style::new().fg(Color::Magenta);
 
-/// Cupel keeps prose on the terminal canvas and marks the final answer with a warm badge.
+/// Cupel leaves the terminal background untouched, even for selections.
 pub const CUPEL: Theme = Theme {
     id: Cow::Borrowed("cupel"),
     name: Cow::Borrowed("Cupel"),
     appearance: Appearance::Terminal,
     file: None,
     base: Style::new(),
-    task: PANEL,
+    task: ACCENT,
     question: Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
     assistant: Style::new(),
     answer: Style::new(),
-    answer_label: Style::new()
-        .fg(INK)
-        .bg(APRICOT)
-        .add_modifier(Modifier::BOLD),
-    reasoning_header: PANEL.fg(MINT).add_modifier(Modifier::BOLD),
+    answer_label: Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+    reasoning_header: Style::new().fg(Color::Green).add_modifier(Modifier::BOLD),
     // A midtone that stays readable against both black and white.
     reasoning: Style::new().fg(Color::Rgb(0x70, 0x77, 0x80)),
     tool_header: ACCENT,
@@ -131,20 +120,20 @@ pub const CUPEL: Theme = Theme {
     diff_add: Style::new().fg(Color::Green),
     diff_del: Style::new().fg(Color::Red),
     diff_ctx: Style::new().fg(Color::DarkGray),
-    input_border_busy: Style::new().fg(Color::Yellow),
-    input_border_idle: Style::new().fg(Color::DarkGray),
+    prompt: ACCENT.add_modifier(Modifier::BOLD),
     chrome: Style::new().add_modifier(Modifier::DIM),
     scroll_marker: Style::new()
-        .fg(INK)
-        .bg(Color::Rgb(0xff, 0xe6, 0x80))
+        .fg(Color::Yellow)
+        .add_modifier(Modifier::UNDERLINED)
         .remove_modifier(Modifier::DIM),
     pane_border: Style::new().fg(Color::DarkGray),
-    selected: Style::new().fg(INK).bg(SKY).remove_modifier(Modifier::DIM),
+    selected: Style::new()
+        .fg(Color::LightBlue)
+        .add_modifier(Modifier::BOLD)
+        .remove_modifier(Modifier::DIM),
     scrollbar_thumb: ACCENT,
     popup: Style::new(),
-    popup_selected: Style::new()
-        .add_modifier(Modifier::REVERSED)
-        .add_modifier(Modifier::BOLD),
+    popup_selected: Style::new().add_modifier(Modifier::BOLD),
     popup_row: ACCENT,
     md_heading: Style::new()
         .add_modifier(Modifier::BOLD)
@@ -152,8 +141,8 @@ pub const CUPEL: Theme = Theme {
     md_bold: Style::new().add_modifier(Modifier::BOLD),
     md_italic: Style::new().add_modifier(Modifier::ITALIC),
     md_strike: Style::new().add_modifier(Modifier::CROSSED_OUT),
-    md_code: PANEL.fg(SKY),
-    md_code_block: PANEL,
+    md_code: CODE,
+    md_code_block: CODE,
     md_quote: Style::new()
         .add_modifier(Modifier::DIM)
         .add_modifier(Modifier::ITALIC),
@@ -235,8 +224,9 @@ impl Theme {
             diff_add: Style::new().fg(green),
             diff_del: Style::new().fg(red),
             diff_ctx: Style::new().fg(muted),
-            input_border_busy: Style::new().fg(yellow),
-            input_border_idle: Style::new().fg(border),
+            prompt: Style::new()
+                .fg(readable_on(readable_on(cyan, surface), bg))
+                .add_modifier(Modifier::BOLD),
             // Explicit muted colors are consistent across terminals, unlike DIM.
             chrome: Style::new().fg(muted),
             scroll_marker: Style::new().fg(bg).bg(yellow),
@@ -564,8 +554,9 @@ mod tests {
             ("selection", CUPEL.selected),
             ("search hit", CUPEL.scroll_marker),
         ] {
-            let ratio = contrast(style.fg, style.bg);
-            assert!(ratio >= 4.5, "cupel: {role} contrast {ratio:.2}");
+            assert!(style.fg.is_some(), "cupel: {role} needs a text color");
+            assert_eq!(style.bg, None, "cupel: {role}");
+            assert!(!style.add_modifier.contains(Modifier::REVERSED), "{role}");
         }
         for bg in [Color::Rgb(0, 0, 0), Color::Rgb(255, 255, 255)] {
             assert!(contrast(CUPEL.reasoning.fg, Some(bg)) >= 4.5);
@@ -610,6 +601,8 @@ mod tests {
                     contrast(theme.reasoning_header.fg, theme.base.bg),
                 ),
                 ("user message", contrast(theme.task.fg, theme.task.bg)),
+                ("live prompt", contrast(theme.prompt.fg, theme.base.bg)),
+                ("submitted prompt", contrast(theme.prompt.fg, theme.task.bg)),
                 (
                     "code block",
                     contrast(theme.md_code_block.fg, theme.md_code_block.bg),
