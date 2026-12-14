@@ -74,6 +74,7 @@ impl HttpClient {
 
 fn build(builder: ClientBuilder) -> core::result::Result<Client, String> {
     builder
+        .connect_timeout(core::time::Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|error| with_causes(&error))

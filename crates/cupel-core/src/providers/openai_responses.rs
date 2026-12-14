@@ -546,8 +546,8 @@ async fn decode_response_stream(
                                 "Persistent response ended without replayable output items".into(),
                             ));
                         }
-                        break 'outer;
                     }
+                    break 'outer;
                 }
 
                 "response.failed" => {

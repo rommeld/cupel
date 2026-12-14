@@ -537,6 +537,7 @@ async fn run(
 
                 "message_stop" => {
                     saw_message_stop = true;
+                    break 'outer;
                 }
 
                 _ => {}

@@ -219,7 +219,7 @@ async fn run(
         for sse in events.drain(..) {
             // Chat Completions streams end with a literal "[DONE]" sentinel.
             if sse.data.trim() == "[DONE]" {
-                continue;
+                break 'outer;
             }
             let Ok(data) = serde_json::from_str::<Value>(&sse.data) else {
                 continue;

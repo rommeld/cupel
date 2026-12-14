@@ -136,9 +136,11 @@ async fn check_http_response(
     if status.is_success() {
         return Ok(response);
     }
-    let body = with_cancel(options, response.text())
-        .await?
-        .unwrap_or_default();
+    let body = match with_cancel(options, response.text()).await {
+        Ok(Ok(body)) => body,
+        Ok(Err(_)) | Err(InferenceError::Transport(_)) => String::new(),
+        Err(error) => return Err(error),
+    };
     Err(InferenceError::ApiStatus {
         status: status.as_u16(),
         body,
@@ -317,27 +319,31 @@ pub(crate) fn finish_output(mut output: AssistantMessage, sink: &EventSink) {
     };
 }
 
-/// Await a future, racing it against the caller's cancellation token.
-///
-/// This is the Rust analogue of passing an `AbortSignal` into fetch, instead
-/// of the signal being threaded through the HTTP client, we `select!` between
-/// "the work" and "cancellation" at every await point that can block.
+/// Bound each provider I/O wait, not the entire generation. Every chunk gets
+/// a fresh idle window. Explicit HTTP request deadlines still span all reads.
 pub(crate) async fn with_cancel<T>(
     options: &StreamOptions,
     fut: impl core::future::Future<Output = T>,
 ) -> Result<T> {
-    match &options.signal {
+    let idle_ms = options.timeout_ms.unwrap_or(300_000);
+    let wait = tokio::time::timeout(core::time::Duration::from_millis(idle_ms), fut);
+    let result = match &options.signal {
         Some(token) => {
             tokio::select! {
                 // `biased` checks cancellation first on every poll, so a
                 // cancelled request never completes "by accident".
                 biased;
-                () = token.cancelled() => Err(crate::error::InferenceError::Aborted),
-                value = fut => Ok(value),
+                () = token.cancelled() => return Err(InferenceError::Aborted),
+                value = wait => value,
             }
         }
-        None => Ok(fut.await),
-    }
+        None => wait.await,
+    };
+    result.map_err(|_elapsed| {
+        InferenceError::Transport(format!(
+            "Provider timed out after {idle_ms} ms without data"
+        ))
+    })
 }
 
 /// Log the terminal outcome of one provider request. This is the
@@ -755,6 +761,101 @@ mod tests {
                     status == 429 || status == 500
                 );
             }
+        }
+    }
+
+    fn loopback_stream(api: &str, url: String) -> crate::event_stream::AssistantMessageStream {
+        let mut model = reasoning_model();
+        model.api = Api::from(api);
+        model.base_url = url;
+        let options = StreamOptions {
+            api_key: Some("test".into()),
+            ..StreamOptions::default()
+        };
+        let context = Context {
+            system_prompt: None,
+            messages: vec![],
+            tools: None,
+        };
+        crate::default_registry()
+            .stream(&model, context, options)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn silent_provider_times_out_between_chunks_not_across_the_whole_reply() {
+        use crate::types::AssistantMessageEvent;
+        use core::time::Duration;
+        use futures_util::StreamExt as _;
+        use tokio::io::AsyncWriteExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let mut stream = loopback_stream(Api::OPENAI_COMPLETIONS, url);
+        let (mut socket, _) = listener.accept().await.unwrap();
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(matches!(
+            stream.next().await,
+            Some(AssistantMessageEvent::Start)
+        ));
+        // Advance only between reads. Tokio must not auto-advance the clock
+        // while waiting for real loopback I/O.
+        for i in 0..2 {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(200)).await;
+            tokio::time::resume();
+            socket
+                .write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n")
+                .await
+                .unwrap();
+            if i == 0 {
+                assert!(matches!(
+                    stream.next().await,
+                    Some(AssistantMessageEvent::TextStart { .. })
+                ));
+            }
+            assert!(matches!(
+                stream.next().await,
+                Some(AssistantMessageEvent::TextDelta { .. })
+            ));
+        }
+        tokio::time::pause();
+        let result = tokio::time::timeout(Duration::from_secs(301), stream.result())
+            .await
+            .expect("a silent provider must not hang the turn");
+        let Err(MessageStreamError::ProviderError { message, .. }) = result else {
+            panic!("expected a terminal provider error");
+        };
+        assert_eq!(message.error_kind, Some(ErrorKind::Transport));
+        assert!(crate::retry::is_retryable_assistant_error(&message));
+    }
+
+    #[tokio::test]
+    async fn terminal_events_survive_a_dropped_http_trailer() {
+        for (api, body) in [
+            (
+                Api::ANTHROPIC_MESSAGES,
+                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"r\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+            ),
+            (
+                Api::OPENAI_RESPONSES,
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\"}}\n\n",
+            ),
+            (
+                Api::OPENAI_COMPLETIONS,
+                "data: {\"id\":\"r\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            ),
+        ] {
+            // Close after the final SSE event, omitting the zero-length HTTP chunk.
+            let url = response_url(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n",
+                body.len()
+            )).await;
+            let reply = loopback_stream(api, url).result().await.unwrap();
+            assert_eq!(reply.response_id.as_deref(), Some("r"), "{api}");
         }
     }
 
