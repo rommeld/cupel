@@ -50,7 +50,14 @@ pub fn render(text: &str, width: usize, base: Style, theme: &Theme) -> Vec<Line<
             {
                 code_fence = None;
             } else {
-                push_code_line(&mut out, lines[i], width, theme, highlighter);
+                push_code_line(
+                    &mut out,
+                    lines[i],
+                    width,
+                    theme.md_code_block,
+                    base.bg.or(theme.base.bg),
+                    highlighter,
+                );
             }
             i += 1;
             continue;
@@ -456,15 +463,15 @@ fn split_list_marker(text: &str) -> Option<(String, &str)> {
     None
 }
 
-/// Pad wrapped code to the full width so themes with a background fill each row.
+/// Wrap literal code with a consistent inset on each row.
 fn push_code_line(
     out: &mut Vec<Line<'static>>,
     line: &str,
     width: usize,
-    theme: &Theme,
+    style: Style,
+    background: Option<Color>,
     highlighter: &mut Option<HighlightLines<'_>>,
 ) {
-    let style = theme.md_code_block;
     if width == 0 {
         out.push(Line::from(Span::styled(String::new(), style)));
         return;
@@ -488,7 +495,14 @@ fn push_code_line(
             runs.clear();
             for (token, text) in tokens {
                 let c = token.foreground;
-                let fg = readable_on(Color::Rgb(c.r, c.g, c.b), style.bg.unwrap_or(Color::Reset));
+                let fg = Color::Rgb(c.r, c.g, c.b);
+                let fg = if let Some(bg) = background {
+                    readable_on(fg, bg)
+                } else {
+                    // The terminal's default can be light or dark.
+                    let fg = readable_on(fg, Color::Rgb(0, 0, 0));
+                    readable_on(fg, Color::Rgb(255, 255, 255))
+                };
                 runs.push((style.fg(fg), text));
             }
         } else {
@@ -1003,7 +1017,7 @@ mod tests {
     #[test]
     fn multiple_code_blocks_leave_intervening_prose_as_markdown() {
         let lines = render(
-            "before\n```rust\nfirst\n```\n**between**\n  ```text\nsecond\n````\nafter",
+            "before\n```\nfirst\n```\n**between**\n  ```\nsecond\n````\nafter",
             24,
             Style::new(),
             &CUPEL,
@@ -1074,11 +1088,11 @@ mod tests {
 
     #[test]
     fn streamed_fences_restore_prose_when_the_closer_arrives() {
-        let source = "```rust\n**literal**\n```\n**prose**";
-        for end in 7..=source.len() {
+        let source = "```\n**literal**\n```\n**prose**";
+        for end in 3..=source.len() {
             let lines = render(&source[..end], 24, Style::new(), &CUPEL);
             let text = flat_text(&lines).concat();
-            if end >= "```rust\n**literal**".len() {
+            if end >= "```\n**literal**".len() {
                 assert!(text.contains("**literal**"));
                 assert_eq!(style_of(&lines, "**literal**"), CUPEL.md_code_block);
             }

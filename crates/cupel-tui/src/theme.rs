@@ -95,11 +95,11 @@ impl core::fmt::Display for Appearance {
 }
 
 const ACCENT: Style = Style::new().fg(Color::Cyan);
-const CODE: Style = Style::new().bg(Color::Rgb(15, 20, 30));
+const CODE: Style = Style::new().fg(Color::Magenta);
 // Midtone purple remains readable on black and white terminals.
 const ANSWER: Style = Style::new().fg(Color::Rgb(130, 107, 162));
 
-/// Cupel leaves the terminal background visible outside user messages and code.
+/// Cupel leaves the terminal background visible outside user messages.
 pub const CUPEL: Theme = Theme {
     id: Cow::Borrowed("cupel"),
     name: Cow::Borrowed("Cupel"),
@@ -145,8 +145,8 @@ pub const CUPEL: Theme = Theme {
     md_bold: Style::new().add_modifier(Modifier::BOLD),
     md_italic: Style::new().add_modifier(Modifier::ITALIC),
     md_strike: Style::new().add_modifier(Modifier::CROSSED_OUT),
-    md_code: CODE.fg(Color::Rgb(255, 202, 136)),
-    md_code_block: CODE.fg(Color::Rgb(192, 197, 206)),
+    md_code: CODE,
+    md_code_block: CODE,
     md_quote: Style::new()
         .add_modifier(Modifier::DIM)
         .add_modifier(Modifier::ITALIC),
@@ -207,6 +207,7 @@ impl Theme {
         let popup_accent = readable_on(readable_on(cyan, raised), bg);
         let answer = Style::new().fg(readable_on(magenta, bg));
         let accent = |color| readable_on(readable_on(color, surface), bg);
+        let code = Style::new().fg(accent(cyan));
         Self {
             id: Cow::Borrowed(id),
             name: Cow::Borrowed(name),
@@ -252,8 +253,8 @@ impl Theme {
                 .fg(accent(emphasis))
                 .add_modifier(Modifier::ITALIC),
             md_strike: Style::new().add_modifier(Modifier::CROSSED_OUT),
-            md_code: Style::new().fg(readable_on(cyan, bg)).bg(bg),
-            md_code_block: Style::new().fg(fg).bg(bg),
+            md_code: code,
+            md_code_block: code,
             md_quote: Style::new().fg(muted).add_modifier(Modifier::ITALIC),
             md_bullet: Style::new().fg(accent(cyan)),
             md_link: Style::new()
@@ -573,7 +574,6 @@ mod tests {
             assert_eq!(theme.answer.bg, None, "{}", theme.id);
             assert_eq!(theme.answer_label.bg, None, "{}", theme.id);
             assert_ne!(theme.task.bg, theme.base.bg, "{}", theme.id);
-            assert_ne!(theme.task.bg, theme.md_code_block.bg, "{}", theme.id);
             for accent in [theme.md_heading, theme.md_bold, theme.md_italic] {
                 for surface in [theme.task, theme.base.patch(theme.answer)] {
                     if surface.bg.is_none() {
@@ -586,13 +586,11 @@ mod tests {
                     );
                 }
             }
-            for style in [theme.task, theme.md_code, theme.md_code_block] {
-                assert!(
-                    contrast(style.fg, style.bg) >= 4.5,
-                    "{}: {style:?}",
-                    theme.id
-                );
-            }
+            assert!(
+                contrast(theme.task.fg, theme.task.bg) >= 4.5,
+                "{}",
+                theme.id
+            );
         }
         for theme in example_themes()
             .iter()
@@ -638,8 +636,12 @@ mod tests {
                 ("live prompt", contrast(theme.prompt.fg, theme.base.bg)),
                 ("submitted prompt", contrast(theme.prompt.fg, theme.task.bg)),
                 (
-                    "code block",
-                    contrast(theme.md_code_block.fg, theme.md_code_block.bg),
+                    "code in an answer",
+                    contrast(theme.md_code.fg, theme.base.bg),
+                ),
+                (
+                    "code in a question",
+                    contrast(theme.md_code.fg, theme.task.bg),
                 ),
                 ("popup", contrast(theme.popup.fg, theme.popup.bg)),
                 ("popup row", contrast(theme.popup_row.fg, theme.popup.bg)),

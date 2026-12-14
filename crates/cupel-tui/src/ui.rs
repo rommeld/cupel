@@ -1297,7 +1297,9 @@ pub(crate) mod tests {
             screen.contains("plain bold and italic with code"),
             "{screen}"
         );
-        assert_eq!(style_of(&mut app, "code").fg, CUPEL.md_code.fg);
+        let inline_code = style_of(&mut app, "code");
+        assert_eq!(inline_code.fg, CUPEL.md_code.fg);
+        assert_eq!(inline_code.bg, CUPEL.task.bg);
         assert!(screen.contains("let name = \"cupel\"; // note"), "{screen}");
         assert!(!screen.contains("```"), "{screen}");
         let prose = style_of(&mut app, "bold");
@@ -1323,8 +1325,7 @@ pub(crate) mod tests {
         assert_ne!(keyword.fg, string.fg);
         assert_ne!(string.fg, comment.fg);
         assert_ne!(keyword.fg, comment.fg);
-        assert_ne!(keyword.bg, prose.bg);
-        assert_eq!(keyword.bg, CUPEL.md_code_block.bg);
+        assert_eq!(keyword.bg, prose.bg);
         app.selected_cell = Some(0);
         for (text, bg) in [("bold", prose.bg), ("let name", keyword.bg)] {
             let selected = style_of(&mut app, text);
@@ -7212,16 +7213,11 @@ events = true
                 }
                 assert_eq!(buffer[(x, 4)].bg, base_bg, "{}", theme.id);
                 assert_eq!(buffer[(x, 5)].bg, base_bg, "{}", theme.id);
-                assert_eq!(
-                    Some(buffer[(x, 6)].bg),
-                    theme.md_code_block.bg,
-                    "{}",
-                    theme.id
-                );
+                assert_eq!(buffer[(x, 6)].bg, base_bg, "{}", theme.id);
             }
             for (index, cell) in buffer.content.iter().enumerate() {
                 if theme.appearance == crate::theme::Appearance::Terminal {
-                    if !matches!(index / 100, 1..=3 | 6) || !(1..99).contains(&(index % 100)) {
+                    if !matches!(index / 100, 1..=3) || !(1..99).contains(&(index % 100)) {
                         assert_eq!(cell.bg, Color::Reset, "{cell:?}");
                     }
                     assert!(!cell.modifier.contains(Modifier::REVERSED), "{cell:?}");
@@ -7370,6 +7366,7 @@ events = true
                     theme.id,
                 );
             }
+            assert_eq!(sessions_style_of(&mut sessions, "code and").bg, prose.bg);
             assert_eq!(
                 sessions_style_of(&mut sessions, "code panel").fg,
                 theme.md_code_block.fg.or(Some(Color::Reset)),
@@ -7418,11 +7415,11 @@ events = true
         );
         assert_eq!(
             sessions_style_of(&mut sessions, "code panel").bg,
-            nightfox.md_code_block.bg
+            nightfox.base.bg
         );
         assert_eq!(
             sessions_style_of(&mut sessions, "code panel").fg,
-            nightfox.base.fg
+            nightfox.md_code_block.fg
         );
         assert_eq!(
             sessions_style_of(&mut sessions, VERSION_LABEL).fg,
