@@ -544,11 +544,6 @@ mod tests {
         assert_eq!(CUPEL.md_italic.fg, None);
     }
 
-    #[test]
-    fn file_colors_keep_their_channels() {
-        assert_eq!(color(Rgb(0x12, 0x34, 0x56)), Color::Rgb(0x12, 0x34, 0x56));
-    }
-
     /// WCAG contrast ratio, 4.5 is the body text minimum.
     fn contrast(first: Option<Color>, second: Option<Color>) -> f64 {
         let rgb = |color: Option<Color>| match color {

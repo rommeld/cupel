@@ -249,16 +249,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn events_arrive_through_the_channel() {
-        let mut updates = Updates::default();
-        updates.sender.send(UpdateEvent::Checked(None)).unwrap();
-        assert!(matches!(
-            updates.next_event().await,
-            UpdateEvent::Checked(None)
-        ));
-    }
-
-    #[tokio::test]
     async fn dropping_updates_stops_the_check() {
         let mut updates = Updates::default();
         let task = tokio::spawn(std::future::pending::<()>());

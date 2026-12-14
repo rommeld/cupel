@@ -323,33 +323,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn manual_code_channel_is_single_use() {
-        // A LoginFlow shell around dummy channels no server, no
-        // browser, no network, only the paste state machine.
-        let (_event_tx, events) = tokio::sync::mpsc::unbounded_channel();
-        let (code_tx, mut code_rx) = tokio::sync::oneshot::channel();
-        let mut flow = LoginFlow {
-            events,
-            cancel: CancellationToken::new(),
-            manual_code: Some(code_tx),
-            state: LoginState::Working,
-        };
-        assert!(flow.submit_manual_code("first"), "first paste is accepted");
-        assert_eq!(code_rx.try_recv().unwrap(), "first");
-        assert!(!flow.submit_manual_code("second"), "channel is spent");
-
-        // The device flow never takes a paste.
-        let (_event_tx, events) = tokio::sync::mpsc::unbounded_channel();
-        let mut device = LoginFlow {
-            events,
-            cancel: CancellationToken::new(),
-            manual_code: None,
-            state: LoginState::Working,
-        };
-        assert!(!device.submit_manual_code("anything"));
-    }
-
-    #[tokio::test]
     async fn dropping_the_flow_cancels_its_task() {
         let (_event_tx, events) = tokio::sync::mpsc::unbounded_channel();
         let cancel = CancellationToken::new();

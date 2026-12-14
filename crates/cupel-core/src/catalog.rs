@@ -157,21 +157,6 @@ mod tests {
     }
 
     #[test]
-    fn every_catalog_model_has_a_registered_provider() {
-        // A model whose `api` has no provider would fail at request time,
-        // catch it at test time instead.
-        let registry = crate::default_registry();
-        for model in builtin_models() {
-            assert!(
-                registry.get(model.api.as_str()).is_some(),
-                "no provider registered for {} (api {})",
-                model.id,
-                model.api
-            );
-        }
-    }
-
-    #[test]
     fn model_ids_are_unique() {
         let models = builtin_models();
         let mut ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
@@ -474,7 +459,9 @@ mod tests {
         // default, users would see a load warning for something they never wrote.
         let registry = crate::default_registry();
         for model in builtin_models() {
-            let provider = registry.get(model.api.as_str()).expect("registered");
+            let Some(provider) = registry.get(model.api.as_str()) else {
+                panic!("no provider for {} (api {})", model.id, model.api);
+            };
             assert_eq!(
                 provider.compat_problems(&model),
                 Vec::<String>::new(),

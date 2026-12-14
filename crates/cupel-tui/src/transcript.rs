@@ -1973,11 +1973,7 @@ mod tests {
                 *display = ToolDisplay::Preview;
             }
             let expected = tool_lines(&cell, width, &CUPEL);
-            for mode in [
-                ToolDisplay::Preview,
-                ToolDisplay::Collapsed,
-                ToolDisplay::Full,
-            ] {
+            for mode in [ToolDisplay::Collapsed, ToolDisplay::Full] {
                 if let Cell::Tool { display, .. } = &mut cell {
                     *display = mode;
                 }
