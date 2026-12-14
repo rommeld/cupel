@@ -2936,10 +2936,10 @@
       },
       "deepseek/deepseek-v4.1-flash-1017": {
         "cost": {
-          "cache_read": 0.0025,
+          "cache_read": 0.0013,
           "cache_write": 0.0,
-          "input": 0.045,
-          "output": 0.25,
+          "input": 0.026,
+          "output": 0.26,
           "tiers": []
         },
         "limit": {
@@ -2954,6 +2954,40 @@
           ]
         },
         "name": "DeepSeek V4.1 Flash 1017",
+        "reasoning": true,
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "none",
+              "low",
+              "high",
+              "max"
+            ]
+          }
+        ],
+        "temperature": true
+      },
+      "deepseek/deepseek-v4.1-flash-1214": {
+        "cost": {
+          "cache_read": 0.003,
+          "cache_write": 0.0,
+          "input": 0.15,
+          "output": 0.6,
+          "tiers": []
+        },
+        "limit": {
+          "context": 1048576,
+          "input": null,
+          "output": 393216
+        },
+        "modalities": {
+          "input": [
+            "text",
+            "image"
+          ]
+        },
+        "name": "DeepSeek V4.1 Flash 1214",
         "reasoning": true,
         "reasoning_options": [
           {
@@ -5090,6 +5124,53 @@
         ],
         "temperature": false
       },
+      "openai/gpt-6.3-astra": {
+        "cost": {
+          "cache_read": 0.4,
+          "cache_write": 10.0,
+          "input": 8.0,
+          "output": 40.0,
+          "tiers": [
+            {
+              "cache_read": 0.8,
+              "cache_write": 20.0,
+              "input": 16.0,
+              "output": 60.0,
+              "tier": {
+                "size": 272000
+              }
+            }
+          ]
+        },
+        "limit": {
+          "context": 1050000,
+          "input": 922000,
+          "output": 128000
+        },
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "pdf",
+            "audio"
+          ]
+        },
+        "name": "GPT-6.3 Astra",
+        "reasoning": true,
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ]
+          }
+        ],
+        "temperature": false
+      },
       "particle-ai/particle-1": {
         "cost": {
           "cache_read": 0.03,
@@ -5250,16 +5331,16 @@
       },
       "qwen/qwen3.7-plus": {
         "cost": {
-          "cache_read": 0.0448,
-          "cache_write": 0.2752,
-          "input": 0.2208,
-          "output": 0.8808,
+          "cache_read": 0.064,
+          "cache_write": 0.4,
+          "input": 0.32,
+          "output": 1.28,
           "tiers": [
             {
-              "cache_read": 0.1328,
-              "cache_write": 0.8256,
-              "input": 0.6608,
-              "output": 2.6408,
+              "cache_read": 0.192,
+              "cache_write": 1.2,
+              "input": 0.96,
+              "output": 3.84,
               "tier": {
                 "size": 256000
               }
@@ -5320,16 +5401,16 @@
       },
       "qwen/qwen3.8-27b": {
         "cost": {
-          "cache_read": 0.059,
+          "cache_read": 0.0175,
           "cache_write": 0.0,
-          "input": 0.06,
-          "output": 1.96,
+          "input": 0.035,
+          "output": 1.5,
           "tiers": []
         },
         "limit": {
           "context": 1024000,
           "input": null,
-          "output": 32768
+          "output": 131072
         },
         "modalities": {
           "input": [
@@ -5355,10 +5436,10 @@
       },
       "qwen/qwen3.8-flash": {
         "cost": {
-          "cache_read": 0.014,
-          "cache_write": 0.177,
-          "input": 0.113,
-          "output": 0.382,
+          "cache_read": 0.016,
+          "cache_write": 0.2,
+          "input": 0.15,
+          "output": 0.47,
           "tiers": []
         },
         "limit": {
@@ -5388,7 +5469,7 @@
       "qwen/qwen3.8-max-0902": {
         "cost": {
           "cache_read": 0.25,
-          "cache_write": 0.0,
+          "cache_write": 2.5,
           "input": 2.0,
           "output": 6.0,
           "tiers": []
@@ -5619,9 +5700,9 @@
       },
       "reflection/beam-1.0-501b-a23b": {
         "cost": {
-          "cache_read": 0.04,
+          "cache_read": 0.05,
           "cache_write": 0.0,
-          "input": 0.3,
+          "input": 0.25,
           "output": 1.0,
           "tiers": []
         },
@@ -5832,7 +5913,7 @@
           "tiers": []
         },
         "limit": {
-          "context": 1000000,
+          "context": 1048576,
           "input": 1000000,
           "output": 64000
         },
@@ -5922,16 +6003,16 @@
       },
       "thinkingmachines/inkling": {
         "cost": {
-          "cache_read": 0.2125,
+          "cache_read": 0.27,
           "cache_write": 0.0,
-          "input": 1.25,
-          "output": 5.0625,
+          "input": 1.2,
+          "output": 5.0,
           "tiers": []
         },
         "limit": {
           "context": 1048576,
           "input": null,
-          "output": 524288
+          "output": 262144
         },
         "modalities": {
           "input": [
@@ -5959,10 +6040,10 @@
       },
       "thinkingmachines/inkling-2-mini": {
         "cost": {
-          "cache_read": 0.012,
+          "cache_read": 0.015,
           "cache_write": 0.0,
-          "input": 0.06,
-          "output": 0.24,
+          "input": 0.075,
+          "output": 0.3,
           "tiers": []
         },
         "limit": {
@@ -6351,10 +6432,10 @@
       },
       "z-ai/glm-5.3-flash": {
         "cost": {
-          "cache_read": 0.02,
+          "cache_read": 0.041,
           "cache_write": 0.0,
-          "input": 0.105,
-          "output": 0.34,
+          "input": 0.042,
+          "output": 0.184,
           "tiers": []
         },
         "limit": {
@@ -6585,21 +6666,11 @@
       },
       "~google/gemini-pro-latest": {
         "cost": {
-          "cache_read": 0.1,
-          "cache_write": 0.1875,
-          "input": 2.0,
-          "output": 10.0,
-          "tiers": [
-            {
-              "cache_read": 0.4,
-              "cache_write": 0.0,
-              "input": 4.0,
-              "output": 18.0,
-              "tier": {
-                "size": 200000
-              }
-            }
-          ]
+          "cache_read": 0.2,
+          "cache_write": 0.375,
+          "input": 4.0,
+          "output": 20.0,
+          "tiers": []
         },
         "limit": {
           "context": 1048576,

@@ -1909,7 +1909,7 @@
       "input": 2.0,
       "output": 6.0,
       "cachedRead": 0.25,
-      "cachedWrite": 0.0
+      "cachedWrite": 2.5
     },
     "contextWindow": 1000000,
     "maxTokens": 131072,
@@ -1993,13 +1993,13 @@
       "image"
     ],
     "cost": {
-      "input": 0.06,
-      "output": 1.96,
-      "cachedRead": 0.059,
+      "input": 0.035,
+      "output": 1.5,
+      "cachedRead": 0.0175,
       "cachedWrite": 0.0
     },
     "contextWindow": 1024000,
-    "maxTokens": 32768,
+    "maxTokens": 131072,
     "compat": {
       "supportsDeveloperRole": false,
       "thinkingFormat": "openrouter"
@@ -2017,10 +2017,10 @@
       "image"
     ],
     "cost": {
-      "input": 0.113,
-      "output": 0.382,
-      "cachedRead": 0.014,
-      "cachedWrite": 0.177
+      "input": 0.15,
+      "output": 0.47,
+      "cachedRead": 0.016,
+      "cachedWrite": 0.2
     },
     "contextWindow": 1000000,
     "maxTokens": 131072,
@@ -2065,17 +2065,17 @@
       "image"
     ],
     "cost": {
-      "input": 0.2208,
-      "output": 0.8808,
-      "cachedRead": 0.0448,
-      "cachedWrite": 0.2752,
+      "input": 0.32,
+      "output": 1.28,
+      "cachedRead": 0.064,
+      "cachedWrite": 0.4,
       "tiers": [
         {
           "contextOver": 256000,
-          "input": 0.6608,
-          "output": 2.6408,
-          "cachedRead": 0.1328,
-          "cachedWrite": 0.8256
+          "input": 0.96,
+          "output": 3.84,
+          "cachedRead": 0.192,
+          "cachedWrite": 1.2
         }
       ]
     },
@@ -2333,9 +2333,9 @@
       "image"
     ],
     "cost": {
-      "input": 0.105,
-      "output": 0.34,
-      "cachedRead": 0.02,
+      "input": 0.042,
+      "output": 0.184,
+      "cachedRead": 0.041,
       "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
@@ -2565,13 +2565,43 @@
       "image"
     ],
     "cost": {
-      "input": 0.045,
-      "output": 0.25,
-      "cachedRead": 0.0025,
+      "input": 0.026,
+      "output": 0.26,
+      "cachedRead": 0.0013,
       "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
     "maxTokens": 384000,
+    "compat": {
+      "supportsDeveloperRole": false,
+      "thinkingFormat": "openrouter"
+    }
+  },
+  {
+    "id": "deepseek/deepseek-v4.1-flash-1214",
+    "name": "DeepSeek V4.1 Flash 1214",
+    "api": "openai-completions",
+    "provider": "openrouter",
+    "baseUrl": "https://openrouter.ai/api/v1",
+    "reasoning": true,
+    "thinkingLevelMap": {
+      "medium": null,
+      "minimal": null,
+      "off": "none",
+      "xhigh": null
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "cost": {
+      "input": 0.15,
+      "output": 0.6,
+      "cachedRead": 0.003,
+      "cachedWrite": 0.0
+    },
+    "contextWindow": 1048576,
+    "maxTokens": 393216,
     "compat": {
       "supportsDeveloperRole": false,
       "thinkingFormat": "openrouter"
@@ -2848,22 +2878,12 @@
       "text"
     ],
     "cost": {
-      "input": 2.0,
-      "output": 10.0,
-      "cachedRead": 0.1,
-      "cachedWrite": 0.1875,
-      "tiers": [
-        {
-          "contextOver": 200000,
-          "input": 4.0,
-          "output": 18.0,
-          "cachedRead": 0.4,
-          "cachedWrite": 0.0
-        }
-      ]
+      "input": 4.0,
+      "output": 20.0,
+      "cachedRead": 0.2,
+      "cachedWrite": 0.375
     },
-    "contextWindow": 200000,
-    "maxContextWindow": 1048576,
+    "contextWindow": 1048576,
     "maxTokens": 943718,
     "compat": {
       "supportsDeveloperRole": false,
@@ -3542,6 +3562,45 @@
     }
   },
   {
+    "id": "openai/gpt-6.3-astra",
+    "name": "GPT-6.3 Astra",
+    "api": "openai-completions",
+    "provider": "openrouter",
+    "baseUrl": "https://openrouter.ai/api/v1",
+    "reasoning": true,
+    "thinkingLevelMap": {
+      "minimal": null,
+      "off": null
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "cost": {
+      "input": 8.0,
+      "output": 40.0,
+      "cachedRead": 0.4,
+      "cachedWrite": 10.0,
+      "tiers": [
+        {
+          "contextOver": 272000,
+          "input": 16.0,
+          "output": 60.0,
+          "cachedRead": 0.8,
+          "cachedWrite": 20.0
+        }
+      ]
+    },
+    "contextWindow": 272000,
+    "maxContextWindow": 922000,
+    "maxTokens": 128000,
+    "compat": {
+      "supportsDeveloperRole": false,
+      "supportsTemperature": false,
+      "thinkingFormat": "openrouter"
+    }
+  },
+  {
     "id": "anthropic/claude-sonnet-5.5",
     "name": "Claude Sonnet 5.5",
     "api": "openai-completions",
@@ -3938,13 +3997,13 @@
       "image"
     ],
     "cost": {
-      "input": 1.25,
-      "output": 5.0625,
-      "cachedRead": 0.2125,
+      "input": 1.2,
+      "output": 5.0,
+      "cachedRead": 0.27,
       "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
-    "maxTokens": 524288,
+    "maxTokens": 262144,
     "compat": {
       "supportsDeveloperRole": false,
       "thinkingFormat": "openrouter"
@@ -4545,9 +4604,9 @@
       "text"
     ],
     "cost": {
-      "input": 0.3,
+      "input": 0.25,
       "output": 1.0,
-      "cachedRead": 0.04,
+      "cachedRead": 0.05,
       "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
@@ -4838,7 +4897,7 @@
       "cachedRead": 0.1,
       "cachedWrite": 0.0
     },
-    "contextWindow": 1000000,
+    "contextWindow": 1048576,
     "maxTokens": 64000,
     "compat": {
       "supportsDeveloperRole": false,
@@ -5550,9 +5609,9 @@
       "image"
     ],
     "cost": {
-      "input": 0.06,
-      "output": 0.24,
-      "cachedRead": 0.012,
+      "input": 0.075,
+      "output": 0.3,
+      "cachedRead": 0.015,
       "cachedWrite": 0.0
     },
     "contextWindow": 1048576,

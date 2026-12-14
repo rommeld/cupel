@@ -708,11 +708,13 @@ mod tests {
             "google/gemini-4-carbon",
             "google/gemini-4-hydrogen",
             "google/gemini-4-neon",
+            "~google/gemini-pro-latest",
         ] {
             let model = models.iter().find(|model| model.id == id).expect(id);
             assert_eq!(model.provider.as_str(), Provider::OPENROUTER);
             assert_eq!(model.api.as_str(), Api::OPENAI_COMPLETIONS);
             let upstream = snapshot["openrouter"].model("openrouter", id).expect(id);
+            assert_eq!(model.context_window, upstream.limit.context, "{id}");
             assert_eq!(model.max_tokens, upstream.limit.output, "{id}");
             assert_eq!(model.base_url, curation::OPENROUTER_COMPLETIONS_BASE_URL);
             assert_eq!(
