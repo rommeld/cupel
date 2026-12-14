@@ -63,9 +63,6 @@ pub(in crate::mcp) async fn receive(
     if !permits() {
         return Err(EventError::Unavailable);
     }
-    if result.get("cursor").is_none() {
-        return Err(EventError::InvalidReply);
-    }
     let batch: Batch =
         serde_json::from_value(result).map_err(|_malformed| EventError::InvalidReply)?;
     if batch.events.len() > MAX_EVENTS

@@ -16,7 +16,7 @@ use crate::mcp::events::{WorkerConfig, poll, push};
 use crate::mcp::grants::{self, GrantAccount};
 use crate::mcp::http::Connection;
 use crate::mcp::session::{McpSession, ReadyServer, ServerState};
-use crate::mcp::{DeliveryMode, EventCatalog, EventError, EventTurn, Transport};
+use crate::mcp::{DeliveryMode, EventCatalog, EventError, EventTurn, EventType, Transport};
 
 const MAX_AGE_MS: u64 = 300_000;
 const CHECK_INTERVAL: Duration = Duration::from_secs(1);
@@ -304,6 +304,35 @@ impl EventPolls<'_> {
         }
     }
 
+    async fn delivery_event(
+        &self,
+        sub: &Subscription,
+        current: impl Fn() -> bool,
+    ) -> Result<(&Connection, EventType), EventError> {
+        let (server, binding) = self.live_event_binding(&sub.server)?;
+        if binding != sub.binding {
+            return Err(EventError::Changed);
+        }
+        let connection = &server.connection;
+        if let Connection::Stdio { transport, .. } = connection {
+            let (cmd, args) = server.registration.stdio().ok_or(EventError::Changed)?;
+            let project = &self.0.config().ok_or(EventError::Changed)?.project;
+            time::timeout(
+                Duration::from_secs(8),
+                transport.reconnect(cmd, args, project, &current),
+            )
+            .await
+            .map_err(|_elapsed| EventError::Timeout)??;
+        }
+        let catalog = EventCatalog::list(connection, current).await?;
+        let event = catalog
+            .events
+            .into_iter()
+            .find(|event| event.name() == sub.event)
+            .ok_or(EventError::Changed)?;
+        Ok((connection, event))
+    }
+
     async fn drive_stream(
         &self,
         store: &Store,
@@ -318,25 +347,8 @@ impl EventPolls<'_> {
                 break;
             }
             let run = async {
-                let (server, _) = self.live_event_binding(&sub.server)?;
-                let connection = &server.connection;
-                if let Connection::Stdio { transport, .. } = connection {
-                    let (cmd, args) = server.registration.stdio().ok_or(EventError::Changed)?;
-                    let project = &self.0.config().ok_or(EventError::Changed)?.project;
-                    time::timeout(
-                        Duration::from_secs(8),
-                        transport.reconnect(cmd, args, project, current),
-                    )
-                    .await
-                    .map_err(|_elapsed| EventError::Timeout)??;
-                }
-                let catalog = EventCatalog::list(connection, current).await?;
-                let event = catalog
-                    .events
-                    .iter()
-                    .find(|e| e.name() == sub.event)
-                    .ok_or(EventError::Changed)?;
-                push::receive(connection, event, &sub, current, |frame| {
+                let (connection, event) = self.delivery_event(&sub, current).await?;
+                push::receive(connection, &event, &sub, current, |frame| {
                     let expected = store
                         .subscription(&id)?
                         .filter(|s| s.epoch == sub.epoch)
@@ -474,30 +486,17 @@ impl EventPolls<'_> {
         id: &str,
         subscription: &Subscription,
     ) -> Result<PollOutcome, EventError> {
-        let current = || {
-            self.live_event_binding(&subscription.server)
-                .is_ok_and(|(_, binding)| binding == subscription.binding)
-                && store.still_active(id, &subscription.epoch)
-        };
+        let current = || self.permits(subscription) && store.still_active(id, &subscription.epoch);
         let request = async {
-            let (server, binding) = self.live_event_binding(&subscription.server)?;
-            if binding != subscription.binding {
-                return Err(EventError::Changed);
-            }
             if subscription.mode != DeliveryMode::Poll {
                 return Err(EventError::DeliveryMode);
             }
-            let catalog = EventCatalog::list(&server.connection, &current).await?;
-            let event = catalog
-                .events
-                .iter()
-                .find(|event| event.name() == subscription.event)
-                .ok_or(EventError::Changed)?;
-            poll::receive(&server.connection, event, subscription, &current).await
+            let (connection, event) = self.delivery_event(subscription, current).await?;
+            poll::receive(connection, &event, subscription, current).await
         };
         let batch = tokio::select! {
             result = request => result,
-            () = wait_for_pause(&current) => return Err(EventError::Changed),
+            () = wait_for_pause(current) => return Err(EventError::Changed),
         };
         let batch = match batch {
             Ok(batch) if current() => batch,
