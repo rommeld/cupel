@@ -11,7 +11,8 @@ use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, Borders, Clear, Padding, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
+    Block, BorderType, Borders, Clear, Padding, Paragraph, Scrollbar, ScrollbarOrientation,
+    ScrollbarState,
 };
 
 use crate::app::{App, format_elapsed};
@@ -20,7 +21,7 @@ use crate::sessions::Sessions;
 use crate::terminal_text::sanitize;
 use crate::{theme::Theme, transcript};
 
-const INPUT_PADDING: u16 = 1;
+const FRAMED_INPUT_WIDTH: u16 = 32;
 const QUESTION_PADDING: u16 = 2;
 
 pub fn render_sessions(frame: &mut Frame<'_>, sessions: &mut Sessions) {
@@ -33,7 +34,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &Theme) {
     // Input grows with its content (explicit newlines + wrapped lines), capped at 5
     // visible lines, + 2 border rows. Account for the same horizontal padding used by
     // the editor so wrapping and height agree.
-    let inner_width = area.width.saturating_sub(2 * INPUT_PADDING).max(1) as usize;
+    let inner_width = input_block(area.width).inner(area).width.max(1) as usize;
     let input_lines = InputLayout::new(app.input.text(), inner_width)
         .lines()
         .len()
@@ -162,7 +163,11 @@ fn render_autocomplete(
         .max()
         .unwrap_or(10)
         .min(area.width);
-    let x = (anchor_area.x + INPUT_PADDING + anchor_col).min(area.right().saturating_sub(width));
+    let x = app
+        .last_input_inner
+        .x
+        .saturating_add(anchor_col)
+        .min(area.right().saturating_sub(width));
 
     let popup = Rect {
         x,
@@ -666,32 +671,56 @@ fn pane_block(title: Option<&str>, theme: &Theme) -> Block<'static> {
     }
 }
 
+/// Keep the same text rectangle for measuring, editing and hit testing. Drop
+/// the sides and prompt gutter when they'd crowd out a narrow draft.
+fn input_block(width: u16) -> Block<'static> {
+    if width < FRAMED_INPUT_WIDTH {
+        Block::new()
+            .borders(Borders::TOP | Borders::BOTTOM)
+            .padding(Padding::horizontal(1))
+    } else {
+        Block::bordered()
+            .border_type(BorderType::Rounded)
+            .padding(Padding::new(3, 1, 0, 0))
+    }
+}
+
 fn render_input(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &Theme) {
     let border_style = if app.is_running() {
         theme.input_border_busy
     } else {
         theme.input_border_idle
     };
-    let mut block = Block::new()
-        .borders(Borders::TOP | Borders::BOTTOM)
-        .border_style(border_style)
-        .padding(Padding::horizontal(INPUT_PADDING));
+    let mut block = input_block(area.width).border_style(border_style);
     if app.question.is_some() {
-        block = block.title(Span::styled(" Your answer ", theme.chrome));
+        block = block.title(Span::styled(" Your answer ", theme.question));
     } else if app.is_running() {
         let elapsed = app
             .run_started
             .map(|started| format!(" · {}", format_elapsed(started.elapsed())))
             .unwrap_or_default();
-        let title = format!(
-            " {} {}{elapsed} ",
-            SPINNER[app.frame % SPINNER.len()],
-            app.activity_label()
-        );
-        block = block.title(Span::styled(title, theme.chrome));
+        block = block.title(Line::from(vec![
+            Span::styled(
+                format!(" {} ", SPINNER[app.frame % SPINNER.len()]),
+                border_style,
+            ),
+            Span::styled(app.activity_label(), theme.base),
+            Span::styled(format!("{elapsed} "), theme.chrome),
+        ]));
     }
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    if area.width >= FRAMED_INPUT_WIDTH && !inner.is_empty() {
+        let accent = if app.question.is_some() || app.is_running() {
+            theme.question
+        } else {
+            theme.popup_row.add_modifier(Modifier::BOLD)
+        };
+        frame.render_widget(
+            Span::styled("❯", accent),
+            Rect::new(area.x + 2, inner.y, 1, 1),
+        );
+    }
 
     let inner_width = inner.width.max(1) as usize;
     let layout = InputLayout::new(app.input.text(), inner_width);
@@ -754,7 +783,7 @@ fn render_input(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &Theme)
         let mut state = ScrollbarState::new(total - visible + 1)
             .position(scroll)
             .viewport_content_length(visible);
-        // Use the existing right padding without overwriting the horizontal borders.
+        // Use the right edge without overwriting the corners or draft.
         frame.render_stateful_widget(scrollbar, scrollbar_area, &mut state);
     }
 
@@ -776,31 +805,54 @@ fn render_input(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &Theme)
 fn render_model_status(frame: &mut Frame<'_>, app: &App, area: Rect, theme: &Theme) {
     // Only reasoning models show effort, keep "thinking" even for "off" so
     // the level never reads like part of the model name.
-    let thinking_segment =
-        if app.agent.model_supports_reasoning() && !app.agent.model_uses_persistent_reasoning() {
-            match app.agent.effective_thinking_level() {
-                None => " | thinking off".to_string(),
-                Some(level) => format!(" | thinking {}", thinking_level_name(level)),
-            }
-        } else {
-            String::new()
-        };
-    let model = Line::from(vec![
-        Span::styled(
-            &app.meta.model_name,
-            theme.base.add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!(" ({}){thinking_segment} ", app.meta.provider),
-            theme.chrome,
-        ),
+    let bold = theme.base.add_modifier(Modifier::BOLD);
+    let mut model = Line::from(vec![
+        Span::styled(&app.meta.model_name, bold),
+        Span::styled(format!(" ({}) ", app.meta.provider), theme.chrome),
     ]);
+    if app.agent.model_supports_reasoning() && !app.agent.model_uses_persistent_reasoning() {
+        let level = app.agent.effective_thinking_level();
+        model.push_span(Span::styled("· thinking ", theme.chrome));
+        model.push_span(Span::styled(
+            level.map_or("off", thinking_level_name),
+            if level.is_some() {
+                theme.popup_row
+            } else {
+                theme.chrome
+            },
+        ));
+        model.push_span(" ");
+    }
+
+    // The model takes priority. Show the project only if it fits in full.
+    let room = usize::from(area.width).saturating_sub(model.width() + 2);
+    let mut brand = Line::from(Span::styled(
+        " ◆ cupel ",
+        theme.popup_row.add_modifier(Modifier::REVERSED),
+    ));
+    if brand.width() <= room {
+        if let Some(name) = std::path::Path::new(&app.meta.cwd)
+            .file_name()
+            .and_then(|s| s.to_str())
+        {
+            let project = Span::styled(format!("  {}", sanitize(name).replace('\n', " ")), bold);
+            if brand.width() + project.width() <= room {
+                brand.push_span(project);
+            }
+        }
+        frame.render_widget(brand, area);
+    }
     frame.render_widget(model.right_aligned(), area);
 }
 
-fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect, theme: &Theme) {
+fn usage_line(app: &App, width: usize, theme: &Theme) -> Line<'static> {
     let window = app.agent.context_window();
     let percent = (app.context_tokens * 100).checked_div(window).unwrap_or(0);
+    let accent = match percent {
+        0..80 => theme.popup_row,
+        80..95 => theme.notice,
+        _ => theme.error,
+    };
     let maximum = app.agent.max_context_window().filter(|&max| max > window);
     let window_label = if app.agent.context_window_is_assumed() {
         " assumed"
@@ -813,16 +865,61 @@ fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect, theme: &Theme) {
         format!(" · max {}", crate::token_count::format(max))
     });
     let totals = app.session_totals();
-    let left = format!(
-        " {} in · {} out · {} cached | ctx {}/{}{window_label} ({percent}%){maximum_segment} | ${:.4} | time {}",
-        crate::token_count::format(totals.input),
-        crate::token_count::format(totals.output),
-        crate::token_count::format(totals.cache_read),
-        crate::token_count::format(app.context_tokens),
-        crate::token_count::format(window),
-        totals.cost,
-        format_elapsed(app.working_time()),
+    let tokens = Span::styled(
+        format!(
+            "{} in · {} out · {} cached | ",
+            crate::token_count::format(totals.input),
+            crate::token_count::format(totals.output),
+            crate::token_count::format(totals.cache_read),
+        ),
+        theme.chrome,
     );
+    let context = Span::styled(
+        format!(
+            "ctx {}/{}{window_label} ",
+            crate::token_count::format(app.context_tokens),
+            crate::token_count::format(window),
+        ),
+        theme.chrome,
+    );
+    let percent_label = Span::styled(format!("({percent}%)"), accent);
+    let maximum = Span::styled(maximum_segment, theme.chrome);
+    let cost = Span::styled(format!(" | ${:.4}", totals.cost), theme.base);
+    let time = Span::styled(
+        format!(" | time {}", format_elapsed(app.working_time())),
+        theme.chrome,
+    );
+
+    // Fit whole groups, prioritizing the current context over session totals.
+    let mut line = Line::raw(" ");
+    let context_width = 1 + context.width() + percent_label.width() + maximum.width();
+    if context_width > width {
+        return Line::styled(format!(" ctx {percent}%"), accent);
+    }
+    let with_totals = context_width + tokens.width() + cost.width();
+    if with_totals <= width {
+        line.push_span(tokens);
+    }
+    line.push_span(context);
+    line.push_span(percent_label);
+    line.push_span(maximum);
+    const SEGMENTS: usize = 10;
+    if with_totals + time.width() + 1 + SEGMENTS <= width {
+        let filled = percent.min(100) as usize * SEGMENTS / 100;
+        line.push_span(" ");
+        line.push_span(Span::styled("▰".repeat(filled), accent));
+        line.push_span(Span::styled("▱".repeat(SEGMENTS - filled), theme.chrome));
+    }
+    if line.width() + cost.width() <= width {
+        line.push_span(cost);
+    }
+    if line.width() + time.width() <= width {
+        line.push_span(time);
+    }
+    line
+}
+
+fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect, theme: &Theme) {
     let [status_row, hints_row] =
         Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
     if app.prompt_keys_active()
@@ -844,7 +941,10 @@ fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect, theme: &Theme) {
         frame.render_widget(keys, hints_row);
         return;
     }
-    frame.render_widget(Paragraph::new(Span::styled(left, theme.chrome)), status_row);
+    frame.render_widget(
+        usage_line(app, usize::from(status_row.width), theme),
+        status_row,
+    );
     if app.prompt_keys_active() {
         render_shortcuts(frame, app, hints_row, theme);
     }
@@ -987,6 +1087,7 @@ pub(crate) mod tests {
     use ratatui::style::Color;
     use ratatui::style::Modifier;
     use std::sync::Arc;
+    use unicode_width::UnicodeWidthStr as _;
 
     pub(crate) fn test_app() -> App {
         test_app_in("/tmp")
@@ -1065,8 +1166,7 @@ pub(crate) mod tests {
     }
 
     /// Draw the app and return the style painted at the first occurrence
-    /// of `needle`. ASCII needles only, the byte index of the match is
-    /// then also its column. Panics when the needle is not on screen
+    /// of `needle`. Panics when the needle is not on screen
     /// that is a failed test either way, and panicking here gives the
     /// missing text message instead of a confusing style mismatch.
     fn style_of(app: &mut App, needle: &str) -> ratatui::style::Style {
@@ -1080,8 +1180,8 @@ pub(crate) mod tests {
             for x in 0..buffer.area.width {
                 row.push_str(buffer[(x, y)].symbol());
             }
-            if let Some(col) = row.find(needle) {
-                return buffer[(u16::try_from(col).unwrap(), y)].style();
+            if let Some((prefix, _)) = row.split_once(needle) {
+                return buffer[(u16::try_from(prefix.width()).unwrap(), y)].style();
             }
         }
         panic!("needle {needle:?} not on screen");
@@ -1345,7 +1445,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn only_the_prompt_has_top_and_bottom_borders_without_a_title() {
+    fn only_the_prompt_is_framed_and_the_gutter_is_not_editable() {
         let mut app = test_app();
         let empty = draw(&mut app, 80, 20);
         assert!(empty.contains("Ask about the code"), "{empty}");
@@ -1359,13 +1459,13 @@ pub(crate) mod tests {
         assert!(!screen.contains(" conversation "), "{screen}");
         assert!(!screen.contains(" prompt "), "{screen}");
         for (y, row) in screen.lines().enumerate() {
-            if matches!(y, 15 | 17) {
-                assert_eq!(row, "─".repeat(80), "{screen}");
-            } else {
-                assert!(!row.contains('─'), "{screen}");
+            match y {
+                15 => assert_eq!(row, format!("╭{}╮", "─".repeat(78)), "{screen}"),
+                16 => assert_eq!(row, format!("│ ❯ {:74} │", "draft"), "{screen}"),
+                17 => assert_eq!(row, format!("╰{}╯", "─".repeat(78)), "{screen}"),
+                _ => assert!(!row.contains(['─', '│', '╭', '╮', '╰', '╯']), "{screen}"),
             }
         }
-        assert!(!screen.contains(['│', '┌', '┐', '└', '┘']), "{screen}");
         assert!(
             screen.lines().nth(2).unwrap().starts_with("  >> task"),
             "{screen}"
@@ -1375,11 +1475,9 @@ pub(crate) mod tests {
             screen.lines().nth(13).unwrap().trim().is_empty(),
             "{screen}"
         );
-        assert!(
-            screen.lines().nth(16).unwrap().starts_with(" draft"),
-            "{screen}"
-        );
+        assert_eq!(app.last_input_inner, Rect::new(4, 16, 74, 1));
         assert_eq!(app.last_transcript_inner, Rect::new(1, 1, 78, 12));
+        assert_eq!(style_of(&mut app, "❯").fg, CUPEL.popup_row.fg);
         assert_eq!(style_of(&mut app, "─").fg, CUPEL.input_border_idle.fg);
     }
 
@@ -3554,7 +3652,9 @@ events = true
         let screen = draw(&mut app, 80, 20);
         assert!(screen.contains("src/main.rs"), "popup missing:\n{screen}");
         assert!(
-            screen.lines().any(|row| row.starts_with("  src/main.rs ")),
+            screen
+                .lines()
+                .any(|row| row.starts_with("     src/main.rs ")),
             "popup starts at the input's padded left edge:\n{screen}"
         );
         assert!(
@@ -3562,7 +3662,7 @@ events = true
                 .lines()
                 .nth(14)
                 .unwrap()
-                .ends_with("Test Model (test) | thinking off "),
+                .ends_with("Test Model (test) · thinking off "),
             "autocomplete must not cover the model status:\n{screen}"
         );
     }
@@ -3800,8 +3900,9 @@ events = true
             let top = usize::from(inner.y);
             assert!(screen.lines().nth(top).unwrap().ends_with('█'), "{screen}");
             assert!(screen.contains("line0"), "{screen}");
-            for row in [top - 1, bottom + 1] {
-                assert!(screen.lines().nth(row).unwrap().ends_with('─'), "{screen}");
+            for (row, corner) in [(top - 1, '╮'), (bottom + 1, '╯')] {
+                let edge = if width >= 32 { corner } else { '─' };
+                assert!(screen.lines().nth(row).unwrap().ends_with(edge), "{screen}");
             }
         }
     }
@@ -4439,7 +4540,7 @@ events = true
         );
         assert!(
             screen.contains(&format!(
-                "12.3k in · 2.8k out · 32.1k cached | ctx 48.2k/{} ({}%) | $0.0000",
+                "12.3k in · 2.8k out · 32.1k cached | ctx 48.2k/{} ({}%) ▱▱▱▱▱▱▱▱▱▱ | $0.0000",
                 crate::token_count::format(app.agent.context_window()),
                 48_234 * 100 / app.agent.context_window(),
             )),
@@ -4559,12 +4660,13 @@ events = true
             run_command(&mut app, &format!("/model {id}"));
             let screen = draw(&mut app, 240, 20);
             let expected = format!(
-                "ctx 48.0k/{} plan ({}%) · max {} | $0.0000",
+                "ctx 48.0k/{} plan ({}%) · max {} ",
                 crate::token_count::format(model.context_window),
                 48_000 * 100 / model.context_window,
                 crate::token_count::format(max)
             );
             assert!(screen.contains(&expected), "{id}: {screen}");
+            assert!(screen.contains(" | $0.0000"), "{id}: {screen}");
         }
 
         let sonnet = row("claude-sonnet-5");
@@ -4591,8 +4693,16 @@ events = true
             model.max_context_window = maximum;
             app.agent.set_model(model.clone());
             let screen = draw(&mut app, 240, 20);
-            assert!(screen.contains("ctx 48.0k/272.0k (17%)"), "{screen}");
+            assert!(
+                screen.contains("ctx 48.0k/272.0k (17%) ▰▱▱▱▱▱▱▱▱▱"),
+                "{screen}"
+            );
             assert!(!screen.contains(" · max "), "{screen}");
+            let narrow = draw(&mut app, 30, 20);
+            assert_eq!(
+                narrow.lines().nth(18).unwrap().trim(),
+                "ctx 48.0k/272.0k (17%)"
+            );
         }
     }
 
@@ -5930,8 +6040,10 @@ events = true
         let screen = draw(&mut app, 80, 20);
         assert!(screen.contains("find the bug"), "{screen}");
         let editor_row = usize::from(app.last_input_inner.y);
-        assert!(
-            screen.lines().nth(editor_row).unwrap().trim().is_empty(),
+        let empty_editor = format!("│ ❯ {}│", " ".repeat(75));
+        assert_eq!(
+            screen.lines().nth(editor_row).unwrap(),
+            empty_editor,
             "{screen}"
         );
 
@@ -5940,8 +6052,9 @@ events = true
             app.on_event(event).await;
         }
         let screen = draw(&mut app, 80, 20);
-        assert!(
-            screen.lines().nth(editor_row).unwrap().trim().is_empty(),
+        assert_eq!(
+            screen.lines().nth(editor_row).unwrap(),
+            empty_editor,
             "{screen}"
         );
         let path = app
@@ -6008,18 +6121,20 @@ events = true
         let mut app = test_app();
         app.agent
             .set_thinking_level(Some(cupel_core::types::ThinkingLevel::High));
-        let label = "Test Model (test) | thinking high ";
+        let label = "Test Model (test) · thinking high ";
         for width in [40, 80, 120, 200] {
             let screen = draw(&mut app, width, 20);
             let rows = screen.lines().collect::<Vec<_>>();
-            let gap = " ".repeat(usize::from(width) - label.len());
-            assert_eq!(rows[14], format!("{gap}{label}"), "{screen}");
+            let project = if width == 40 { "" } else { " ◆ cupel   tmp" };
+            let gap = " ".repeat(usize::from(width) - label.width() - project.width());
+            assert_eq!(rows[14], format!("{project}{gap}{label}"), "{screen}");
             assert_eq!(
                 rows[15],
-                "─".repeat(usize::from(width)),
+                format!("╭{}╮", "─".repeat(usize::from(width) - 2)),
                 "model status has its own row above the prompt border"
             );
-            assert!(rows[18].starts_with(" 0 in ·"), "{screen}");
+            let usage = if width == 40 { " ctx 0/" } else { " 0 in ·" };
+            assert!(rows[18].starts_with(usage), "{screen}");
             assert!(
                 !rows[18].contains("Test Model") && !rows[18].contains("thinking"),
                 "{screen}"
@@ -7022,7 +7137,7 @@ events = true
         assert_eq!(rows[1].display, "arcade-light  - Arcade Light (light)");
     }
 
-    /// Style of the first ASCII occurrence, using the event loop's render path.
+    /// Style of the first occurrence, using the event loop's render path.
     fn sessions_style_of(
         sessions: &mut crate::sessions::Sessions,
         needle: &str,
@@ -7037,8 +7152,8 @@ events = true
             let row: String = (0..buffer.area.width)
                 .map(|x| buffer[(x, y)].symbol())
                 .collect();
-            if let Some(col) = row.find(needle) {
-                return buffer[(u16::try_from(col).unwrap(), y)].style();
+            if let Some((prefix, _)) = row.split_once(needle) {
+                return buffer[(u16::try_from(prefix.width()).unwrap(), y)].style();
             }
         }
         panic!("needle {needle:?} not on screen");
@@ -7763,7 +7878,11 @@ events = true
         let mut app = test_app();
         let _answer = open_question(&mut app);
         let screen = draw(&mut app, 100, 30);
-        assert!(!screen.contains(['│', '┌', '┐', '└', '┘']), "{screen}");
+        let above_prompt = screen.split_once('╭').unwrap().0;
+        assert!(
+            !above_prompt.contains(['│', '┌', '┐', '└', '┘']),
+            "{screen}"
+        );
         let rows: Vec<&str> = screen.lines().collect();
         let top = rows
             .iter()
