@@ -152,7 +152,7 @@ fn parse(
 
 pub(in crate::mcp) fn cursor(params: &Value) -> Result<Option<String>, EventError> {
     match params.get("cursor") {
-        Some(Value::Null) => Ok(None),
+        None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) if s.len() <= MAX_CURSOR_BYTES => Ok(Some(s.clone())),
         _ => Err(EventError::InvalidReply),
     }
