@@ -517,12 +517,8 @@ fn split_list_marker(text: &str) -> Option<(String, &str)> {
     None
 }
 
-/// One line inside a fenced block, monospace is inherent in a terminal,
-/// so the "code look" is a full width panel every wrapped chunk is
-/// padded to the terminal width so the background forms one surface
-/// (a bg colors only the cells under its own characters).
+/// Pad wrapped code to the full width so themes with a background fill each row.
 fn push_code_line(out: &mut Vec<Line<'static>>, line: &str, width: usize, theme: &Theme) {
-    // Fenced code uses the same panel in every kind of cell.
     let style = theme.md_code_block;
     if width == 0 {
         out.push(Line::from(Span::styled(String::new(), style)));
@@ -1132,7 +1128,7 @@ mod tests {
                 .add_modifier
                 .contains(Modifier::BOLD)
         );
-        assert_ne!(style_of(&lines, "prose").bg, CUPEL.md_code_block.bg);
+        assert_ne!(style_of(&lines, "prose").fg, CUPEL.md_code_block.fg);
     }
 
     #[test]

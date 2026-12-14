@@ -228,14 +228,10 @@ mod tests {
         let buffer = draw(&mut app, 80);
         assert!(app.mouse_captured);
         assert_eq!(app.selected_cell, None);
-        assert_eq!(
-            buffer[(inner.x + 6, inner.y)].bg,
-            CUPEL.selected.bg.unwrap()
-        );
-        assert_ne!(
-            buffer[(inner.x + 5, inner.y)].bg,
-            CUPEL.selected.bg.unwrap()
-        );
+        let selected = &buffer[(inner.x + 6, inner.y)];
+        assert_eq!(Some(selected.fg), CUPEL.selected.fg);
+        assert_eq!(selected.bg, Color::Reset);
+        assert_ne!(buffer[(inner.x + 5, inner.y)].fg, selected.fg);
         mouse(
             &mut app,
             MouseEventKind::Up(MouseButton::Left),
