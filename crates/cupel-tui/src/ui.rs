@@ -1320,42 +1320,45 @@ pub(crate) mod tests {
 
         let task = style_of(&mut app, "the task");
         assert_eq!(task.fg, CUPEL.task.fg);
-        assert_eq!(task.bg, Some(Color::Reset));
+        assert_eq!(task.bg, CUPEL.task.bg);
 
         assert_eq!(style_of(&mut app, "pondering").fg, CUPEL.reasoning.fg);
 
         let answer = style_of(&mut app, "the answer");
-        assert_eq!(
-            (answer.fg, answer.bg),
-            (Some(Color::Reset), Some(Color::Reset))
-        );
+        assert_eq!((answer.fg, answer.bg), (CUPEL.answer.fg, CUPEL.answer.bg));
+        assert_ne!(answer.bg, task.bg);
         let label = style_of(&mut app, "cupel:");
         assert_eq!(label.fg, CUPEL.answer_label.fg);
-        assert_eq!(label.bg, Some(Color::Reset));
+        assert_eq!(label.bg, answer.bg);
     }
 
     #[test]
-    fn user_code_uses_a_distinct_foreground_without_changing_the_editor() {
+    fn submitted_markdown_and_syntax_colors_leave_the_editor_literal() {
         let mut app = test_app();
         app.transcript.push(Cell::User {
             text:
-                "# User task\nplain **bold** and *italic* with `code`\n```rust\nfn main() {}\n```"
+                "# User task\nplain **bold** and *italic* with `code`\n```rust\nlet name = \"cupel\"; // note\n```"
                     .into(),
         });
         app.input.insert_str("**draft** `raw`");
         let screen = draw(&mut app, 80, 24);
-        assert!(screen.contains("❯ # User task"), "{screen}");
+        assert!(screen.contains("❯ User task"), "{screen}");
         assert!(
-            screen.contains("plain **bold** and *italic* with code"),
+            screen.contains("plain bold and italic with code"),
             "{screen}"
         );
         assert_eq!(style_of(&mut app, "code").fg, CUPEL.md_code.fg);
-        assert!(screen.contains("fn main() {}"), "{screen}");
+        assert!(screen.contains("let name = \"cupel\"; // note"), "{screen}");
         assert!(!screen.contains("```"), "{screen}");
-        let prose = style_of(&mut app, "**bold**");
+        let prose = style_of(&mut app, "bold");
         assert_eq!(prose.fg, CUPEL.task.fg);
-        assert_eq!(prose.bg, Some(Color::Reset));
-        assert!(!prose.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(prose.bg, CUPEL.task.bg);
+        assert!(prose.add_modifier.contains(Modifier::BOLD));
+        assert!(
+            style_of(&mut app, "italic")
+                .add_modifier
+                .contains(Modifier::ITALIC)
+        );
         assert!(
             screen.contains("**draft** `raw`"),
             "the prompt stays raw:\n{screen}"
@@ -1364,15 +1367,19 @@ pub(crate) mod tests {
         assert_eq!(prompt.fg, Some(Color::Reset));
         assert_eq!(prompt.bg, Some(Color::Reset));
         assert!(!prompt.add_modifier.contains(Modifier::BOLD));
-        let code = style_of(&mut app, "fn main");
-        assert_eq!(code.fg, CUPEL.md_code_block.fg);
-        assert_ne!(code.fg, prose.fg);
-        assert_eq!(code.bg, Some(Color::Reset));
+        let keyword = style_of(&mut app, "let name");
+        let string = style_of(&mut app, "cupel\"");
+        let comment = style_of(&mut app, "note");
+        assert_ne!(keyword.fg, string.fg);
+        assert_ne!(string.fg, comment.fg);
+        assert_ne!(keyword.fg, comment.fg);
+        assert_ne!(keyword.bg, prose.bg);
+        assert_eq!(keyword.bg, CUPEL.md_code_block.bg);
         app.selected_cell = Some(0);
-        for text in ["bold", "fn main"] {
+        for (text, bg) in [("bold", prose.bg), ("let name", keyword.bg)] {
             let selected = style_of(&mut app, text);
             assert_eq!(selected.fg, CUPEL.selected.fg);
-            assert_eq!(selected.bg, Some(Color::Reset));
+            assert_eq!(selected.bg, bg);
         }
     }
 
@@ -6750,7 +6757,7 @@ events = true
         assert!(!screen.contains("# Fazit"), "hashes are chrome: {screen}");
         assert!(!screen.contains("**"), "delimiters are consumed: {screen}");
         let prose = style_of(&mut app, "plain text");
-        assert_eq!(prose.fg, Some(Color::Reset));
+        assert_eq!(prose.fg, CUPEL.answer.fg);
         assert!(!prose.add_modifier.contains(Modifier::BOLD));
         assert_eq!(style_of(&mut app, "cupel:").fg, CUPEL.answer_label.fg);
         let weight = style_of(&mut app, "weight");
@@ -6760,7 +6767,7 @@ events = true
         app.selected_cell = Some(0);
         let selected = style_of(&mut app, "weight");
         assert_eq!(selected.fg, CUPEL.selected.fg);
-        assert_eq!(selected.bg, Some(Color::Reset));
+        assert_eq!(selected.bg, CUPEL.answer.bg);
         assert!(selected.add_modifier.contains(Modifier::BOLD));
     }
 
@@ -7235,7 +7242,7 @@ events = true
     }
 
     #[test]
-    fn cupel_keeps_the_terminal_background_and_file_themes_paint_every_cell() {
+    fn message_fills_cover_the_frame_interior_and_leave_the_surroundings_alone() {
         use crate::sessions::Sessions;
         for theme in &crate::theme::example_themes() {
             let mut sessions = Sessions::new(test_app());
@@ -7260,9 +7267,21 @@ events = true
                 .map(ratatui::buffer::Cell::symbol)
                 .collect();
             assert!(screen.contains("help"), "{screen}");
-            for cell in &buffer.content {
+            for x in 2..98 {
+                assert_eq!(Some(buffer[(x, 2)].bg), theme.task.bg, "{}", theme.id);
+                assert_eq!(Some(buffer[(x, 6)].bg), theme.answer.bg, "{}", theme.id);
+                let code_bg = if (3..97).contains(&x) {
+                    theme.md_code_block.bg
+                } else {
+                    theme.answer.bg
+                };
+                assert_eq!(Some(buffer[(x, 7)].bg), code_bg, "{}", theme.id);
+            }
+            for (index, cell) in buffer.content.iter().enumerate() {
                 if theme.appearance == crate::theme::Appearance::Terminal {
-                    assert_eq!(cell.bg, Color::Reset, "{cell:?}");
+                    if !matches!(index / 100, 2 | 6 | 7) || !(2..98).contains(&(index % 100)) {
+                        assert_eq!(cell.bg, Color::Reset, "{cell:?}");
+                    }
                     assert!(!cell.modifier.contains(Modifier::REVERSED), "{cell:?}");
                 } else {
                     assert_ne!(cell.bg, Color::Reset, "{}: {screen}", theme.id);

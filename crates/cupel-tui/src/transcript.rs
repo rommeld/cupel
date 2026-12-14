@@ -939,6 +939,9 @@ fn cell_lines(cell: &Cell, width: usize, theme: &Theme) -> Vec<Line<'static>> {
         Cell::Answer { text } => {
             out.push(plain_header("cupel:", width, theme.answer_label));
             out.extend(crate::markdown::render(text, width, theme.answer, theme));
+            for line in &mut out {
+                line.style = theme.answer.patch(line.style);
+            }
         }
         Cell::Thinking { text, collapsed } => {
             out.extend(reasoning_lines(text, *collapsed, width, theme));
@@ -1052,7 +1055,7 @@ fn reasoning_title(line: &str) -> Option<&str> {
 fn user_lines(text: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
     let gutter = PROMPT.width();
     let content_width = width.saturating_sub(gutter + 1).max(1);
-    crate::markdown::render_user_request(text, content_width, theme)
+    crate::markdown::render(text, content_width, theme.task, theme)
         .into_iter()
         .enumerate()
         .map(|(index, mut line)| {
@@ -1458,16 +1461,17 @@ mod tests {
         let prose = &rendered.lines[1];
         assert_eq!(
             line_text(prose).trim_end(),
-            "  ❯ plain **bold** and *italic* with code"
+            "  ❯ plain bold and italic with code"
         );
         assert_eq!(prose.spans[0].content, " ", "space for the left border");
         assert_eq!(prose.spans[1].content, " ❯ ");
         assert_eq!(prose.spans[1].style, CUPEL.prompt);
         for span in &prose.spans[2..] {
-            let expected = if span.content == "code" {
-                CUPEL.task.patch(CUPEL.md_code)
-            } else {
-                CUPEL.task
+            let expected = match span.content.as_ref() {
+                "code" => CUPEL.task.patch(CUPEL.md_code),
+                "bold" => CUPEL.task.patch(CUPEL.md_bold),
+                "italic" => CUPEL.task.patch(CUPEL.md_italic),
+                _ => CUPEL.task,
             };
             assert_eq!(prose.style.patch(span.style), expected);
         }
@@ -1476,9 +1480,10 @@ mod tests {
         let code = fenced
             .spans
             .iter()
-            .find(|span| span.content.contains("fn main"))
+            .find(|span| span.content.contains("fn"))
             .unwrap();
-        assert_eq!(fenced.style.patch(code.style), CUPEL.md_code_block);
+        assert_eq!(code.style.bg, CUPEL.md_code_block.bg);
+        assert_ne!(code.style.fg, CUPEL.md_code_block.fg);
         assert_eq!(
             transcript.copy_text(0),
             Some(source),
@@ -1487,7 +1492,7 @@ mod tests {
     }
 
     #[test]
-    fn user_messages_keep_unfenced_text_literal() {
+    fn incomplete_user_markdown_renders_like_answers_and_copies_verbatim() {
         for source in [
             "```rust\n    let x = 1;\n    let y = 2;",
             "    let x = 1;\n    let y = 2;\n```",
@@ -1503,22 +1508,19 @@ mod tests {
             };
             let rendered = transcript.to_lines(48, None, &CUPEL);
             let rows = &rendered.lines[1..rendered.lines.len() - 1];
-            let text: Vec<String> = rows
-                .iter()
-                .map(|line| line_text(line).trim_end().chars().skip(4).collect())
-                .collect();
-            assert_eq!(text, source.split('\n').collect::<Vec<_>>(), "{source:?}");
-            assert!(
-                rows.iter()
-                    .flat_map(|line| &line.spans[2..])
-                    .all(|span| { CUPEL.task.patch(span.style) == CUPEL.task })
-            );
+            let answer = crate::markdown::render(source, 42, CUPEL.answer, &CUPEL);
+            assert_eq!(rows.len(), answer.len());
+            for (row, expected) in rows.iter().zip(answer) {
+                let text: String = line_text(row).chars().skip(4).collect();
+                assert_eq!(text.trim_end(), line_text(&expected).trim_end());
+            }
+            assert_eq!(transcript.copy_text(0), Some(source));
         }
     }
 
     #[test]
     fn fenced_code_works_in_user_prompts_assistant_messages_and_answers() {
-        let source = "````rust\n    **literal**\n\n```not a closer\n````\n**prose**";
+        let source = "````unknown-language\n    **literal**\n\n```not a closer\n````\n**prose**";
         for cell in [
             Cell::User {
                 text: source.into(),
@@ -1551,14 +1553,13 @@ mod tests {
                     .lines
                     .iter()
                     .flat_map(|line| &line.spans)
-                    .find(|span| span.content == if is_user { "**prose**" } else { "prose" })
+                    .find(|span| span.content == "prose")
                     .unwrap();
-                assert_eq!(
+                assert!(
                     prose
                         .style
                         .add_modifier
-                        .contains(ratatui::style::Modifier::BOLD),
-                    !is_user
+                        .contains(ratatui::style::Modifier::BOLD)
                 );
                 if is_user {
                     assert_eq!(

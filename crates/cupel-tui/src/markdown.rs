@@ -9,44 +9,32 @@
 //! Styling model, every accent is a patch onto the cell's base style
 //! (patch set fields win, unset fields inherit), so plain text
 //! renders byte identical to the pre markdown path. Under CUPEL an Answer
-//! cell keeps the terminal foreground under bold/italic, palette themes give
+//! cell keeps its foreground under bold/italic, palette themes give
 //! headings, bold, and italic their own colors, like Zed's editor.
 //! Streaming, to_lines re renders every frame, so a not yet closed `**`
 //! or ``` simply styles the rest of the line/cell until the closing
 //! delimiter arrives the next delta self corrects it.
 
-use ratatui::style::{Modifier, Style};
+use std::sync::LazyLock;
+
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
+use syntect::easy::HighlightLines;
+use syntect::highlighting::ThemeSet;
+use syntect::parsing::SyntaxSet;
 use unicode_width::UnicodeWidthChar;
 
 use crate::terminal_text::sanitize;
-use crate::theme::Theme;
-use crate::transcript;
+use crate::theme::{Appearance, Theme, readable_on};
 
-enum RenderMode {
-    Markdown,
-    UserPrompt,
-}
+static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_nonewlines);
+static CODE_THEMES: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
 
 /// Render markdown into wrapped, styled lines for one transcript cell. `base` is the
 /// cell's identity style (`task`, `assistant`, `answer`), and `theme` supplies the
 /// markdown accents.
 #[must_use]
 pub fn render(text: &str, width: usize, base: Style, theme: &Theme) -> Vec<Line<'static>> {
-    render_with_mode(text, width, base, theme, RenderMode::Markdown)
-}
-
-pub(crate) fn render_user_request(text: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
-    render_with_mode(text, width, theme.task, theme, RenderMode::UserPrompt)
-}
-
-fn render_with_mode(
-    text: &str,
-    width: usize,
-    base: Style,
-    theme: &Theme,
-    mode: RenderMode,
-) -> Vec<Line<'static>> {
     let mut out = Vec::new();
     let text = sanitize(text);
     let lines: Vec<&str> = text.split('\n').collect();
@@ -54,16 +42,15 @@ fn render_with_mode(
     let mut i = 0;
     while i < lines.len() {
         let trimmed = lines[i].trim_start();
-        if let Some((opening_index, opening_length)) = code_fence {
+        if let Some((opening_length, highlighter)) = &mut code_fence {
             // A closing fence has no info string and must be at least as
             // long as its opener. Other backtick lines remain literal code.
             if backtick_fence(trimmed)
-                .is_some_and(|(length, rest)| length >= opening_length && rest.trim().is_empty())
+                .is_some_and(|(length, rest)| length >= *opening_length && rest.trim().is_empty())
             {
-                for line in &lines[opening_index + 1..i] {
-                    push_code_line(&mut out, line, width, theme);
-                }
                 code_fence = None;
+            } else {
+                push_code_line(&mut out, lines[i], width, theme, highlighter);
             }
             i += 1;
             continue;
@@ -71,13 +58,7 @@ fn render_with_mode(
         if let Some((length, info)) = backtick_fence(trimmed)
             && !info.contains('`')
         {
-            // The optional language tag is accepted but not highlighted.
-            code_fence = Some((i, length));
-            i += 1;
-            continue;
-        }
-        if matches!(mode, RenderMode::UserPrompt) {
-            push_prompt_line(&mut out, lines[i], width, theme);
+            code_fence = Some((length, code_highlighter(info, theme.appearance)));
             i += 1;
             continue;
         }
@@ -93,64 +74,21 @@ fn render_with_mode(
         render_block_line(&mut out, lines[i], width, base, theme);
         i += 1;
     }
-    if let Some((opening_index, _)) = code_fence {
-        match mode {
-            RenderMode::Markdown => {
-                for line in &lines[opening_index + 1..] {
-                    push_code_line(&mut out, line, width, theme);
-                }
-            }
-            RenderMode::UserPrompt => {
-                for line in &lines[opening_index..] {
-                    push_plain_line(&mut out, line, width, base);
-                }
-            }
-        }
-    }
     if out.is_empty() {
         out.push(Line::default());
     }
     out
 }
 
-fn push_plain_line(out: &mut Vec<Line<'static>>, line: &str, width: usize, style: Style) {
-    let chunks = transcript::wrap_line(line, width);
-    out.extend(chunks.into_iter().map(|chunk| Line::styled(chunk, style)));
-}
-
-/// Submitted prose stays literal except for complete single-backtick code spans.
-fn push_prompt_line(out: &mut Vec<Line<'static>>, line: &str, width: usize, theme: &Theme) {
-    let mut segments = Vec::new();
-    let mut plain_start = 0;
-    let mut opener = None;
-    for (tick, _) in line.match_indices('`') {
-        let before = &line[..tick];
-        if before.ends_with('`') || line[tick + 1..].starts_with('`') {
-            continue;
-        }
-        if let Some(start) = opener.take() {
-            segments.push((line[plain_start..start].to_owned(), theme.task));
-            segments.push((
-                line[start + 1..tick].to_owned(),
-                theme.task.patch(theme.md_code),
-            ));
-            plain_start = tick + 1;
-        } else if before
-            .bytes()
-            .rev()
-            .take_while(|&b| b == b'\\')
-            .count()
-            .is_multiple_of(2)
-        {
-            opener = Some(tick);
-        }
-    }
-    if segments.is_empty() {
-        push_plain_line(out, line, width, theme.task);
+fn code_highlighter(info: &str, appearance: Appearance) -> Option<HighlightLines<'static>> {
+    let token = info.split_whitespace().next()?;
+    let syntax = SYNTAXES.find_syntax_by_token(token)?;
+    let name = if appearance == Appearance::Light {
+        "InspiredGitHub"
     } else {
-        segments.push((line[plain_start..].to_owned(), theme.task));
-        push_wrapped_spans(out, segments, width, None, 0);
-    }
+        "base16-ocean.dark"
+    };
+    Some(HighlightLines::new(syntax, CODE_THEMES.themes.get(name)?))
 }
 
 /// Split a backtick fence into its length and optional trailing text.
@@ -198,7 +136,8 @@ fn inline_spans(text: &str, base: Style, theme: &Theme) -> Vec<(String, Style)> 
         // Inside inline code nothing is special except the closing tick.
         if code {
             if c == '`' {
-                flush(&mut segments, &mut current, base.patch(theme.md_code));
+                let style = inline_style(base, bold, italic, strike, theme);
+                flush(&mut segments, &mut current, style.patch(theme.md_code));
                 code = false;
             } else {
                 current.push(c);
@@ -257,7 +196,7 @@ fn inline_spans(text: &str, base: Style, theme: &Theme) -> Vec<(String, Style)> 
             '[' => match parse_link(&chars[i..]) {
                 Some((label, url, consumed)) => {
                     flush(&mut segments, &mut current, style);
-                    segments.push((label.clone(), base.patch(theme.md_link)));
+                    segments.push((label.clone(), style.patch(theme.md_link)));
                     if !url.is_empty() && url != label {
                         segments.push((format!(" ({url})"), base.patch(theme.md_link_url)));
                     }
@@ -276,7 +215,7 @@ fn inline_spans(text: &str, base: Style, theme: &Theme) -> Vec<(String, Style)> 
     }
     // An unclosed code span keeps the code style see the module doc.
     let final_style = if code {
-        base.patch(theme.md_code)
+        inline_style(base, bold, italic, strike, theme).patch(theme.md_code)
     } else {
         inline_style(base, bold, italic, strike, theme)
     };
@@ -518,7 +457,13 @@ fn split_list_marker(text: &str) -> Option<(String, &str)> {
 }
 
 /// Pad wrapped code to the full width so themes with a background fill each row.
-fn push_code_line(out: &mut Vec<Line<'static>>, line: &str, width: usize, theme: &Theme) {
+fn push_code_line(
+    out: &mut Vec<Line<'static>>,
+    line: &str,
+    width: usize,
+    theme: &Theme,
+    highlighter: &mut Option<HighlightLines<'_>>,
+) {
     let style = theme.md_code_block;
     if width == 0 {
         out.push(Line::from(Span::styled(String::new(), style)));
@@ -527,21 +472,37 @@ fn push_code_line(out: &mut Vec<Line<'static>>, line: &str, width: usize, theme:
     // Drop padding in tiny panes so a double-width character can still fit.
     let padding = usize::from(width >= 4);
     let budget = width - 2 * padding;
-    let emit = |out: &mut Vec<Line<'static>>, chunk: String, columns: usize| {
-        out.push(Line::from(Span::styled(
-            format!(
-                "{}{chunk}{}",
-                " ".repeat(padding),
-                " ".repeat(width - padding - columns)
-            ),
-            style,
-        )));
+    let mut emit = |chunk: &mut Vec<(char, Style)>, columns: usize| {
+        chunk.extend(std::iter::repeat_n((' ', style), width - padding - columns));
+        out.push(Line::from(group_runs(chunk)));
+        chunk.clear();
+        chunk.resize(padding, (' ', style));
     };
+    // Avoid regex work on minified lines. After a skipped line the parser
+    // no longer knows the scope, so keep the rest of this fence plain.
+    let mut runs = vec![(style, line)];
+    if let Some(parser) = highlighter {
+        if line.len() <= 4096
+            && let Ok(tokens) = parser.highlight_line(line, &SYNTAXES)
+        {
+            runs.clear();
+            for (token, text) in tokens {
+                let c = token.foreground;
+                let fg = readable_on(Color::Rgb(c.r, c.g, c.b), style.bg.unwrap_or(Color::Reset));
+                runs.push((style.fg(fg), text));
+            }
+        } else {
+            *highlighter = None;
+        }
+    }
     // Wrap by display columns, not words: every source space belongs to
     // the code, including indentation and whitespace at wrap boundaries.
-    let mut chunk = String::new();
+    let mut chunk = vec![(' ', style); padding];
     let mut columns = 0;
-    for c in line.chars() {
+    for (c, token_style) in runs
+        .into_iter()
+        .flat_map(|(style, text)| text.chars().map(move |c| (c, style)))
+    {
         let char_width = c.width().unwrap_or(0);
         // A two-column glyph cannot be displayed in a one-column pane.
         let (c, char_width) = if char_width > budget {
@@ -550,13 +511,13 @@ fn push_code_line(out: &mut Vec<Line<'static>>, line: &str, width: usize, theme:
             (c, char_width)
         };
         if columns + char_width > budget {
-            emit(out, core::mem::take(&mut chunk), columns);
+            emit(&mut chunk, columns);
             columns = 0;
         }
-        chunk.push(c);
+        chunk.push((c, token_style));
         columns += char_width;
     }
-    emit(out, chunk, columns);
+    emit(&mut chunk, columns);
 }
 
 /// A separator row, pipes, dashes, colons, spaces and at least one dash.
