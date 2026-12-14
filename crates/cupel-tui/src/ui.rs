@@ -325,6 +325,7 @@ fn render_transcript(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &T
         Paragraph::new(app.last_transcript_lines[start..end].to_vec()),
         inner,
     );
+    render_transcript_frames(frame, app, start..end, theme);
     if let Some(selection) = &app.text_selection {
         selection.highlight(frame.buffer_mut(), inner, start, theme.selected);
     }
@@ -342,7 +343,7 @@ fn render_transcript(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &T
         frame.buffer_mut().set_style(highlight, theme.scroll_marker);
     }
 
-    // The scrollbar rides the frame's right edge. Rendered only when there is
+    // The scrollbar rides the viewport's right edge. Rendered only when there is
     // something to scroll a permanently full bar would read as
     // decoration.
     let scrollbar_area = if total > height && height > 0 && !area.is_empty() {
@@ -378,6 +379,55 @@ fn render_transcript(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &T
             1,
         );
         frame.render_widget(marker, app.more_area);
+    }
+}
+
+fn render_transcript_frames(
+    frame: &mut Frame<'_>,
+    app: &App,
+    visible: std::ops::Range<usize>,
+    theme: &Theme,
+) {
+    let inner = app.last_transcript_inner;
+    let width = usize::from(inner.width);
+    let border = ratatui::symbols::border::ROUNDED;
+    let style = Style::reset().patch(theme.base).patch(theme.pane_border);
+    let buffer = frame.buffer_mut();
+    for (offset, row) in visible.enumerate() {
+        let Some(cell) = app.last_line_cells[row] else {
+            continue;
+        };
+        if app.transcript.cells()[cell].frame_inset(width) == 0 {
+            continue;
+        }
+        let Some((first, count)) = app.transcript_cache.cell_range(cell) else {
+            continue;
+        };
+        let y = inner.y + offset as u16;
+        // Use the full cell's range so scrolling never turns a clipped body
+        // row into a top or bottom edge.
+        let edge = if row == first {
+            Some((border.top_left, border.horizontal_top, border.top_right))
+        } else if row == first + count - 1 {
+            Some((
+                border.bottom_left,
+                border.horizontal_bottom,
+                border.bottom_right,
+            ))
+        } else {
+            None
+        };
+        if let Some((left, rule, right)) = edge {
+            buffer.set_string(
+                inner.x,
+                y,
+                format!("{left}{}{right}", rule.repeat(width - 2)),
+                style,
+            );
+        } else {
+            buffer.set_string(inner.x, y, border.vertical_left, style);
+            buffer.set_string(inner.right() - 1, y, border.vertical_right, style);
+        }
     }
 }
 
@@ -920,45 +970,53 @@ fn usage_line(app: &App, width: usize, theme: &Theme) -> Line<'static> {
     let percent_label = Span::styled(format!("({percent}%)"), accent);
     let maximum = Span::styled(maximum_segment, theme.chrome);
 
-    // Fit whole groups, prioritizing the current context over session totals.
-    let mut line = Line::raw(" ");
-    let context_width = 1 + context.width() + percent_label.width() + maximum.width();
-    if context_width > width {
-        return Line::styled(format!(" ctx {percent}%"), accent);
-    }
-    // Before the first turn the context meter is useful, a row of zeros isn't.
     let totals = app.session_totals();
+    let tokens = Span::styled(
+        format!(
+            "{} in · {} out · {} cached | ",
+            crate::token_count::format(totals.input),
+            crate::token_count::format(totals.output),
+            crate::token_count::format(totals.cache_read),
+        ),
+        theme.chrome,
+    );
+    let cost = Span::styled(format!(" | ${:.4}", totals.cost), theme.base);
     let worked = app.working_time();
-    let (tokens, cost, time) = if !app.is_running()
+    let time = if !app.is_running()
         && worked.is_zero()
         && totals == UsageTotals::default()
         && app.context_tokens == 0
     {
-        (Span::default(), Span::default(), Span::default())
+        Span::default()
     } else {
-        (
-            Span::styled(
-                format!(
-                    "{} in · {} out · {} cached | ",
-                    crate::token_count::format(totals.input),
-                    crate::token_count::format(totals.output),
-                    crate::token_count::format(totals.cache_read),
-                ),
-                theme.chrome,
-            ),
-            Span::styled(format!(" | ${:.4}", totals.cost), theme.base),
-            Span::styled(format!(" | time {}", format_elapsed(worked)), theme.chrome),
-        )
+        Span::styled(format!(" | time {}", format_elapsed(worked)), theme.chrome)
     };
-    let with_totals = context_width + tokens.width() + cost.width();
-    if with_totals <= width {
+
+    // Keep at least the context percentage. Shorten context before dropping
+    // the token counts, and keep cost on its own if the counts won't fit.
+    let compact = Span::styled(format!("ctx {percent}%"), accent);
+    let compact_width = 1 + compact.width();
+    let full_width = 1 + context.width() + percent_label.width() + maximum.width();
+    let totals_width = tokens.width() + cost.width();
+    let reserved = [totals_width, cost.width()]
+        .into_iter()
+        .find(|&group| compact_width + group <= width)
+        .unwrap_or(0);
+    let full_context = full_width + reserved <= width;
+
+    let mut line = Line::raw(" ");
+    if reserved == totals_width {
         line.push_span(tokens);
     }
-    line.push_span(context);
-    line.push_span(percent_label);
-    line.push_span(maximum);
+    if full_context {
+        line.push_span(context);
+        line.push_span(percent_label);
+        line.push_span(maximum);
+    } else {
+        line.push_span(compact);
+    }
     const SEGMENTS: usize = 10;
-    if with_totals + time.width() + 1 + SEGMENTS <= width {
+    if full_context && line.width() + cost.width() + time.width() + 1 + SEGMENTS <= width {
         let filled = percent.min(100) as usize * SEGMENTS / 100;
         line.push_span(" ");
         line.push_span(Span::styled("▰".repeat(filled), accent));
@@ -1344,8 +1402,9 @@ pub(crate) mod tests {
             );
             assert!(app.last_line_cells.iter().all(|cell| *cell == Some(0)));
             assert_eq!(app.transcript.copy_text(0), Some(source.as_str()));
+            let lines = &app.last_transcript_lines;
             assert!(
-                app.last_transcript_lines
+                lines[1..lines.len() - 1]
                     .iter()
                     .flat_map(|line| &line.spans)
                     .all(|span| span.style.fg == CUPEL.selected.fg)
@@ -1517,7 +1576,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn welcome_gives_way_to_a_borderless_chat_aligned_with_the_framed_prompt() {
+    fn welcome_gives_way_to_a_framed_request_and_editor() {
         let mut app = test_app();
         assert!(!draw(&mut app, 28, 20).contains("/help"));
         assert!(!draw(&mut app, 80, 14).contains("/help"));
@@ -1535,20 +1594,13 @@ pub(crate) mod tests {
         assert!(!screen.contains("Ask about the code"), "{screen}");
         assert!(!screen.contains(" conversation "), "{screen}");
         assert!(!screen.contains(" prompt "), "{screen}");
-        assert!(
-            screen
-                .lines()
-                .take(15)
-                .all(|row| !row.contains(['─', '│', '╭', '╮', '╰', '╯'])),
-            "{screen}"
-        );
         assert!(screen.lines().nth(16).unwrap().starts_with("│ ❯ draft"));
         assert_eq!(
             screen.lines().nth(17).unwrap(),
             format!("╰{}╯", "─".repeat(78))
         );
         assert!(
-            screen.lines().nth(2).unwrap().starts_with("  ❯ task"),
+            screen.lines().nth(2).unwrap().starts_with(" │ ❯ task"),
             "{screen}"
         );
         assert!(screen.lines().next().unwrap().trim().is_empty(), "{screen}");
@@ -1576,13 +1628,14 @@ pub(crate) mod tests {
         let screen = draw(&mut app, 80, 20);
         assert_eq!(app.last_transcript_inner, Rect::new(1, 1, 78, 12));
         assert!(
-            screen.lines().nth(1).unwrap().starts_with(" line 9"),
+            screen.lines().nth(1).unwrap().starts_with(" │ line 10"),
             "{screen}"
         );
         assert!(
-            screen.lines().nth(12).unwrap().starts_with(" line 20"),
+            screen.lines().nth(11).unwrap().starts_with(" │ line 20"),
             "{screen}"
         );
+        assert!(screen.lines().nth(12).unwrap().starts_with(" ╰─"));
         for y in [0, 13] {
             // The scrollbar may occupy the right edge, text stays inside the padding.
             assert!(
@@ -1823,22 +1876,19 @@ pub(crate) mod tests {
                 let screen = draw(&mut app, width, 20);
                 let status_row = screen.lines().nth(18).expect("footer status row");
                 let hints = screen.lines().last().unwrap();
+                assert!(
+                    status_row.starts_with(" 0 in · 0 out · 0 cached | ctx "),
+                    "{screen}"
+                );
+                assert!(status_row.contains(" | $0.0000"), "{screen}");
                 if running {
-                    assert!(
-                        status_row.starts_with(" 0 in · 0 out · 0 cached | ctx "),
-                        "{screen}"
-                    );
                     assert!(status_row.contains(" | time 0s"), "{screen}");
                     assert!(
                         hints.starts_with(" Enter queue · Ctrl+Enter steer now · Ctrl+C stop"),
                         "{screen}"
                     );
                 } else {
-                    assert!(status_row.starts_with(" ctx 0/"), "{screen}");
-                    assert!(
-                        !status_row.contains("cached") && !status_row.contains('$'),
-                        "{screen}"
-                    );
+                    assert!(!status_row.contains(" | time"), "{screen}");
                     assert!(!hints.contains("steer"), "{screen}");
                 }
             }
@@ -4620,23 +4670,29 @@ events = true
             assistant.usage.output = 2_789;
             assistant.usage.reasoning = Some(1_234);
             assistant.usage.cache_read = 32_100;
+            assistant.usage.cost.total = 1.23456;
         }
         app.on_agent_event(Some(AgentEvent::MessageEnd { message }))
             .await;
 
         let screen = draw(&mut app, 240, 20);
         assert!(
-            screen.contains("[12.3k in / 2.8k out (1.2k reasoning) / 32.1k cached, $0.0000]"),
+            screen.contains("[12.3k in / 2.8k out (1.2k reasoning) / 32.1k cached, $1.2346]"),
             "{screen}"
         );
+        let window = app.agent.context_window();
+        let percent = 48_234 * 100 / window;
+        let footer = screen.lines().nth(18).expect("footer status row");
         assert!(
-            screen.contains(&format!(
-                "12.3k in · 2.8k out · 32.1k cached | ctx 48.2k/{} ({}%) ▱▱▱▱▱▱▱▱▱▱ | $0.0000",
-                crate::token_count::format(app.agent.context_window()),
-                48_234 * 100 / app.agent.context_window(),
+            footer.contains(&format!(
+                "12.3k in · 2.8k out · 32.1k cached | ctx 48.2k/{} ({percent}%) ▱▱▱▱▱▱▱▱▱▱ | $1.2346",
+                crate::token_count::format(window),
             )),
             "{screen}"
         );
+        let compact = format!(" 12.3k in · 2.8k out · 32.1k cached | ctx {percent}% | $1.2346");
+        let screen = draw(&mut app, compact.width() as u16, 20);
+        assert_eq!(screen.lines().nth(18), Some(compact.as_str()), "{screen}");
         assert_eq!(app.context_tokens, 48_234);
         assert_eq!(app.session_totals().input, 12_345);
     }
@@ -4789,10 +4845,10 @@ events = true
                 "{screen}"
             );
             assert!(!screen.contains(" · max "), "{screen}");
-            let narrow = draw(&mut app, 30, 20);
+            let narrow = draw(&mut app, 35, 20);
             assert_eq!(
                 narrow.lines().nth(18).unwrap().trim(),
-                "ctx 48.0k/272.0k (17%)"
+                "ctx 48.0k/272.0k (17%) | $0.0000"
             );
         }
     }
@@ -6232,7 +6288,7 @@ events = true
             let gap = "─".repeat(usize::from(width) - label.width() - project.width());
             assert_eq!(rows[15], format!("{project}{gap}{label}"), "{screen}");
             assert!(rows[16].starts_with("│ ❯ "), "{screen}");
-            assert!(rows[18].starts_with(" ctx 0/"), "{screen}");
+            assert!(rows[18].contains("ctx 0/"), "{screen}");
             assert!(
                 !rows[18].contains("Test Model") && !rows[18].contains("thinking"),
                 "{screen}"
@@ -6253,7 +6309,7 @@ events = true
     }
 
     #[test]
-    fn the_transcript_is_one_borderless_column() {
+    fn the_transcript_frames_only_requests_and_final_answers() {
         let mut app = test_app();
         app.transcript.push(Cell::User {
             text: "task".into(),
@@ -6269,24 +6325,63 @@ events = true
             result: None,
         });
         app.transcript.append_assistant("found it");
+        app.transcript.push(Cell::Answer {
+            text: "the fix".into(),
+        });
         let screen = draw(&mut app, 80, 24);
-        // One frame, no tools pane, no band rule.
         assert!(!screen.contains(" conversation "), "{screen}");
         assert!(!screen.contains(" tools "), "{screen}");
         assert!(!screen.contains("─ 1 "), "{screen}");
-        // Cells follow each other top to bottom in event order...
+        let rows: Vec<_> = screen.lines().collect();
         let row_of = |needle: &str| {
-            screen
-                .lines()
+            rows.iter()
                 .position(|row| row.contains(needle))
                 .unwrap_or_else(|| panic!("{needle:?} missing:\n{screen}"))
         };
         assert!(row_of("task") < row_of("let me look"));
         assert!(row_of("let me look") < row_of("read src/main.rs"));
         assert!(row_of("read src/main.rs") < row_of("found it"));
-        // The pane margin and user padding precede the message marker.
-        let row = screen.lines().nth(row_of("task")).unwrap();
-        assert!(row.starts_with("  ❯ task"), "{row:?}");
+        assert!(row_of("found it") < row_of("cupel:"));
+        let top = format!(" ╭{}╮ ", "─".repeat(76));
+        let bottom = format!(" ╰{}╯ ", "─".repeat(76));
+        for (first, last) in [
+            (row_of("task"), row_of("task")),
+            (row_of("cupel:"), row_of("the fix")),
+        ] {
+            assert_eq!(rows[first - 1], top, "{screen}");
+            assert_eq!(rows[last + 1], bottom, "{screen}");
+            assert!(
+                rows[first..=last]
+                    .iter()
+                    .all(|row| row.starts_with(" │ ") && row.ends_with("│ ")),
+                "{screen}"
+            );
+        }
+        for text in ["let me look", "read src/main.rs", "found it"] {
+            assert!(!rows[row_of(text)].starts_with(" │"), "{screen}");
+        }
+
+        let inner = app.last_transcript_inner;
+        let answer_row = row_of("the fix") as u16;
+        for (kind, column) in [
+            (MouseEventKind::Down(MouseButton::Left), inner.x),
+            (MouseEventKind::Drag(MouseButton::Left), inner.right() - 1),
+            (MouseEventKind::Up(MouseButton::Left), inner.right() - 1),
+        ] {
+            app.on_terminal_event(scrollbar_mouse(kind, column, answer_row));
+        }
+        app.on_terminal_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('o'),
+            KeyModifiers::CONTROL,
+        )));
+        assert_eq!(app.pending_copy.as_deref().map(str::trim), Some("the fix"));
+
+        let narrow = draw(&mut app, 25, 24);
+        assert!(
+            narrow.contains("the fix") && narrow.contains("❯ task"),
+            "{narrow}"
+        );
+        assert!(!narrow.contains(['╭', '╰']), "{narrow}");
     }
 
     #[test]
@@ -7078,7 +7173,7 @@ events = true
             [Cell::Thinking { text: thinking, collapsed: false }, Cell::Answer { text: answer }]
                 if thinking == "planning" && answer == &expected
         ));
-        let screen = draw_sessions(&mut sessions, 100, 20);
+        let screen = draw_sessions(&mut sessions, 104, 20);
         assert!(screen.contains(ending), "{screen}");
     }
 

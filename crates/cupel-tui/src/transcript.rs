@@ -92,6 +92,21 @@ pub enum Cell {
     },
 }
 
+impl Cell {
+    /// Columns reserved on each side for the border and any extra padding.
+    pub(crate) fn frame_inset(&self, width: usize) -> usize {
+        // The transcript has a one-column margin on either side of the terminal.
+        if width < 30 {
+            return 0;
+        }
+        match self {
+            Self::User { .. } => 1, // The prompt gutter and trailing space already pad the body.
+            Self::Answer { .. } => 2,
+            _ => 0,
+        }
+    }
+}
+
 pub struct ToolOutcome {
     pub text: String,
     pub is_error: bool,
@@ -749,12 +764,20 @@ fn running_clock_text(cell: &Cell) -> Option<String> {
     }
 }
 
-/// Styled, wrapped, and decorated lines for one cell (including selection tint
-/// and user surface padding).
+/// Styled and wrapped lines for one cell, reserving room for any frame without
+/// putting its glyphs in the text used by search or drag-to-copy.
 fn render_cell(cell: &Cell, width: usize, selected: bool, theme: &Theme) -> Vec<Line<'static>> {
-    let mut lines = cell_lines(cell, width, theme);
+    let inset = cell.frame_inset(width);
+    let mut lines = cell_lines(cell, width - 2 * inset, theme);
     if lines.is_empty() {
         return lines;
+    }
+    if inset > 0 {
+        for line in &mut lines {
+            let trailing = width.saturating_sub(inset + line.width());
+            line.spans.insert(0, Span::raw(" ".repeat(inset)));
+            line.spans.push(Span::raw(" ".repeat(trailing)));
+        }
     }
     if selected {
         // Spans can carry their own panel colors. Apply the selection to
@@ -766,25 +789,29 @@ fn render_cell(cell: &Cell, width: usize, selected: bool, theme: &Theme) -> Vec<
             }
         }
     }
-    if matches!(cell, Cell::User { .. }) {
+    if inset > 0 {
+        // Border rows share the cell's hit target, but not its selection tint.
+        let edge = Line::styled(" ".repeat(width), theme.base);
+        lines.insert(0, edge.clone());
+        lines.push(edge);
+    } else if matches!(cell, Cell::User { .. }) {
+        // Keep the existing padding on a request when there's no room for a frame.
         let surface = if selected {
             theme.task.patch(theme.selected)
         } else {
             theme.task
         };
-        // Colored surfaces use half-row padding. With an inherited
-        // background, blank padding avoids visible foreground-colored bars.
         let (top, bottom) = if surface.bg.is_some() {
             ("▄", "▀")
         } else {
             (" ", " ")
         };
-        let edge_style = Style {
+        let style = Style {
             fg: surface.bg,
             ..theme.base
         };
-        lines.insert(0, Line::from(top.repeat(width)).style(edge_style));
-        lines.push(Line::from(bottom.repeat(width)).style(edge_style));
+        lines.insert(0, Line::styled(top.repeat(width), style));
+        lines.push(Line::styled(bottom.repeat(width), style));
     }
     lines
 }
@@ -1431,14 +1458,12 @@ mod tests {
         let prose = &rendered.lines[1];
         assert_eq!(
             line_text(prose).trim_end(),
-            " ❯ plain **bold** and *italic* with code"
+            "  ❯ plain **bold** and *italic* with code"
         );
-        assert_eq!(
-            prose.spans[0].content, " ❯ ",
-            "the marker has one column of left padding"
-        );
-        assert_eq!(prose.spans[0].style, CUPEL.prompt);
-        for span in &prose.spans[1..] {
+        assert_eq!(prose.spans[0].content, " ", "space for the left border");
+        assert_eq!(prose.spans[1].content, " ❯ ");
+        assert_eq!(prose.spans[1].style, CUPEL.prompt);
+        for span in &prose.spans[2..] {
             let expected = if span.content == "code" {
                 CUPEL.task.patch(CUPEL.md_code)
             } else {
@@ -1480,12 +1505,12 @@ mod tests {
             let rows = &rendered.lines[1..rendered.lines.len() - 1];
             let text: Vec<String> = rows
                 .iter()
-                .map(|line| line_text(line).trim_end().chars().skip(3).collect())
+                .map(|line| line_text(line).trim_end().chars().skip(4).collect())
                 .collect();
             assert_eq!(text, source.split('\n').collect::<Vec<_>>(), "{source:?}");
             assert!(
                 rows.iter()
-                    .flat_map(|line| &line.spans[1..])
+                    .flat_map(|line| &line.spans[2..])
                     .all(|span| { CUPEL.task.patch(span.style) == CUPEL.task })
             );
         }
@@ -1538,7 +1563,7 @@ mod tests {
                 if is_user {
                     assert_eq!(
                         line_text(&rendered.lines[1]).trim_end(),
-                        " ❯      **literal**"
+                        "  ❯      **literal**"
                     );
                     assert_eq!(line_text(&rendered.lines[2]), " ".repeat(32));
                     assert!(rendered.lines.iter().all(|line| line.width() == 32));
