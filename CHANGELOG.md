@@ -4,9 +4,26 @@ Notable user-facing changes by release.
 
 ## [Unreleased]
 
+## [v0.60.0] - 2026-12-15
+
 - Cupel can combine related file searches and reads in one `explore` call. The tool runs read-only Python in Monty and returns the selected results.
 - The terminal UI adds a welcome screen and highlights Markdown and code in the transcript. Submitted messages no longer have borders, and the footer shows usage again.
 - Stalled model calls now time out. Cupel stops reading a stream once the provider reports completion and skips pending tool calls when you cancel a turn.
+
+- adjust code rendering
+- update model catalog
+- Document the changes for v0.60.0
+- Add and benchmark read-only workspace exploration with Monty (DEN-65)
+- Remove borders from TUI transcript messages
+- Fill question and answer frames and highlight Markdown and code
+- Time out stalled model calls and stop reading at terminal events
+- Restore TUI footer usage and frame prompts and answers
+- Add a welcome screen, frame the prompt, and simplify the TUI footer
+- Use a shell prompt across themes and keep Cupel’s background transparent
+- Remove redundant catalog and TUI tests and a preview self-comparison
+- Refine Cupel's terminal theme and improve selection contrast
+- Unify turn completion and tool results across cancellation
+- give the TUI a modern look and feel
 
 ## [v0.59.0] - 2026-12-14
 
