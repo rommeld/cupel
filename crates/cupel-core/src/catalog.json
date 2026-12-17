@@ -4590,6 +4590,67 @@
     }
   },
   {
+    "id": "mistralai/mistral-5-flash",
+    "name": "Mistral 5 Flash",
+    "api": "openai-completions",
+    "provider": "openrouter",
+    "baseUrl": "https://openrouter.ai/api/v1",
+    "reasoning": true,
+    "thinkingLevelMap": {
+      "medium": null,
+      "minimal": null,
+      "off": null,
+      "xhigh": null
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "cost": {
+      "input": 0.105,
+      "output": 0.3,
+      "cachedRead": 0.0125,
+      "cachedWrite": 0.0
+    },
+    "contextWindow": 1048576,
+    "maxTokens": 262144,
+    "compat": {
+      "supportsDeveloperRole": false,
+      "supportsTemperature": false,
+      "thinkingFormat": "openrouter"
+    }
+  },
+  {
+    "id": "mistralai/mistral-5-nano",
+    "name": "Mistral 5 Nano",
+    "api": "openai-completions",
+    "provider": "openrouter",
+    "baseUrl": "https://openrouter.ai/api/v1",
+    "reasoning": true,
+    "thinkingLevelMap": {
+      "medium": null,
+      "minimal": null,
+      "off": null,
+      "xhigh": null
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "cost": {
+      "input": 0.0525,
+      "output": 0.15,
+      "cachedRead": 0.00625,
+      "cachedWrite": 0.0
+    },
+    "contextWindow": 1048576,
+    "maxTokens": 262144,
+    "compat": {
+      "supportsDeveloperRole": false,
+      "thinkingFormat": "openrouter"
+    }
+  },
+  {
     "id": "reflection/beam-1.0-501b-a23b",
     "name": "Beam 1.0 501B A23B",
     "api": "openai-completions",
@@ -4712,30 +4773,6 @@
       "cachedWrite": 0.0
     },
     "contextWindow": 262144,
-    "maxTokens": 32768,
-    "compat": {
-      "supportsDeveloperRole": false,
-      "thinkingFormat": "openrouter"
-    }
-  },
-  {
-    "id": "inclusionai/ling-3.0-flash-vl",
-    "name": "Ling 3.0 Flash VL",
-    "api": "openai-completions",
-    "provider": "openrouter",
-    "baseUrl": "https://openrouter.ai/api/v1",
-    "reasoning": true,
-    "input": [
-      "text",
-      "image"
-    ],
-    "cost": {
-      "input": 0.06,
-      "output": 0.18,
-      "cachedRead": 0.012,
-      "cachedWrite": 0.0
-    },
-    "contextWindow": 131072,
     "maxTokens": 32768,
     "compat": {
       "supportsDeveloperRole": false,
@@ -5415,8 +5452,8 @@
     }
   },
   {
-    "id": "meta/muse-ember-1.1:free",
-    "name": "Muse Ember 1.1 (free)",
+    "id": "meta/muse-ember-1.1",
+    "name": "Muse Ember 1.1",
     "api": "openai-completions",
     "provider": "openrouter",
     "baseUrl": "https://openrouter.ai/api/v1",
@@ -5429,9 +5466,9 @@
       "image"
     ],
     "cost": {
-      "input": 0.0,
-      "output": 0.0,
-      "cachedRead": 0.0,
+      "input": 0.07,
+      "output": 0.35,
+      "cachedRead": 0.002,
       "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
