@@ -4,6 +4,7 @@ Notable user-facing changes by release.
 
 ## [Unreleased]
 
+- Use `--trajectory <path>` to export a headless run as Harbor-compatible ATIF v1.7 JSON.
 - The OpenRouter catalog adds Mistral 5 Flash and Mistral 5 Nano. OpenRouter no longer serves `meta/muse-ember-1.1:free` or `inclusionai/ling-3.0-flash-vl`. Switch saved Muse Ember 1.1 selections to the paid `meta/muse-ember-1.1` route. There is no like-for-like replacement for the Ling video route in the built-in catalog.
 
 ## [v0.60.0] - 2026-12-15

@@ -161,7 +161,7 @@ mod tests {
             std::fs::write(Path::new(&root).join("ready"), "").unwrap();
             wait_for_release(Path::new(&root)).await;
         }
-        plain::run(Agent::new(options), &meta, recorder)
+        plain::run(Agent::new(options), &meta, recorder, None)
             .await
             .unwrap();
     }

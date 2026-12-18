@@ -1,0 +1,194 @@
+"""Exercise the Cupel binary against a loopback Chat Completions endpoint."""
+
+import json
+import os
+from contextlib import contextmanager
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import re
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from threading import Event, Thread
+
+
+TASK = "Read greeting.txt, change it, and verify the result."
+TOKEN = "synthetic-proxy-token-do-not-export"
+PRIVATE_MODEL = "private-gateway-route"
+PATCH = "*** Begin Patch\n*** Update File: greeting.txt\n@@\n-before\n+after\n*** End Patch"
+
+
+def stream(text, calls=(), usage=None):
+    chunks = [{"choices": [{"delta": {"content": text}}]}]
+    if calls:
+        chunks.append({"choices": [{"delta": {"tool_calls": [
+            {"index": i, "id": id_, "type": "function",
+             "function": {"name": name, "arguments": json.dumps(arguments)}}
+            for i, (id_, name, arguments) in enumerate(calls)
+        ]}}]})
+    chunks.append({"choices": [{"delta": {}, "finish_reason": "tool_calls" if calls else "stop"}]})
+    if usage:
+        chunks.append({"choices": [], "usage": usage})
+    return ("".join(
+        "data: " + json.dumps({"id": TOKEN, "model": PRIVATE_MODEL, **chunk}) + "\n\n"
+        for chunk in chunks
+    ) + "data: [DONE]\n\n").encode()
+
+
+RESPONSES = [
+    stream("I'll read the file.", [
+        ("call_read", "read", {"path": "greeting.txt"}),
+        ("call_missing", "missing_tool", {}),
+    ], {"prompt_tokens": 30, "completion_tokens": 8, "prompt_tokens_details": {"cached_tokens": 10}}),
+    stream("I'll update it.", [("call_patch", "apply_patch", {"input": PATCH})]),
+    stream("I'll verify it.", [("call_bash", "bash", {"command": "cat greeting.txt"})]),
+    stream("Verified the update."),
+]
+
+
+@contextmanager
+def endpoint(scenario):
+    waiting, release = Event(), Event()
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            assert self.path == "/v1/chat/completions", self.path
+            assert self.headers["Authorization"] == f"Bearer {TOKEN}"
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert request["model"] == "trajectory-fixture" and request["stream"]
+            turn = len(requests)
+            requests.append(request)
+            if turn == 3 and scenario == "interrupt":
+                waiting.set()
+                release.wait(timeout=30)
+                return
+            if turn == 3 and scenario == "error":
+                status, content_type, body = 400, "text/plain", TOKEN.encode()
+            else:
+                status, content_type, body = 200, "text/event-stream", RESPONSES[turn]
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield server.server_port, waiting, requests
+        finally:
+            release.set()
+            server.shutdown()
+            thread.join()
+
+
+def check_trajectory(artifact, session, scenario):
+    raw = artifact.read_text()
+    assert TOKEN not in raw and PRIVATE_MODEL not in raw
+    document = json.loads(raw)
+    assert document["schema_version"] == "ATIF-v1.7"
+    assert document["session_id"] == session[0]["sessionId"]
+    assert document["agent"]["name"] == "cupel" and document["agent"]["version"]
+    assert document["agent"]["model_name"] == "trajectory-fixture"
+    user, read, patch, bash, final = document["steps"]
+    assert [s["step_id"] for s in document["steps"]] == [1, 2, 3, 4, 5]
+    assert user["source"] == "user" and user["message"] == TASK
+    for step in (read, patch, bash, final):
+        assert step["source"] == "agent"
+        assert datetime.fromisoformat(step["timestamp"]).utcoffset().total_seconds() == 0
+    assert read["message"] == "I'll read the file."
+    assert read["metrics"] == {"prompt_tokens": 30, "completion_tokens": 8, "cached_tokens": 10}
+    assert "metrics" not in patch and "metrics" not in final
+    assert read["tool_calls"] == [
+        {"tool_call_id": "call_read", "function_name": "read", "arguments": {"path": "greeting.txt"}},
+        {"tool_call_id": "call_missing", "function_name": "missing_tool", "arguments": {}},
+    ]
+    failed, observed = read["observation"]["results"]
+    assert failed["source_call_id"] == "call_missing" and failed["extra"]["is_error"]
+    assert "not found" in failed["content"]
+    assert observed["source_call_id"] == "call_read" and not observed["extra"]["is_error"]
+    assert "before" in observed["content"]
+    for step, call_id, name in [(patch, "call_patch", "apply_patch"), (bash, "call_bash", "bash")]:
+        (call,) = step["tool_calls"]
+        (result,) = step["observation"]["results"]
+        assert call["tool_call_id"] == result["source_call_id"] == call_id
+        assert call["function_name"] == name and not result["extra"]["is_error"]
+    assert bash["observation"]["results"][0]["content"].strip() == "after"
+    if scenario == "normal":
+        assert final["message"] == "Verified the update."
+    else:
+        assert final["extra"]["stop_reason"] == {"error": "error", "interrupt": "aborted"}[scenario]
+    subprocess.run([sys.executable, "-m", "harbor.utils.trajectory_validator", str(artifact)],
+                   check=True, timeout=30)
+
+
+def check_run(binary, scenario, *, export=True, collision=False):
+    with TemporaryDirectory() as directory, endpoint(scenario) as (port, waiting, requests):
+        project = Path(directory).resolve()
+        home = project / "home"
+        home.mkdir()
+        (home / "settings.json").write_text(json.dumps({"providers": {"fixture": TOKEN}}))
+        (home / "models.json").write_text(json.dumps([{
+            "id": "trajectory-fixture", "name": "Trajectory fixture", "provider": "fixture",
+            "api": "openai-completions", "baseUrl": f"http://127.0.0.1:{port}/v1",
+            "input": ["text"], "reasoning": False, "contextWindow": 32768, "maxTokens": 4096,
+            "cost": {"input": 0, "output": 0, "cachedRead": 0, "cachedWrite": 0},
+        }]))
+        (project / "greeting.txt").write_text("before\n")
+        task = project / "task.txt"
+        task.write_text(TASK + "\n")
+        artifact = project / "trajectory.json"
+        if collision:
+            artifact.write_text("keep this file\n")
+        command = [binary, "--plain", "--model", "trajectory-fixture"]
+        if export:
+            command += ["--trajectory", artifact.name]
+        with task.open() as stdin, subprocess.Popen(
+            command, cwd=project, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, env={"CUPEL_HOME": str(home), "HOME": directory,
+                            "PATH": os.defpath, "OLLAMA_HOST": "http://127.0.0.1:9"},
+        ) as child:
+            try:
+                if scenario == "interrupt":
+                    assert waiting.wait(timeout=15), "Cupel didn't start the final request"
+                    child.terminate()
+                stdout, stderr = child.communicate(timeout=15)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+        expected = {"normal": int(collision), "error": 1, "interrupt": 143}[scenario]
+        assert child.returncode == expected, (child.returncode, stdout, stderr)
+        assert len(requests) == 4
+        assert (project / "greeting.txt").read_text() == "after\n"
+        (transcript,) = (home / "sessions").rglob("*.jsonl")
+        session = [json.loads(line) for line in transcript.read_text().splitlines()]
+        assert [m["role"] for m in session[1:] if "role" in m] == [
+            "user", "assistant", "toolResult", "toolResult", "assistant", "toolResult",
+            "assistant", "toolResult", "assistant",
+        ]
+        if scenario == "error":
+            assert TOKEN in stderr, stderr
+        if collision:
+            assert artifact.read_text() == "keep this file\n"
+            assert "cannot export trajectory to trajectory.json" in stderr, stderr
+        elif export:
+            check_trajectory(artifact, session, scenario)
+        else:
+            assert set(project.rglob("*.json")) == {home / "settings.json", home / "models.json"}
+        return re.sub(r"\[Observation: R[0-9a-f]+-\d+ ", "[Observation: <id> ",
+                      stdout.replace(str(project), "$PROJECT"))
+
+
+if __name__ == "__main__":
+    cupel = Path(sys.argv[1]).resolve()
+    assert check_run(cupel, "normal") == check_run(cupel, "normal", export=False)
+    check_run(cupel, "error")
+    check_run(cupel, "interrupt")
+    check_run(cupel, "interrupt", collision=True)
+    check_run(cupel, "normal", collision=True)

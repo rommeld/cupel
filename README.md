@@ -27,3 +27,38 @@ From the Cupel checkout, use the Rust toolchain pinned in `rust-toolchain.toml`:
 cargo install --locked --path crates/cupel-tui
 cargo install --locked --path crates/cupel-acp
 ```
+
+## Export a headless run for Harbor
+
+On Linux, run these commands from your project. Set `MODEL_ID` to a model available in
+`cupel --help`, and configure its credentials if needed.
+
+```sh
+	MODEL_ID=gpt-6.1-sol
+	logs=$(mktemp -d)
+	printf '%s\n' 'Explain how this project is organized. Do not edit any files.' > "$logs/task.txt"
+	cupel --plain --model "$MODEL_ID" --trajectory "$logs/trajectory.json" < "$logs/task.txt"
+```
+
+`--trajectory` requires redirected or piped standard input. The output directory must exist, and
+the output file must not exist. Cupel writes one [ATIF v1.7 JSON document](https://github.com/harbor-framework/harbor/blob/main/rfcs/0001-trajectory-format.md)
+at shutdown, even after a handled error or `SIGTERM`. Existing JSONL sessions and standard output
+are unchanged. With `--resume`, the export records only new steps.
+
+The export does not copy configured credentials, request headers, or private provider metadata.
+It does contain task text, assistant replies, tool arguments, and tool output. Those fields can
+contain sensitive data. Review the file before sharing it. Images and model reasoning are omitted.
+
+To validate the file in an environment with Harbor installed, run:
+
+```sh
+	python -m harbor.utils.trajectory_validator "$logs/trajectory.json"
+```
+
+To verify export without a provider account, run the loopback integration test from the Cupel
+checkout. Harbor is only a test dependency, and the test does not contact a model provider.
+
+```sh
+	cargo build --locked -p cupel-tui
+	uvx --from harbor==0.29.0 python crates/cupel-tui/tests/support/trajectory.py target/debug/cupel
+```

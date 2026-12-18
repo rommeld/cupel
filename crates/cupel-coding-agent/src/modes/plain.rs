@@ -4,6 +4,7 @@
 //! is unstyled and can be captured; `/clear` only affects an interactive terminal.
 
 use std::io::{IsTerminal as _, Write as _};
+use std::path::Path;
 
 use futures_util::StreamExt as _;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
@@ -16,6 +17,9 @@ use crate::modes::SessionMeta;
 use crate::modes::TerminationSignals;
 use crate::program_status::{Record, RecordId, Reporter, State};
 use crate::session::SessionRecorder;
+
+mod trajectory;
+use trajectory::Trajectory;
 
 struct PlainStatus {
     reporter: Reporter,
@@ -143,11 +147,22 @@ pub async fn run(
     mut agent: Agent,
     meta: &SessionMeta,
     mut recorder: SessionRecorder,
+    trajectory_path: Option<&Path>,
 ) -> Result<(), String> {
     let mut events = None;
+    let mut trajectory =
+        trajectory_path.map(|_| Trajectory::new(recorder.session_id(), recorder.model_id()));
     let mut status = PlainStatus::new(meta, recorder.session_id());
     status.set(State::Idle);
-    let result = run_session(&mut agent, meta, &mut recorder, &mut events, &mut status).await;
+    let result = run_session(
+        &mut agent,
+        meta,
+        &mut recorder,
+        trajectory.as_mut(),
+        &mut events,
+        &mut status,
+    )
+    .await;
     if result.is_err() {
         agent.abort();
     }
@@ -166,24 +181,54 @@ pub async fn run(
     agent.wait_for_idle().await;
     if let Some(mut events) = events {
         while let Some(event) = events.next().await {
-            match event {
-                AgentEvent::MessageEnd { message } => recorder.record(&message),
-                AgentEvent::AgentEnd { .. } => recorder.on_agent_end(),
-                _ => {}
-            }
+            record_event(&mut recorder, trajectory.as_mut(), &event);
         }
     }
     recorder.end_session().await;
 
+    let export = trajectory_path
+        .zip(trajectory)
+        .map_or(Ok(()), |(path, trajectory)| {
+            trajectory
+                .write(path)
+                .map_err(|error| format!("cannot export trajectory to {}: {error}", path.display()))
+        });
+    let report_export_error = || {
+        if let Err(error) = &export {
+            let _ = writeln!(std::io::stderr().lock(), "error: {error}");
+        }
+    };
     match result {
-        Ok(()) => Ok(()),
-        Err(PlainError::Output(error)) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Ok(()) => export,
+        Err(PlainError::Output(error)) if error.kind() == std::io::ErrorKind::BrokenPipe => export,
         Err(PlainError::Output(error)) => {
+            report_export_error();
             Err(format!("failed to write plain-mode output: {error}"))
         }
-        Err(PlainError::Run(error)) => Err(error),
+        Err(PlainError::Run(error)) => {
+            report_export_error();
+            Err(error)
+        }
         #[cfg(unix)]
-        Err(PlainError::Signal(signal)) => std::process::exit(128 + signal),
+        Err(PlainError::Signal(signal)) => {
+            report_export_error();
+            std::process::exit(128 + signal)
+        }
+    }
+}
+
+fn record_event(
+    recorder: &mut SessionRecorder,
+    trajectory: Option<&mut Trajectory>,
+    event: &AgentEvent,
+) {
+    if let Some(trajectory) = trajectory {
+        trajectory.record(event);
+    }
+    match event {
+        AgentEvent::MessageEnd { message } => recorder.record(message),
+        AgentEvent::AgentEnd { .. } => recorder.on_agent_end(),
+        _ => {}
     }
 }
 
@@ -191,6 +236,7 @@ async fn run_session(
     agent: &mut Agent,
     meta: &SessionMeta,
     recorder: &mut SessionRecorder,
+    mut trajectory: Option<&mut Trajectory>,
     active_events: &mut Option<AgentEventStream>,
     status: &mut PlainStatus,
 ) -> Result<(), PlainError> {
@@ -348,11 +394,8 @@ async fn run_session(
                 last_run_error = Some("agent event stream closed before completion".into());
                 break;
             };
+            record_event(recorder, trajectory.as_deref_mut(), &event);
             match event {
-                // Every finalized message (user, assistant, tool result)
-                // rides into the transcript, display still renders from the
-                // streaming deltas below.
-                AgentEvent::MessageEnd { message } => recorder.record(&message),
                 AgentEvent::MessageUpdate { event } => match event {
                     AssistantMessageEvent::TextDelta { delta, .. } => {
                         if in_thinking {
@@ -479,16 +522,12 @@ async fn run_session(
                         delay_ms as f64 / 1000.0
                     ))?;
                 }
-                AgentEvent::TurnStart
+                AgentEvent::MessageEnd { .. }
+                | AgentEvent::TurnStart
                 | AgentEvent::ToolExecutionStart { .. }
                 | AgentEvent::ToolExecutionUpdate { .. }
                 | AgentEvent::ThinkingBlocksRemoved { .. } => {}
-                AgentEvent::AgentEnd { .. } => {
-                    // Fire the `stop` hook without holding up the prompt
-                    // loop, the next before_prompt settles it.
-                    recorder.on_agent_end();
-                    break;
-                }
+                AgentEvent::AgentEnd { .. } => break,
             }
         }
         agent.wait_for_idle().await;
