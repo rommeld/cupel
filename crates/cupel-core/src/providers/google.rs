@@ -640,10 +640,10 @@ impl GoogleStream {
             );
         }
         if let Some(id) = data.get("responseId").and_then(Value::as_str) {
-            self.output.response_id = Some(id.to_string());
+            self.output.response_id = Some(id.into());
         }
         if let Some(model) = data.get("modelVersion").and_then(Value::as_str) {
-            self.output.response_model = Some(model.to_string());
+            self.output.response_model = Some(model.into());
         }
         if let Some(candidate) = data
             .get("candidates")

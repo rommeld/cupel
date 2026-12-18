@@ -4570,7 +4570,7 @@ events = true
     }
 
     /// A finished assistant message for event tests.
-    fn assistant_message(
+    pub(crate) fn assistant_message(
         text: &str,
         stop_reason: cupel_core::types::StopReason,
         total_tokens: u64,

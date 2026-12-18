@@ -190,9 +190,9 @@ pub struct AssistantMessage {
     pub provider: Provider,
     pub model: String,
     #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub response_model: Option<String>,
+    pub response_model: Option<Box<str>>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub response_id: Option<String>,
+    pub response_id: Option<Box<str>>,
     /// Ordered provider output items for stateless replay to the same model.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub replay_items: Option<Vec<Value>>,

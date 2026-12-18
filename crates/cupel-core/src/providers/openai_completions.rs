@@ -229,14 +229,14 @@ async fn run(
             if output.response_id.is_none()
                 && let Some(id) = data.get("id").and_then(Value::as_str)
             {
-                output.response_id = Some(id.to_string());
+                output.response_id = Some(id.into());
             }
             if output.response_model.is_none()
                 && let Some(served) = data.get("model").and_then(Value::as_str)
                 && !served.is_empty()
                 && served != model.id
             {
-                output.response_model = Some(served.to_string());
+                output.response_model = Some(served.into());
             }
             if let Some(usage) = data.get("usage")
                 && !usage.is_null()

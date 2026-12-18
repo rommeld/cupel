@@ -770,6 +770,8 @@ async fn streamed_parallel_calls_survive_saved_history_and_wire_roundtrip() {
 
     let saved = serde_json::to_string(message).unwrap();
     let restored: AssistantMessage = serde_json::from_str(&saved).unwrap();
+    assert_eq!(restored.response_id, message.response_id);
+    assert_eq!(restored.response_model, message.response_model);
     let mut next = context();
     next.messages.push(Message::Assistant(restored));
     next.messages.push(Message::ToolResult(ToolResultMessage {

@@ -18,8 +18,8 @@
 //! Terminal input is read on a dedicated OS thread because crossterm's
 //! `read()` is blocking, a channel bridges it into the async world. Agent
 //! events already arrive as a `Stream`. After each `select!` wakeup, the
-//! loop handles the ready background events before redrawing, so a burst
-//! of streaming deltas shares one render pass.
+//! loop handles ready background events in bounded batches. Deltas share
+//! a render pass without blocking input until the queue is empty.
 
 pub mod app;
 pub mod autocomplete;
@@ -43,6 +43,8 @@ pub mod usage;
 
 #[cfg(test)]
 mod reasoning_tests;
+#[cfg(test)]
+mod streaming_tests;
 #[cfg(test)]
 mod undo_tests;
 #[cfg(test)]
