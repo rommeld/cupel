@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use cupel_coding_agent::program_status::{Record, RecordId};
 use cupel_coding_agent::update::Version;
@@ -8,6 +9,9 @@ use futures_util::FutureExt as _;
 
 use crate::app::{App, ReloadTarget, ThemeRequest};
 use crate::theme::{self, Theme};
+
+const MAX_READY_EVENTS: usize = 32_768;
+const READY_EVENT_BUDGET: Duration = Duration::from_millis(8);
 
 pub struct Sessions {
     pub app: App,
@@ -54,11 +58,20 @@ impl Sessions {
         }
     }
 
+    /// Apply ready events in order, leaving the rest queued for the next turn.
+    /// Only the readiness probe bypasses Tokio's receive budget. The TUI
+    /// limits the batch independently so it can check input and redraw.
     pub async fn drain_ready_events(&mut self) {
-        // Only the readiness probe is unconstrained, Tokio's receive budget
-        // must not end the batch while events are still buffered.
-        while let Some(event) = tokio::task::unconstrained(self.app.next_event()).now_or_never() {
+        let started = Instant::now();
+        for _ in 0..MAX_READY_EVENTS {
+            let Some(event) = tokio::task::unconstrained(self.app.next_event()).now_or_never()
+            else {
+                break;
+            };
             self.app.on_event(event).await;
+            if started.elapsed() >= READY_EVENT_BUDGET {
+                break;
+            }
         }
     }
 
