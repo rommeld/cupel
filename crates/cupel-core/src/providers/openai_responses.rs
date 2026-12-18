@@ -344,7 +344,7 @@ async fn decode_response_stream(
                         .get("response")
                         .and_then(|r| r.get("id"))
                         .and_then(Value::as_str)
-                        .map(str::to_string);
+                        .map(Into::into);
                 }
 
                 "response.output_item.added" => {
@@ -616,7 +616,7 @@ fn join_texts(parts: Option<&Value>, key: &str) -> String {
 
 fn finalize_response(response: &Value, model: &Model, output: &mut AssistantMessage) {
     if let Some(id) = response.get("id").and_then(Value::as_str) {
-        output.response_id = Some(id.to_string());
+        output.response_id = Some(id.into());
     }
     if let Some(usage) = response.get("usage") {
         let cached = usage

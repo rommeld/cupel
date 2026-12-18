@@ -274,8 +274,7 @@ async fn run(
                     // (not only in message_delta) means we keep input counts
                     // even if the stream is aborted early.
                     if let Some(m) = data.get("message") {
-                        output.response_id =
-                            m.get("id").and_then(Value::as_str).map(str::to_string);
+                        output.response_id = m.get("id").and_then(Value::as_str).map(Into::into);
                         let u = m.get("usage");
                         output.usage.input = usage_u64(u, "input_tokens");
                         output.usage.output = usage_u64(u, "output_tokens");
