@@ -4,8 +4,8 @@ use std::time::Duration;
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use reqwest::{Request, Response, Url};
 use thiserror::Error;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::time;
 
 use crate::auth::mcp::{
@@ -266,7 +266,16 @@ pub(super) async fn sign_in(
     server: &Server,
     open_browser: impl FnOnce(&str) + Send,
 ) -> Result<&'static str, AccountError> {
-    let store = Store::open(home)?;
+    sign_in_with_store(home, id, server, open_browser, Store::open(home)?).await
+}
+
+async fn sign_in_with_store(
+    home: &Path,
+    id: &str,
+    server: &Server,
+    open_browser: impl FnOnce(&str) + Send,
+    store: Store<'_>,
+) -> Result<&'static str, AccountError> {
     require_binding(home, id, server)?;
     if server.auth() != AuthMethod::OAuth {
         return Err(AccountError::OAuthSetup);
@@ -293,43 +302,191 @@ pub(super) async fn sign_in(
     require_binding(home, id, server)?;
     let login = oauth.begin(redirect.clone())?;
     open_browser(login.authorization_url().as_str());
-    let grant = time::timeout(Duration::from_secs(180), async {
-        let (mut stream, _) = listener.accept().await.map_err(|_error| AccountError::Callback)?;
-        let callback = read_callback(&mut stream, redirect).await?;
-        let grant = oauth.finish(login, callback, cupel_core::types::now_ms()).await?;
+    let (mut stream, callback) = time::timeout(Duration::from_secs(180), async {
+        loop {
+            let (mut stream, _) = listener
+                .accept()
+                .await
+                .map_err(|_error| AccountError::Callback)?;
+            match time::timeout(
+                Duration::from_secs(2),
+                read_callback(&mut stream, &redirect),
+            )
+            .await
+            {
+                Ok(Some(callback)) => return Ok::<_, AccountError>((stream, callback)),
+                Ok(None) => {
+                    reply(&mut stream, "400 Bad Request", "Not an MCP OAuth callback.").await;
+                }
+                Err(_idle) => {}
+            }
+        }
+    })
+    .await
+    .map_err(|_error| AccountError::Callback)??;
+    drop(listener);
+
+    let result = async {
+        let grant = oauth
+            .finish(login, callback, cupel_core::types::now_ms())
+            .await?;
         require_binding(home, id, server)?;
         store.install(binding, grant)?;
-        let _ = time::timeout(Duration::from_secs(1), stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nSigned in. Return to Cupel.")).await;
         Ok::<_, AccountError>(())
-    }).await.map_err(|_error| AccountError::Callback)?;
-    grant?;
+    }
+    .await;
+    match &result {
+        Ok(()) => reply(&mut stream, "200 OK", "Signed in. Return to Cupel.").await,
+        Err(_) => {
+            reply(
+                &mut stream,
+                "400 Bad Request",
+                "MCP sign-in failed. Return to Cupel for details.",
+            )
+            .await;
+        }
+    }
+    result?;
     Ok("Signed in to MCP")
 }
 
-async fn read_callback(
-    stream: &mut tokio::net::TcpStream,
-    mut redirect: Url,
-) -> Result<Url, AccountError> {
+async fn read_callback(stream: &mut TcpStream, redirect: &Url) -> Option<Url> {
+    // Read the complete request head before closing the socket; unread headers can cause a TCP reset.
+    let mut reader = BufReader::new(stream.take(16 * 1024));
     let mut line = Vec::new();
-    while line.len() < 8192 {
-        let byte = stream
-            .read_u8()
-            .await
-            .map_err(|_error| AccountError::Callback)?;
-        if byte == b'\n' {
-            break;
+    reader.read_until(b'\n', &mut line).await.ok()?;
+    let request = std::str::from_utf8(line.strip_suffix(b"\r\n")?).ok()?;
+    let mut fields = request.split_ascii_whitespace();
+    let method = fields.next()?;
+    let target = fields.next()?;
+    let version = fields.next()?;
+    let mut callback = None;
+    if method == "GET"
+        && matches!(version, "HTTP/1.0" | "HTTP/1.1")
+        && fields.next().is_none()
+        && let Some((path, query)) = target.split_once('?')
+        && path == redirect.path()
+    {
+        let mut url = redirect.clone();
+        url.set_query(Some(query));
+        callback = Some(url);
+    }
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line).await.ok()? == 0 {
+            return None;
         }
-        line.push(byte);
+        if line == b"\r\n" {
+            return callback;
+        }
     }
-    let text = std::str::from_utf8(&line).map_err(|_error| AccountError::Callback)?;
-    let mut words = text.split_ascii_whitespace();
-    if words.next() != Some("GET") {
-        return Err(AccountError::Callback);
+}
+
+async fn reply(stream: &mut TcpStream, status: &str, body: &str) {
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n\
+         Cache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = time::timeout(
+        Duration::from_secs(1),
+        stream.write_all(response.as_bytes()),
+    )
+    .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use serde_json::json;
+    use tokio::sync::oneshot;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn oauth_login_survives_an_unrelated_browser_request() {
+        const RESOURCE: &str = "https://mcp.example/mcp";
+        const ISSUER: &str = "https://mcp.example";
+        let home = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        std::fs::write(
+            home.path().join("config.toml"),
+            format!("[mcp.servers.test]\nurl = '{RESOURCE}'\nauth = 'oauth'\noauth.client_id = 'test-client'\n"),
+        )
+        .unwrap();
+        let registry = Registry::load(Some(home.path())).unwrap();
+        let issuer = HttpIssuer::with_send(|request| async move {
+            let reply = match request.url().path() {
+                "/.well-known/oauth-protected-resource/mcp" => {
+                    json!({"resource": RESOURCE, "authorization_servers": [ISSUER]})
+                }
+                "/.well-known/oauth-authorization-server" => json!({
+                    "issuer": ISSUER,
+                    "authorization_endpoint": format!("{ISSUER}/authorize"),
+                    "token_endpoint": format!("{ISSUER}/token"),
+                    "code_challenge_methods_supported": ["S256"],
+                    "authorization_response_iss_parameter_supported": true,
+                }),
+                "/token" => json!({"access_token": "fixture", "token_type": "Bearer"}),
+                _ => panic!("unexpected issuer request"),
+            };
+            Ok(hyper::Response::new(reply.to_string()).into())
+        });
+        let store = Store::open_with_http(home.path(), issuer).unwrap();
+        let (open, opened) = oneshot::channel();
+        let sign_in = sign_in_with_store(
+            home.path(),
+            "test",
+            &registry.servers["test"],
+            |url| open.send(Url::parse(url).unwrap()).unwrap(),
+            store,
+        );
+        let browser = async {
+            let authorize = opened.await.unwrap();
+            let params: BTreeMap<_, _> = authorize.query_pairs().collect();
+            let mut redirect = Url::parse(&params["redirect_uri"]).unwrap();
+            let address = ("127.0.0.1", redirect.port().unwrap());
+            let mut noise = TcpStream::connect(address).await.unwrap();
+            noise
+                .write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            let mut rejection = String::new();
+            noise.read_to_string(&mut rejection).await.unwrap();
+            assert!(rejection.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+
+            redirect
+                .query_pairs_mut()
+                .append_pair("code", &"a".repeat(3200))
+                .append_pair("state", &params["state"])
+                .append_pair("iss", ISSUER);
+            let mut callback = TcpStream::connect(address)
+                .await
+                .expect("listener still open");
+            callback.write_all(format!(
+                "GET /oauth/callback?{} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n",
+                redirect.query().unwrap()
+            ).as_bytes()).await.unwrap();
+            let mut response = String::new();
+            callback.read_to_string(&mut response).await.unwrap();
+            assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+            assert!(response.ends_with("Signed in. Return to Cupel."));
+        };
+        let (notice, ()) = time::timeout(Duration::from_secs(5), async {
+            tokio::join!(sign_in, browser)
+        })
+        .await
+        .unwrap();
+        assert_eq!(notice.unwrap(), "Signed in to MCP");
+        assert!(
+            Store::open(home.path())
+                .unwrap()
+                .saved_binding("test")
+                .is_ok()
+        );
     }
-    let target = words.next().ok_or(AccountError::Callback)?;
-    let query = target
-        .strip_prefix("/oauth/callback?")
-        .ok_or(AccountError::Callback)?;
-    redirect.set_query(Some(query));
-    Ok(redirect)
 }
