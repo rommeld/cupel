@@ -333,6 +333,10 @@ impl SessionRecorder {
         &self.header.session_id
     }
 
+    pub(crate) fn model_id(&self) -> &str {
+        &self.header.model
+    }
+
     /// The directory holding this project's transcripts (parent of this
     /// session's file), `None` when persistence is disabled. Threading it
     /// from here keeps the TUI's session listing env free and testable.

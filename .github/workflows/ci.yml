@@ -45,6 +45,12 @@ jobs:
           fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
           persist-credentials: false
       - uses: ./.github/actions/rust-checks
+      - name: Validate headless trajectories with Harbor
+        run: |
+          venv="$RUNNER_TEMP/cupel-harbor-test"
+          python3 -m venv "$venv"
+          "$venv/bin/python" -m pip --isolated install --index-url https://pypi.org/simple harbor==0.29.0
+          "$venv/bin/python" crates/cupel-tui/tests/support/trajectory.py target/debug/cupel
       - name: Check new Rust comments and blanket lint suppressions
         if: github.event_name == 'push' || github.event_name == 'pull_request'
         env:

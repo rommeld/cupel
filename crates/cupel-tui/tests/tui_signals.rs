@@ -138,9 +138,14 @@ mod tests {
             base_system_prompt: String::new(),
         };
         if std::env::var("CUPEL_STATUS_FRONTEND").as_deref() == Ok("plain") {
-            return cupel_coding_agent::modes::plain::run(Agent::new(options), &meta, recorder)
-                .await
-                .map_err(std::io::Error::other);
+            return cupel_coding_agent::modes::plain::run(
+                Agent::new(options),
+                &meta,
+                recorder,
+                None,
+            )
+            .await
+            .map_err(std::io::Error::other);
         }
         cupel_tui::run(Agent::new(options), meta, recorder, Some(questions)).await?;
         Ok(())

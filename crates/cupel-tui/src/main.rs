@@ -93,6 +93,7 @@ struct CliArgs {
     thinking: ThinkingChoice,
     plain: bool,
     resume: Option<ResumeTarget>,
+    trajectory: Option<std::path::PathBuf>,
 }
 
 /// Parameterized on the iterator (instead of reading `args`
@@ -103,6 +104,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<CliArgs, String> {
         thinking: ThinkingChoice::Default,
         plain: false,
         resume: None,
+        trajectory: None,
     };
     let mut iter = args.peekable();
     while let Some(arg) = iter.next() {
@@ -115,6 +117,14 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<CliArgs, String> {
                 parsed.thinking = value.parse()?;
             }
             "--plain" => parsed.plain = true,
+            "--trajectory" => {
+                let path = iter
+                    .next_if(|next| !next.is_empty() && !next.starts_with('-'))
+                    .ok_or("--trajectory requires a file path")?;
+                if parsed.trajectory.replace(path.into()).is_some() {
+                    return Err("--trajectory accepts one file path per run".into());
+                }
+            }
             // The search is optional, a bare resume option (next arg missing or
             // another flag) means "the newest session of this project".
             "--resume" | "-r" => {
@@ -127,7 +137,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<CliArgs, String> {
             }
             "--help" | "-h" => {
                 let mut help = String::from(
-                    "usage: cupel [--model <id>] [--thinking off|minimal|low|medium|high|xhigh|max (default: medium; high for codex/gpt-6-sol)] [--resume [\"prompt search\"]] [--plain]\n       cupel mcp add <name> -- <command> [args...]\n       cupel mcp add <name> --url <https-url> [options] (see cupel mcp add --help)\n\navailable models:\n",
+                    "usage: cupel [--model <id>] [--thinking off|minimal|low|medium|high|xhigh|max (default: medium; high for codex/gpt-6-sol)] [--resume [\"prompt search\"]] [--plain] [--trajectory <path>]\n       cupel mcp add <name> -- <command> [args...]\n       cupel mcp add <name> --url <https-url> [options] (see cupel mcp add --help)\n\n--trajectory <path>  Export ATIF v1.7 to a new file. Requires non-terminal stdin.\n\navailable models:\n",
                 );
                 // Built ins + models.json layers, deliberately not the
                 // ollama probe because help must be instant and never touch the
@@ -235,11 +245,13 @@ async fn run() -> Result<Option<cupel_tui::sessions::Restart>, AppError> {
     }
     let args = parse_args(std::env::args().skip(1 + usize::from(protected)))
         .map_err(AppError::Arguments)?;
-    let use_plain = use_plain_mode(
-        &args,
-        std::io::stdin().is_terminal(),
-        std::io::stdout().is_terminal(),
-    );
+    let stdin_is_terminal = std::io::stdin().is_terminal();
+    if args.trajectory.is_some() && stdin_is_terminal {
+        return Err(AppError::Arguments(
+            "--trajectory requires non-terminal stdin".into(),
+        ));
+    }
+    let use_plain = use_plain_mode(&args, stdin_is_terminal, std::io::stdout().is_terminal());
     if let Some(log_path) = init_tracing(!use_plain) {
         // Announced before the TUI takes the screen, visible in scrollback.
         eprintln!("logging to {}", log_path.display());
@@ -392,7 +404,7 @@ async fn run() -> Result<Option<cupel_tui::sessions::Restart>, AppError> {
     // The TUI takes over the whole screen, that only makes sense on a real
     // terminal. Piped input or output (cat issue.md | cupel, CI logs) gets plain mode.
     if use_plain {
-        modes::plain::run(agent, &meta, recorder)
+        modes::plain::run(agent, &meta, recorder, args.trajectory.as_deref())
             .await
             .map_err(AppError::PlainMode)?;
         return Ok(None);
