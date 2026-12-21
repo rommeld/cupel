@@ -264,9 +264,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sdk-bedrockruntime"
-version = "1.158.0"
+version = "1.160.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5100e12af2338177084fcd2b315011f19a7b1cd28a4a64f7ceceb73d1c861917"
+checksum = "9218778d695478df714b04721a3fed4833b2af543b79da240e4419237aae32a6"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
