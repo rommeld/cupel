@@ -1602,6 +1602,77 @@ async fn discovery_requires_complete_results_in_json_and_sse() {
 }
 
 #[tokio::test]
+async fn discovery_accepts_large_tool_catalogs_up_to_the_byte_limit() {
+    const ALL_TOOLS_LIMIT: usize = 2 * 1024 * 1024;
+    for (mime, size, all_tools, rejected_limit) in [
+        ("application/json", 300 * 1024, false, Some(256 * 1024)),
+        ("application/json", 300 * 1024, true, None),
+        (
+            "application/json",
+            ALL_TOOLS_LIMIT + 1,
+            true,
+            Some(ALL_TOOLS_LIMIT),
+        ),
+        ("text/event-stream", ALL_TOOLS_LIMIT, true, None),
+        (
+            "text/event-stream",
+            ALL_TOOLS_LIMIT + 1,
+            true,
+            Some(ALL_TOOLS_LIMIT),
+        ),
+    ] {
+        let (session, requests) = with_fixture(&[("tracker", AuthMethod::None)], &["tracker"], |request| {
+            let result = match request.body["method"].as_str().unwrap() {
+                "server/discover" => json!({"supportedVersions": [http::MODERN_VERSION], "capabilities": {"tools": {}}}),
+                "tools/list" => json!({"tools": [
+                    {"name": "list_issues", "inputSchema": {"type": "object", "description": "schema-doc"}},
+                    {"name": "get_owners", "inputSchema": {"type": "object"}},
+                ]}),
+                method => panic!("unexpected request {method}"),
+            };
+            let mut reply = Reply::json(json!({"jsonrpc": "2.0", "id": request.body["id"], "result": result}));
+            if request.body["method"] == "tools/list" {
+                if mime == "text/event-stream" {
+                    reply.mime = mime;
+                    reply.body = format!("data: {}\n\n", reply.body);
+                }
+                let at = reply.body.find("schema-doc").unwrap();
+                reply.body.insert_str(at, &"x".repeat(size - reply.body.len()));
+                assert_eq!(reply.body.len(), size);
+            }
+            FixtureReply::Send(reply)
+        }, async |mut registry| {
+            registry.servers.get_mut("tracker").unwrap().all_tools = all_tools;
+            McpSession::discover(
+                &registry, Path::new("/project"), &BTreeMap::new(), WorkspaceExecution::open(),
+            ).await.unwrap()
+        }).await;
+
+        assert_eq!(requests.len(), 2);
+        let warnings: Vec<_> = session.warnings().collect();
+        assert_eq!(
+            session.has_tools(),
+            rejected_limit.is_none(),
+            "{mime} {size} all_tools={all_tools}: {warnings:?}"
+        );
+        if let Some(limit) = rejected_limit {
+            assert_eq!(
+                warnings,
+                [format!(
+                    "MCP server \"tracker\": MCP tools/list response exceeds the {limit}-byte limit"
+                )]
+            );
+        } else {
+            assert!(warnings.is_empty(), "{warnings:?}");
+            assert!(matches!(
+                session.statuses().next(),
+                Some(("tracker", ServerStatus::Ready { tool_count: 2, .. }))
+            ));
+        }
+    }
+}
+
+#[tokio::test]
 async fn discovery_skips_invalid_schemas_and_widens_open_objects() {
     let (session, _) = discover(&[("tracker", AuthMethod::None)], &["tracker"], |request| {
         let result = match request.body["method"].as_str().unwrap() {

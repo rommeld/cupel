@@ -27,6 +27,7 @@ pub(super) const CATALOG_REVISION_EXTENSION: &str = "com.cupel/catalog-revision"
 pub(super) const LEGACY_VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
 pub(super) const MAX_REPLY_BYTES: usize = 256 * 1024;
 const MAX_PAGES: usize = 8;
+const MAX_TOOL_CATALOG_BYTES: usize = MAX_PAGES * MAX_REPLY_BYTES;
 const MAX_TOOLS: usize = 128;
 const MAX_CURSOR_BYTES: usize = 1024;
 const MAX_TITLE_CHARS: usize = 96;
@@ -57,8 +58,21 @@ pub(super) enum DiscoveryError {
     UnsupportedResultType,
     #[error("MCP response exceeds the byte limit")]
     ReplyLimit,
+    #[error("MCP {method} response exceeds the {limit}-byte limit")]
+    DiscoveryReplyLimit { method: &'static str, limit: usize },
     #[error("MCP tool catalog exceeds the pagination limit")]
     CatalogLimit,
+    #[error("MCP tools/list catalog exceeds the {MAX_TOOL_CATALOG_BYTES}-byte limit")]
+    CatalogByteLimit,
+}
+
+impl DiscoveryError {
+    fn for_discovery(self, method: &'static str, limit: usize) -> Self {
+        match self {
+            Self::ReplyLimit => Self::DiscoveryReplyLimit { method, limit },
+            other => other,
+        }
+    }
 }
 
 fn transport_error(error: reqwest::Error) -> DiscoveryError {
@@ -364,14 +378,19 @@ impl Connection {
         let broker = matches!(access, HttpAccess::Broker);
         // A broker can need more pages to repack a bounded upstream catalog.
         let page_limit = if broker { MAX_TOOLS } else { MAX_PAGES };
-        let mut catalog_bytes = MAX_PAGES * MAX_REPLY_BYTES;
+        let reply_limit = if direct {
+            MAX_TOOL_CATALOG_BYTES
+        } else {
+            MAX_REPLY_BYTES
+        };
+        let mut catalog_bytes = MAX_TOOL_CATALOG_BYTES;
         let mut pages = 0;
         loop {
             pages += 1;
             let result = match self {
                 Self::Http(http) => {
                     let (id, response) = http.request("tools/list", params).await?;
-                    read_reply(response, id).await?
+                    read_reply(response, id, "tools/list", reply_limit).await?
                 }
                 Self::Stdio { transport, .. } => transport.request("tools/list", params).await?,
             };
@@ -409,7 +428,7 @@ impl Connection {
                 let data = if broker { &result["tools"] } else { &result };
                 catalog_bytes = catalog_bytes
                     .checked_sub(data.to_string().len())
-                    .ok_or(DiscoveryError::CatalogLimit)?;
+                    .ok_or(DiscoveryError::CatalogByteLimit)?;
             }
             let Ok(page) = serde_json::from_value::<ToolPage>(result) else {
                 return Err(DiscoveryError::InvalidReply);
@@ -602,7 +621,8 @@ impl HttpConnection {
         let (id, response) = self.request("server/discover", json!({})).await?;
         let status = response.status();
         if status.is_success() {
-            let discovery = match read_reply(response, id).await {
+            let discovery = match read_reply(response, id, "server/discover", MAX_REPLY_BYTES).await
+            {
                 Err(DiscoveryError::Rpc(-32601)) if status == StatusCode::OK => {
                     return self.initialize(LEGACY_VERSIONS[0]).await;
                 }
@@ -618,7 +638,9 @@ impl HttpConnection {
             return Err(DiscoveryError::Status(status));
         }
 
-        let body = read_bytes(response, MAX_REPLY_BYTES).await?;
+        let body = read_bytes(response, MAX_REPLY_BYTES)
+            .await
+            .map_err(|error| error.for_discovery("server/discover", MAX_REPLY_BYTES))?;
         let decoded = serde_json::from_slice::<Value>(&body).ok();
         let error = decoded
             .as_ref()
@@ -661,7 +683,7 @@ impl HttpConnection {
             .cloned()
             .map(check_session_id)
             .transpose()?;
-        let info = read_reply(response, id).await?;
+        let info = read_reply(response, id, "initialize", MAX_REPLY_BYTES).await?;
         let version = LEGACY_VERSIONS
             .iter()
             .copied()
@@ -839,11 +861,18 @@ async fn read_bytes(mut response: Response, limit: usize) -> Result<Vec<u8>, Dis
     Ok(bytes)
 }
 
-async fn read_reply(response: Response, id: u32) -> Result<Value, DiscoveryError> {
+async fn read_reply(
+    response: Response,
+    id: u32,
+    method: &'static str,
+    limit: usize,
+) -> Result<Value, DiscoveryError> {
     if !response.status().is_success() {
         return Err(DiscoveryError::Status(response.status()));
     }
-    read_reply_body(response, id, MAX_REPLY_BYTES).await
+    read_reply_body(response, id, limit)
+        .await
+        .map_err(|error| error.for_discovery(method, limit))
 }
 
 async fn read_reply_body(
