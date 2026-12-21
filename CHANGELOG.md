@@ -4,10 +4,26 @@ Notable user-facing changes by release.
 
 ## [Unreleased]
 
+## [v0.62.0] - 2026-12-21
+
 - Use `/model` to select Claude Sonnet 5.6 or Opus 5.6 on Anthropic and OpenRouter. Opus 5.6 on Anthropic requires 30-day data retention unless your organization has an eligible zero-retention arrangement.
 - The OpenRouter catalog adds SubQ Savant 1.5 and free INTELLECT-4. It also updates the Gemini Flash Latest output limit for Gemini Helium and refreshes price estimates.
 - OpenRouter no longer serves `meta/muse-spark-1.3-contributor`. Switch saved selections to the paid `meta/muse-spark-1.3` route.
 - The built-in catalog adds Gemini Helium on Google and OpenRouter, and paid INTELLECT-4 on OpenRouter.
+
+- Add Claude 5.6 and refresh the OpenRouter catalog (#402)
+- Test the default HTTP MCP discovery limit
+- Fix discovery for large Linear MCP catalogs
+- Add Gemini Helium and INTELLECT-4 to the catalog
+- Run dependency checks for cargo-deny policy changes
+- Avoid redundant CI verification and add staged Rust checks
+- Bump aws-sdk-bedrockruntime from 1.158.0 to 1.160.0
+- Bump jiff from 1.0.3 to 1.1.1
+- Bump process-wrap from 11.0.0 to 11.1.0
+- Bump hyper from 1.10.1 to 1.13.1
+- Bump getrandom from 0.4.3 to 0.4.4
+- Bump taiki-e/install-action from 2.90.19 to 2.91.3
+- Keep the MCP OAuth listener open until the callback
 
 ## [v0.61.0] - 2026-12-19
 
