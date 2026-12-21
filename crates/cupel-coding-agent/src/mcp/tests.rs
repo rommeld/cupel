@@ -1603,12 +1603,23 @@ async fn discovery_requires_complete_results_in_json_and_sse() {
 
 #[tokio::test]
 async fn discovery_accepts_large_tool_catalogs_up_to_the_byte_limit() {
-    const LIMIT: usize = 2 * 1024 * 1024;
-    for (mime, size, ready) in [
-        ("application/json", 300 * 1024, true),
-        ("application/json", LIMIT + 1, false),
-        ("text/event-stream", LIMIT, true),
-        ("text/event-stream", LIMIT + 1, false),
+    const ALL_TOOLS_LIMIT: usize = 2 * 1024 * 1024;
+    for (mime, size, all_tools, rejected_limit) in [
+        ("application/json", 300 * 1024, false, Some(256 * 1024)),
+        ("application/json", 300 * 1024, true, None),
+        (
+            "application/json",
+            ALL_TOOLS_LIMIT + 1,
+            true,
+            Some(ALL_TOOLS_LIMIT),
+        ),
+        ("text/event-stream", ALL_TOOLS_LIMIT, true, None),
+        (
+            "text/event-stream",
+            ALL_TOOLS_LIMIT + 1,
+            true,
+            Some(ALL_TOOLS_LIMIT),
+        ),
     ] {
         let (session, requests) = with_fixture(&[("tracker", AuthMethod::None)], &["tracker"], |request| {
             let result = match request.body["method"].as_str().unwrap() {
@@ -1631,7 +1642,7 @@ async fn discovery_accepts_large_tool_catalogs_up_to_the_byte_limit() {
             }
             FixtureReply::Send(reply)
         }, async |mut registry| {
-            registry.servers.get_mut("tracker").unwrap().all_tools = true;
+            registry.servers.get_mut("tracker").unwrap().all_tools = all_tools;
             McpSession::discover(
                 &registry, Path::new("/project"), &BTreeMap::new(), WorkspaceExecution::open(),
             ).await.unwrap()
@@ -1639,20 +1650,24 @@ async fn discovery_accepts_large_tool_catalogs_up_to_the_byte_limit() {
 
         assert_eq!(requests.len(), 2);
         let warnings: Vec<_> = session.warnings().collect();
-        assert_eq!(session.has_tools(), ready, "{mime} {size}: {warnings:?}");
-        if ready {
+        assert_eq!(
+            session.has_tools(),
+            rejected_limit.is_none(),
+            "{mime} {size} all_tools={all_tools}: {warnings:?}"
+        );
+        if let Some(limit) = rejected_limit {
+            assert_eq!(
+                warnings,
+                [format!(
+                    "MCP server \"tracker\": MCP tools/list response exceeds the {limit}-byte limit"
+                )]
+            );
+        } else {
             assert!(warnings.is_empty(), "{warnings:?}");
             assert!(matches!(
                 session.statuses().next(),
                 Some(("tracker", ServerStatus::Ready { tool_count: 2, .. }))
             ));
-        } else {
-            assert_eq!(
-                warnings,
-                [format!(
-                    "MCP server \"tracker\": MCP tools/list response exceeds the {LIMIT}-byte limit"
-                )]
-            );
         }
     }
 }
