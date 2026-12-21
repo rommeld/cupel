@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+
+set --
+if [ "${CUPEL_DENY_COMMENTS:-0}" = 1 ]; then
+	set -- --deny-comments
+fi
+cargo run --quiet --locked -p no-new-comments -- --staged --deny-blanket-allows "$@"
+cargo fmt --all --check

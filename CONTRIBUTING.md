@@ -31,27 +31,38 @@ Running an actual agent requires a configured provider or local model.
 
 ### Required CI checks
 
-On a PR, open **Checks** and select **Pull request**. The format and audit check
-and **Check PR / CI passed** must pass. Open a job to see its logs. To retry a
-failure, open the run under **Actions** and select **Re-run failed jobs** if you
-have write access. GitHub hosts the Linux and macOS runners. You do not need a Mac.
+On a PR, open **Checks** and select **Pull request**. Both
+**Check PR / Format and audit** and **Check PR / CI passed** must pass. The first
+is the formatting check. The second also requires any jobs selected for the PR.
+Open a job to see its logs. To retry a failure, open the run under **Actions** and
+select **Re-run failed jobs** if you have write access.
 
-Pushes to `main` run **Main CI and release**. To run the same checks outside a
-PR, open **Actions**, select **Rust checks**, and select **Run workflow**.
-**Rust checks** also runs nightly. Neither a nightly nor a manual run can publish.
+Ordinary PR checks run on Linux. For a macOS-specific PR, add the `ci: macOS`
+label to run native checks on the PR merge commit. Create the label first if it
+does not exist. You do not need a Mac to contribute.
 
-Local checks are optional. To reproduce them, use the toolchain pinned in
-`rust-toolchain.toml` and run the dependency checks and formatting first:
+Pushes to `main` run **Main CI and release**. For a full run on a branch, open
+**Actions**, select **Rust checks**, and select **Run workflow**. The nightly and
+manual runs include macOS, dependency checks, and packaging tests. Neither can
+publish a release.
+
+Local checks are optional. Use the toolchain pinned in `rust-toolchain.toml`.
+Run the dependency commands after changing a manifest, lockfile, or dependency
+policy:
 
 ```sh
 cargo install cargo-audit --version 0.22.2 --locked
 cargo install cargo-deny --version 0.22.3 --locked
 cargo audit
-cargo deny --locked check
+cargo deny --locked check --hide-inclusion-graph
 cargo fmt --all --check
 ```
 
-`deny.toml` sets the dependency license and source policy.
+`deny.toml` sets the dependency license and source policy. These commands read
+the working tree, not the index. Use the tools' default advisory fetch behavior
+for a fresh check. An offline run uses cached advisories and cannot replace
+nightly or release CI.
+
 Install the `cargo-nextest` version pinned in CI, then run:
 
 ```sh
@@ -70,9 +81,8 @@ Run the packaging suite with Python 3.13:
 python3 -m unittest discover -s packaging -p 'test_*.py' -v
 ```
 
-CI runs the full packaging suite on Linux. On the same Mac as the workspace
-tests for process management and authentication, CI also runs `test_release.py`.
-The macOS installer uses `lockf` instead of `flock`.
+Selected Linux packaging jobs run the full suite. Native CI also runs
+`test_release.py` to exercise the macOS installer's use of `lockf`.
 On each platform, both Clippy checks must pass before tests and builds start.
 To reproduce the worker tests, create a temporary virtual environment:
 
@@ -89,15 +99,41 @@ Check that `code_mode_joins_dependent_reads_and_only_returns_the_selection`
 passes rather than skips. CI checks the worker version against `Cargo.lock`
 before it runs the tests.
 
-### Check a committed Rust diff
+### Check Rust changes before committing
 
 CI reports new ordinary Rust comments and rejects new blanket lint suppressions.
-Run the same check against committed changes:
+Documentation comments are exempt. The checker cannot tell whether an ordinary
+comment is useful or who wrote it. Run the same check on staged changes:
+
+```sh
+cargo run --locked -p no-new-comments -- --staged --deny-blanket-allows
+```
+
+To run it and `cargo fmt --all --check` on every commit, install the repository's
+hook once. Check `git config --show-origin --get core.hooksPath` and
+`git rev-parse --git-path hooks/pre-commit` first. If you already have a hook
+setup, call `.githooks/pre-commit` from it instead of replacing it. Otherwise,
+run:
+
+```sh
+git config --local core.hooksPath .githooks
+```
+
+Neither check stages or rewrites files. The comment checker reads the index, but
+Cargo formatting reads the working tree. For a partially staged commit, use
+`git stash push --keep-index --include-untracked` to set aside unstaged changes,
+then run the checks or commit. Restore the stash afterward. To reject ordinary
+comments as well, use `CUPEL_DENY_COMMENTS=1 git commit` or pass `--deny-comments`
+to the checker. The hook is optional. CI still checks committed Rust changes:
 
 ```sh
 git fetch origin main
 cargo run --locked -p no-new-comments -- --base origin/main --head HEAD --deny-blanket-allows
 ```
+
+To use the checker in another repository, run
+`cargo install --locked --path tools/no-new-comments` from the Cupel checkout.
+Then run `no-new-comments --staged` from the other repository.
 
 ## Issues and pull requests
 
