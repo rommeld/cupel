@@ -331,6 +331,7 @@ pub const PROVIDERS: &[CuratedProvider] = &[
             google("gemini-4-argon"),
             google("gemini-4-hydrogen"),
             google("gemini-4-neon"),
+            google("gemini-helium"),
             // Flash introductory pricing expires December 31, 2026.
             google("gemini-3.8-flash"),
             google("gemini-3.5-flash-lite"),
@@ -542,6 +543,7 @@ pub const PROVIDERS: &[CuratedProvider] = &[
             openrouter("google/gemini-4-argon", Thinking::FromEffort),
             openrouter("google/gemini-4-hydrogen", Thinking::FromEffort),
             openrouter("google/gemini-4-neon", Thinking::FromEffort),
+            openrouter("google/gemini-helium", Thinking::FromEffort),
             openrouter("~google/gemini-pro-latest", Thinking::FromEffort),
             openrouter("~google/gemini-flash-latest", Thinking::FromEffort),
             openrouter("google/gemma-4-31b-it", Thinking::FromEffort),
@@ -576,7 +578,6 @@ pub const PROVIDERS: &[CuratedProvider] = &[
                 ..openrouter("anthropic/claude-haiku-5.5", Thinking::FromEffort)
             },
             openrouter("meta/muse-spark-1.3", Thinking::FromEffort),
-            openrouter("meta/muse-spark-1.3-contributor", Thinking::FromEffort),
             openrouter("meta/muse-wonder", Thinking::FromEffort),
             openrouter("meta/muse-spark-open", Thinking::FromEffort),
             openrouter("meta/muse-glimmer-30b", Thinking::FromEffort),
@@ -612,6 +613,7 @@ pub const PROVIDERS: &[CuratedProvider] = &[
             openrouter("mistralai/mistral-5-flash", Thinking::FromEffort),
             openrouter("mistralai/mistral-5-nano", Thinking::FromEffort),
             openrouter("reflection/beam-1.0-501b-a23b", Thinking::FromEffort),
+            openrouter("prime-intellect/intellect-4", Thinking::FromEffort),
             openrouter("prism-ml/ternary-bonsai-2-9b", Thinking::FromEffort),
             openrouter("prism-ml/ternary-bonsai-2-27b", Thinking::FromEffort),
             openrouter("inclusionai/ling-3.1-flash", Thinking::FromEffort),
