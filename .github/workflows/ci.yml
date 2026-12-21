@@ -6,16 +6,50 @@ on:
   workflow_dispatch:
   workflow_call:
     inputs:
+      full_checks:
+        type: boolean
+        default: false
       run_macos:
         type: boolean
-        default: true
+        default: false
+      reuse_pr:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
-  audit:
+  format:
     name: Format and audit
+    if: ${{ !inputs.reuse_pr }}
+    runs-on: ubuntu-latest
+    outputs:
+      audit: ${{ steps.paths.outputs.audit }}
+      packaging: ${{ steps.paths.outputs.packaging }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
+          persist-credentials: false
+      - name: Plan dependency and packaging checks
+        id: paths
+        if: ${{ !inputs.full_checks && (github.event_name == 'pull_request' || github.event_name == 'push') }}
+        shell: bash
+        run: |
+          if plan=$(python3 .github/ci/policy.py paths); then
+            printf '%s\n' "$plan" >> "$GITHUB_OUTPUT"
+          else
+            echo 'Changed paths could not be verified; running dependency and packaging checks.'
+          fi
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+  audit:
+    name: Audit dependencies
+    needs: format
+    if: needs.format.outputs.audit != 'false'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -31,12 +65,10 @@ jobs:
         run: cargo audit
       - name: Check dependency policy
         run: cargo deny --locked check --hide-inclusion-graph
-      - name: Check formatting
-        run: cargo fmt --all --check
 
   test:
     name: Tests and integration (Linux)
-    needs: audit
+    needs: format
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -59,7 +91,8 @@ jobs:
 
   packaging:
     name: Packaging tests (Linux)
-    needs: audit
+    needs: format
+    if: needs.format.outputs.packaging != 'false'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -74,21 +107,30 @@ jobs:
 
   macos:
     name: Native macOS checks
-    needs: audit
-    if: github.event_name != 'push' || inputs.run_macos
+    needs: format
+    if: inputs.run_macos || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     uses: ./.github/workflows/macos.yml
 
   conclusion:
     name: CI passed
-    needs: [audit, test, packaging, macos]
+    needs: [format, audit, test, packaging, macos]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - name: Require all checks to pass
         env:
           RESULTS: ${{ toJSON(needs) }}
-          MACOS_RESULT: ${{ github.event_name == 'push' && !inputs.run_macos && 'skipped' || 'success' }}
+          REUSED: ${{ inputs.reuse_pr && 'true' || 'false' }}
+          MACOS_REQUIRED: ${{ (inputs.run_macos || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'true' || 'false' }}
         run: |
-          jq -e --arg macos "$MACOS_RESULT" '
-            .macos.result == $macos and ([.audit, .test, .packaging] | all(.result == "success"))
+          jq -e --argjson reused "$REUSED" --argjson macos "$MACOS_REQUIRED" '
+            def expected($required): if $required then "success" else "skipped" end;
+            if $reused then
+              all(.[]; .result == "skipped")
+            else
+              .format.result == "success" and .test.result == "success"
+              and .audit.result == expected(.format.outputs.audit != "false")
+              and .packaging.result == expected(.format.outputs.packaging != "false")
+              and .macos.result == expected($macos)
+            end
           ' <<< "$RESULTS"

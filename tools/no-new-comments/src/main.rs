@@ -10,14 +10,15 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, ensure};
 
 use crate::compare::{Finding, Kind};
+use crate::git::Comparison;
 
-const USAGE: &str =
-    "Usage: no-new-comments --base <ref> --head <ref> [--github-actions] [--deny-blanket-allows]";
+const USAGE: &str = "Usage: no-new-comments (--staged | --base <ref> --head <ref>) \
+                    [--github-actions] [--deny-comments] [--deny-blanket-allows]";
 
 struct Args {
-    base: String,
-    head: String,
+    comparison: Comparison,
     format: Format,
+    deny_comments: bool,
     deny_blanket_allows: bool,
 }
 
@@ -56,14 +57,15 @@ fn run() -> Result<()> {
     }
 
     let Args {
-        base,
-        head,
+        comparison,
         format,
+        deny_comments,
         deny_blanket_allows,
     } = Args::parse(args)?;
     let mut output = io::stdout().lock();
-    let mut denied = false;
-    for change in git::changes(&base, &head)? {
+    let mut denied_comments = false;
+    let mut denied_blanket_allows = false;
+    for change in comparison.changes()? {
         let old = change
             .old_blob
             .as_deref()
@@ -74,8 +76,16 @@ fn run() -> Result<()> {
             .with_context(|| format!("read head file {:?}", change.path))?;
 
         for finding in compare::added_findings(old.as_deref().unwrap_or_default(), &new) {
-            let error = deny_blanket_allows && finding.kind == Kind::BlanketAllow;
-            denied |= error;
+            let error = match finding.kind {
+                Kind::Comment => {
+                    denied_comments |= deny_comments;
+                    deny_comments
+                }
+                Kind::BlanketAllow => {
+                    denied_blanket_allows |= deny_blanket_allows;
+                    deny_blanket_allows
+                }
+            };
             writeln!(
                 output,
                 "{}",
@@ -86,24 +96,39 @@ fn run() -> Result<()> {
     }
     output.flush().context("flush Rust advisories")?;
     ensure!(
-        !denied,
+        !denied_blanket_allows,
         "new blanket Rust lint suppressions are not allowed"
+    );
+    ensure!(
+        !denied_comments,
+        "new ordinary Rust comments are not allowed"
     );
     Ok(())
 }
 
 impl Args {
     fn parse(mut args: impl Iterator<Item = String>) -> Result<Self> {
+        let mut staged = false;
         let mut base = None;
         let mut head = None;
         let mut format = Format::Plain;
+        let mut deny_comments = false;
         let mut deny_blanket_allows = false;
         while let Some(arg) = args.next() {
             let slot = match arg.as_str() {
                 "--base" => &mut base,
                 "--head" => &mut head,
+                "--staged" => {
+                    ensure!(!staged, "duplicate --staged\n{USAGE}");
+                    staged = true;
+                    continue;
+                }
                 "--github-actions" => {
                     format = Format::GitHubActions;
+                    continue;
+                }
+                "--deny-comments" => {
+                    deny_comments = true;
                     continue;
                 }
                 "--deny-blanket-allows" => {
@@ -119,10 +144,15 @@ impl Args {
                     .with_context(|| format!("missing value for {arg}\n{USAGE}"))?,
             );
         }
+        let comparison = match (staged, base, head) {
+            (true, None, None) => Comparison::Staged,
+            (false, Some(base), Some(head)) => Comparison::Refs { base, head },
+            _ => anyhow::bail!("{USAGE}"),
+        };
         Ok(Self {
-            base: base.context(USAGE)?,
-            head: head.context(USAGE)?,
+            comparison,
             format,
+            deny_comments,
             deny_blanket_allows,
         })
     }

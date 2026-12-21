@@ -3,18 +3,44 @@ use std::str;
 
 use anyhow::{Context, Result};
 
+pub(crate) enum Comparison {
+    Staged,
+    Refs { base: String, head: String },
+}
+
 pub(crate) struct Change {
     pub path: String,
     pub old_blob: Option<String>,
     pub new_blob: String,
 }
 
-pub(crate) fn changes(base: &str, head: &str) -> Result<Vec<Change>> {
+impl Comparison {
+    pub(crate) fn changes(self) -> Result<Vec<Change>> {
+        let raw = match self {
+            Self::Staged => git(&[
+                "diff",
+                "--cached",
+                "--raw",
+                "-z",
+                "--no-abbrev",
+                "--no-relative",
+                "--find-renames",
+                "--diff-filter=AMRT",
+                "--",
+            ])
+            .context("compare HEAD and the index")?,
+            Self::Refs { base, head } => ref_diff(&base, &head)?,
+        };
+        parse_changes(&raw)
+    }
+}
+
+fn ref_diff(base: &str, head: &str) -> Result<Vec<u8>> {
     let base = resolve_commit(base)?;
     let head = resolve_commit(head)?;
     let merge_base = git_text(&["merge-base", &base, &head])
         .with_context(|| format!("resolve merge base for {base} and {head}"))?;
-    let raw = git(&[
+    git(&[
         "diff-tree",
         "-r",
         "--raw",
@@ -27,9 +53,7 @@ pub(crate) fn changes(base: &str, head: &str) -> Result<Vec<Change>> {
         &head,
         "--",
     ])
-    .context("compare merge-base and head trees")?;
-
-    parse_changes(&raw)
+    .context("compare merge-base and head trees")
 }
 
 fn parse_changes(raw: &[u8]) -> Result<Vec<Change>> {

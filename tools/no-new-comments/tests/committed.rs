@@ -72,14 +72,20 @@ fn detected_rename_keeps_its_baseline_and_warns_at_the_destination() {
     repo.write(path, &format!("{original}// added\n"));
     repo.write("src/added.rs", "// in a new file\n");
     repo.write("not-rust.txt", "// ignored\n");
+    repo.git(&["add", "--all"]);
+    let staged = stdout(repo.run(&["--staged"]));
     repo.commit("rename and edits");
 
     assert_eq!(
-        stdout(repo.run(&["--head", "HEAD", "--base", &base])),
+        staged,
         concat!(
             "src/added.rs:1: warning: no-new-comments: new or rewritten Rust comment\n",
             "src/renamed %, file.rs:3: warning: no-new-comments: new or rewritten Rust comment\n",
         ),
+    );
+    assert_eq!(
+        stdout(repo.run(&["--head", "HEAD", "--base", &base])),
+        staged
     );
     assert_eq!(
         stdout(repo.run(&["--head", "HEAD", "--base", &base, "--github-actions"])),
@@ -87,6 +93,45 @@ fn detected_rename_keeps_its_baseline_and_warns_at_the_destination() {
             "::warning file=src/added.rs,line=1,title=no-new-comments::new or rewritten Rust comment\n",
             "::warning file=src/renamed %25%2C file.rs,line=3,title=no-new-comments::new or rewritten Rust comment\n",
         ),
+    );
+}
+
+#[test]
+fn staged_initial_commit_ignores_unstaged_edits_and_enforces_only_requested_denials() {
+    let repo = Repo::new();
+    repo.write(".gitignore", "ignored.rs\n");
+    repo.write("ignored.rs", "// ignored\n");
+    repo.write(
+        "main.rs",
+        "#![allow(warnings)]\n/// Documentation.\nfn main() {} // staged\n",
+    );
+    repo.git(&["add", "--all"]);
+    let index = repo.git(&["write-tree"]);
+    repo.write("main.rs", "// unstaged\n");
+
+    for (flag, suppression_level, comment_level) in [
+        (None, "warning", "warning"),
+        (Some("--deny-comments"), "warning", "error"),
+        (Some("--deny-blanket-allows"), "error", "warning"),
+    ] {
+        let args: Vec<_> = ["--staged"].into_iter().chain(flag).collect();
+        let output = repo.run(&args);
+        assert_eq!(output.status.code(), Some(i32::from(flag.is_some())));
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!(
+                concat!(
+                    "main.rs:1: {}: no-blanket-lint-allows: new blanket Rust lint suppression\n",
+                    "main.rs:3: {}: no-new-comments: new or rewritten Rust comment\n",
+                ),
+                suppression_level, comment_level
+            ),
+        );
+    }
+    assert_eq!(repo.git(&["write-tree"]), index);
+    assert_eq!(
+        fs::read_to_string(repo.path().join("main.rs")).unwrap(),
+        "// unstaged\n"
     );
 }
 

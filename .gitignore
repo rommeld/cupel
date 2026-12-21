@@ -26,6 +26,9 @@
 
 !.gitignore
 
+!/.githooks/
+!/.githooks/pre-commit
+
 !Cargo.toml
 !Cargo.lock
 !/deny.toml
