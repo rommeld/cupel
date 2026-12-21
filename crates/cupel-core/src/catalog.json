@@ -85,6 +85,64 @@
     }
   },
   {
+    "id": "claude-sonnet-5-6",
+    "name": "Claude Sonnet 5.6",
+    "api": "anthropic-messages",
+    "provider": "anthropic",
+    "baseUrl": "https://api.anthropic.com",
+    "reasoning": true,
+    "thinkingLevelMap": {
+      "minimal": null,
+      "off": null
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "cost": {
+      "input": 2.0,
+      "output": 10.0,
+      "cachedRead": 0.1,
+      "cachedWrite": 2.5
+    },
+    "contextWindow": 1000000,
+    "maxTokens": 128000,
+    "compat": {
+      "forceAdaptiveThinking": true,
+      "prefixMismatchBehavior": "drop_block",
+      "supportsTemperature": false
+    }
+  },
+  {
+    "id": "claude-opus-5-6",
+    "name": "Claude Opus 5.6",
+    "api": "anthropic-messages",
+    "provider": "anthropic",
+    "baseUrl": "https://api.anthropic.com",
+    "reasoning": true,
+    "thinkingLevelMap": {
+      "minimal": null,
+      "off": null
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "cost": {
+      "input": 4.0,
+      "output": 20.0,
+      "cachedRead": 0.2,
+      "cachedWrite": 5.0
+    },
+    "contextWindow": 1000000,
+    "maxTokens": 128000,
+    "compat": {
+      "forceAdaptiveThinking": true,
+      "prefixMismatchBehavior": "drop_block",
+      "supportsTemperature": false
+    }
+  },
+  {
     "id": "claude-opus-5",
     "name": "Claude Opus 5",
     "api": "anthropic-messages",
@@ -2020,9 +2078,9 @@
       "image"
     ],
     "cost": {
-      "input": 0.035,
-      "output": 1.5,
-      "cachedRead": 0.0175,
+      "input": 0.06,
+      "output": 1.96,
+      "cachedRead": 0.059,
       "cachedWrite": 0.0
     },
     "contextWindow": 1024000,
@@ -2185,9 +2243,9 @@
       "image"
     ],
     "cost": {
-      "input": 0.024,
-      "output": 0.144,
-      "cachedRead": 0.0012,
+      "input": 0.02,
+      "output": 0.15,
+      "cachedRead": 0.0,
       "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
@@ -2272,9 +2330,9 @@
       "image"
     ],
     "cost": {
-      "input": 0.253,
-      "output": 8.1,
-      "cachedRead": 0.18,
+      "input": 0.2298,
+      "output": 8.991,
+      "cachedRead": 0.17205,
       "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
@@ -2301,9 +2359,9 @@
       "text"
     ],
     "cost": {
-      "input": 0.0697,
-      "output": 1.4,
-      "cachedRead": 0.0689,
+      "input": 0.0774,
+      "output": 1.554,
+      "cachedRead": 0.0765,
       "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
@@ -2533,9 +2591,9 @@
       "text"
     ],
     "cost": {
-      "input": 0.55,
-      "output": 2.0,
-      "cachedRead": 0.3,
+      "input": 0.66,
+      "output": 1.98,
+      "cachedRead": 0.022,
       "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
@@ -2592,13 +2650,13 @@
       "image"
     ],
     "cost": {
-      "input": 0.026,
-      "output": 0.26,
-      "cachedRead": 0.0013,
+      "input": 0.098,
+      "output": 0.294,
+      "cachedRead": 0.00294,
       "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
-    "maxTokens": 384000,
+    "maxTokens": 393216,
     "compat": {
       "supportsDeveloperRole": false,
       "thinkingFormat": "openrouter"
@@ -2622,13 +2680,13 @@
       "image"
     ],
     "cost": {
-      "input": 0.15,
+      "input": 0.034,
       "output": 0.6,
-      "cachedRead": 0.003,
+      "cachedRead": 0.0165,
       "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
-    "maxTokens": 393216,
+    "maxTokens": 384000,
     "compat": {
       "supportsDeveloperRole": false,
       "thinkingFormat": "openrouter"
@@ -2820,7 +2878,7 @@
       "input": 4.0,
       "output": 20.0,
       "cachedRead": 0.2,
-      "cachedWrite": 0.375
+      "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
     "maxTokens": 65536,
@@ -2849,7 +2907,7 @@
       "input": 1.5,
       "output": 7.5,
       "cachedRead": 0.075,
-      "cachedWrite": 0.083333
+      "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
     "maxTokens": 65536,
@@ -2878,7 +2936,7 @@
       "input": 3.0,
       "output": 15.0,
       "cachedRead": 0.15,
-      "cachedWrite": 0.083333
+      "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
     "maxTokens": 65536,
@@ -2936,7 +2994,7 @@
       "input": 4.0,
       "output": 20.0,
       "cachedRead": 0.2,
-      "cachedWrite": 0.375
+      "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
     "maxTokens": 943718,
@@ -2954,7 +3012,6 @@
     "reasoning": true,
     "thinkingLevelMap": {
       "max": null,
-      "minimal": null,
       "off": null
     },
     "input": [
@@ -2965,10 +3022,10 @@
       "input": 1.5,
       "output": 7.5,
       "cachedRead": 0.075,
-      "cachedWrite": 0.083333
+      "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
-    "maxTokens": 943718,
+    "maxTokens": 65536,
     "compat": {
       "supportsDeveloperRole": false,
       "thinkingFormat": "openrouter"
@@ -3034,9 +3091,9 @@
       "text"
     ],
     "cost": {
-      "input": 0.09,
-      "output": 0.27,
-      "cachedRead": 0.045,
+      "input": 0.06375,
+      "output": 0.19125,
+      "cachedRead": 0.031875,
       "cachedWrite": 0.0
     },
     "contextWindow": 262144,
@@ -3648,6 +3705,64 @@
     },
     "contextWindow": 272000,
     "maxContextWindow": 922000,
+    "maxTokens": 128000,
+    "compat": {
+      "supportsDeveloperRole": false,
+      "supportsTemperature": false,
+      "thinkingFormat": "openrouter"
+    }
+  },
+  {
+    "id": "anthropic/claude-sonnet-5.6",
+    "name": "Claude Sonnet 5.6",
+    "api": "openai-completions",
+    "provider": "openrouter",
+    "baseUrl": "https://openrouter.ai/api/v1",
+    "reasoning": true,
+    "thinkingLevelMap": {
+      "minimal": null,
+      "off": null
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "cost": {
+      "input": 2.0,
+      "output": 10.0,
+      "cachedRead": 0.1,
+      "cachedWrite": 2.5
+    },
+    "contextWindow": 1000000,
+    "maxTokens": 128000,
+    "compat": {
+      "supportsDeveloperRole": false,
+      "supportsTemperature": false,
+      "thinkingFormat": "openrouter"
+    }
+  },
+  {
+    "id": "anthropic/claude-opus-5.6",
+    "name": "Claude Opus 5.6",
+    "api": "openai-completions",
+    "provider": "openrouter",
+    "baseUrl": "https://openrouter.ai/api/v1",
+    "reasoning": true,
+    "thinkingLevelMap": {
+      "minimal": null,
+      "off": null
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "cost": {
+      "input": 4.0,
+      "output": 20.0,
+      "cachedRead": 0.2,
+      "cachedWrite": 5.0
+    },
+    "contextWindow": 1000000,
     "maxTokens": 128000,
     "compat": {
       "supportsDeveloperRole": false,
@@ -4635,9 +4750,9 @@
       "image"
     ],
     "cost": {
-      "input": 0.105,
-      "output": 0.3,
-      "cachedRead": 0.0125,
+      "input": 0.084,
+      "output": 0.24,
+      "cachedRead": 0.01,
       "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
@@ -4666,15 +4781,16 @@
       "image"
     ],
     "cost": {
-      "input": 0.0525,
-      "output": 0.15,
-      "cachedRead": 0.00625,
+      "input": 0.042,
+      "output": 0.12,
+      "cachedRead": 0.005,
       "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
     "maxTokens": 262144,
     "compat": {
       "supportsDeveloperRole": false,
+      "supportsTemperature": false,
       "thinkingFormat": "openrouter"
     }
   },
@@ -4693,9 +4809,9 @@
       "text"
     ],
     "cost": {
-      "input": 0.25,
-      "output": 1.0,
-      "cachedRead": 0.05,
+      "input": 0.125,
+      "output": 0.4,
+      "cachedRead": 0.015,
       "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
@@ -4731,6 +4847,63 @@
     "maxTokens": 131072,
     "compat": {
       "supportsDeveloperRole": false,
+      "thinkingFormat": "openrouter"
+    }
+  },
+  {
+    "id": "prime-intellect/intellect-4:free",
+    "name": "INTELLECT-4 (free)",
+    "api": "openai-completions",
+    "provider": "openrouter",
+    "baseUrl": "https://openrouter.ai/api/v1",
+    "reasoning": true,
+    "thinkingLevelMap": {
+      "medium": null,
+      "minimal": null,
+      "off": null,
+      "xhigh": null
+    },
+    "input": [
+      "text"
+    ],
+    "cost": {
+      "input": 0.0,
+      "output": 0.0,
+      "cachedRead": 0.0,
+      "cachedWrite": 0.0
+    },
+    "contextWindow": 1048576,
+    "maxTokens": 131072,
+    "compat": {
+      "supportsDeveloperRole": false,
+      "thinkingFormat": "openrouter"
+    }
+  },
+  {
+    "id": "subquadratic/subq-savant-1.5",
+    "name": "SubQ Savant 1.5",
+    "api": "openai-completions",
+    "provider": "openrouter",
+    "baseUrl": "https://openrouter.ai/api/v1",
+    "reasoning": true,
+    "thinkingLevelMap": {
+      "off": null
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "cost": {
+      "input": 0.05,
+      "output": 0.25,
+      "cachedRead": 0.005,
+      "cachedWrite": 0.0
+    },
+    "contextWindow": 4194304,
+    "maxTokens": 32768,
+    "compat": {
+      "supportsDeveloperRole": false,
+      "supportsTemperature": false,
       "thinkingFormat": "openrouter"
     }
   },
@@ -4800,9 +4973,9 @@
       "text"
     ],
     "cost": {
-      "input": 0.3,
-      "output": 0.9,
-      "cachedRead": 0.06,
+      "input": 0.075,
+      "output": 0.225,
+      "cachedRead": 0.015,
       "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
@@ -4958,9 +5131,9 @@
       "text"
     ],
     "cost": {
-      "input": 0.01,
-      "output": 0.04,
-      "cachedRead": 0.001,
+      "input": 0.03,
+      "output": 0.12,
+      "cachedRead": 0.003,
       "cachedWrite": 0.0
     },
     "contextWindow": 524288,
@@ -5602,7 +5775,7 @@
       "input": 4.0,
       "output": 20.0,
       "cachedRead": 0.2,
-      "cachedWrite": 0.375
+      "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
     "maxTokens": 65536,
@@ -5703,9 +5876,9 @@
       "image"
     ],
     "cost": {
-      "input": 0.075,
-      "output": 0.3,
-      "cachedRead": 0.015,
+      "input": 0.02475,
+      "output": 0.099,
+      "cachedRead": 0.01176,
       "cachedWrite": 0.0
     },
     "contextWindow": 1048576,

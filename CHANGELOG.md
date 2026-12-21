@@ -4,6 +4,8 @@ Notable user-facing changes by release.
 
 ## [Unreleased]
 
+- Use `/model` to select Claude Sonnet 5.6 or Opus 5.6 on Anthropic and OpenRouter. Opus 5.6 on Anthropic requires 30-day data retention unless your organization has an eligible zero-retention arrangement.
+- The OpenRouter catalog adds SubQ Savant 1.5 and free INTELLECT-4. It also updates the Gemini Flash Latest output limit for Gemini Helium and refreshes price estimates.
 - OpenRouter no longer serves `meta/muse-spark-1.3-contributor`. Switch saved selections to the paid `meta/muse-spark-1.3` route.
 - The built-in catalog adds Gemini Helium on Google and OpenRouter, and paid INTELLECT-4 on OpenRouter.
 

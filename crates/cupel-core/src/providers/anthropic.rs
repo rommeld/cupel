@@ -1409,8 +1409,14 @@ mod tests {
     }
 
     #[test]
-    fn fable_models_use_adaptive_thinking_without_temperature() {
-        for id in ["claude-fable-5", "claude-fable-5-1", "claude-fable-5-2"] {
+    fn always_on_claude_models_use_adaptive_thinking_without_temperature() {
+        for id in [
+            "claude-fable-5",
+            "claude-fable-5-1",
+            "claude-fable-5-2",
+            "claude-sonnet-5-6",
+            "claude-opus-5-6",
+        ] {
             let model = catalog_model(id);
             let off = body_for(
                 &model,
@@ -1424,7 +1430,10 @@ mod tests {
             assert!(off.get("temperature").is_none(), "{id}: {off}");
 
             let mut expected_thinking = json!({"type": "adaptive", "display": "summarized"});
-            if id == "claude-fable-5-2" {
+            if matches!(
+                id,
+                "claude-fable-5-2" | "claude-sonnet-5-6" | "claude-opus-5-6"
+            ) {
                 expected_thinking["block_binding"] =
                     json!({"prefix_mismatch_behavior": "drop_block"});
             }
