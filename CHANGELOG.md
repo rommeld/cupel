@@ -4,9 +4,17 @@ Notable user-facing changes by release.
 
 ## [Unreleased]
 
+## [v0.61.0] - 2026-12-19
+
 - Use `--trajectory <path>` to export a headless run as Harbor-compatible ATIF v1.7 JSON. The export includes tool calls and results, even if the run ends with a handled error or `SIGTERM`.
 - The terminal UI checks for input and redraws between batches of agent output. You can scroll or press **Escape** while output is queued.
 - The OpenRouter catalog adds Mistral 5 Flash and Mistral 5 Nano. OpenRouter no longer serves `meta/muse-ember-1.1:free` or `inclusionai/ling-3.0-flash-vl`. Switch saved Muse Ember 1.1 selections to the paid `meta/muse-ember-1.1` route. There is no like-for-like replacement for the Ling video route in the built-in catalog.
+
+- Document the changes for v0.61.0
+- Export headless runs as ATIF trajectories (DEN-67)
+- Compact assistant response metadata
+- Bound TUI event drains under sustained output
+- Add Mistral 5 models and retire unserved OpenRouter routes
 
 ## [v0.60.0] - 2026-12-15
 
