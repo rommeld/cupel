@@ -676,7 +676,12 @@ mod tests {
             .iter()
             .filter(|model| model.provider.as_str() == Provider::GOOGLE)
             .collect();
-        assert!(!google.is_empty(), "no Google models in the catalog");
+        let helium = google
+            .iter()
+            .find(|model| model.id == "gemini-helium")
+            .expect("native Gemini Helium");
+        // The adapter does not follow Helium continuation tokens yet.
+        assert_eq!(helium.max_tokens, 65_536);
         for model in google {
             assert_eq!(
                 model.api.as_str(),
@@ -708,6 +713,7 @@ mod tests {
             "google/gemini-4-carbon",
             "google/gemini-4-hydrogen",
             "google/gemini-4-neon",
+            "google/gemini-helium",
             "~google/gemini-pro-latest",
         ] {
             let model = models.iter().find(|model| model.id == id).expect(id);

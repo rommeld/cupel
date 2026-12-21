@@ -758,6 +758,33 @@
     }
   },
   {
+    "id": "gemini-helium",
+    "name": "Gemini Helium",
+    "api": "google-generative-ai",
+    "provider": "google",
+    "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
+    "reasoning": true,
+    "thinkingLevelMap": {
+      "max": null,
+      "off": null
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "cost": {
+      "input": 1.5,
+      "output": 7.5,
+      "cachedRead": 0.075,
+      "cachedWrite": 0.0
+    },
+    "contextWindow": 1048576,
+    "maxTokens": 65536,
+    "compat": {
+      "supportsTemperature": false
+    }
+  },
+  {
     "id": "gemini-3.8-flash",
     "name": "Gemini 3.8 Flash",
     "api": "google-generative-ai",
@@ -2861,6 +2888,34 @@
     }
   },
   {
+    "id": "google/gemini-helium",
+    "name": "Gemini Helium",
+    "api": "openai-completions",
+    "provider": "openrouter",
+    "baseUrl": "https://openrouter.ai/api/v1",
+    "reasoning": true,
+    "thinkingLevelMap": {
+      "max": null,
+      "off": null
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "cost": {
+      "input": 1.5,
+      "output": 7.5,
+      "cachedRead": 0.075,
+      "cachedWrite": 0.0
+    },
+    "contextWindow": 1048576,
+    "maxTokens": 65536,
+    "compat": {
+      "supportsDeveloperRole": false,
+      "thinkingFormat": "openrouter"
+    }
+  },
+  {
     "id": "~google/gemini-pro-latest",
     "name": "Gemini Pro Latest",
     "api": "openai-completions",
@@ -3870,33 +3925,6 @@
     }
   },
   {
-    "id": "meta/muse-spark-1.3-contributor",
-    "name": "Muse Spark 1.3 Contributor",
-    "api": "openai-completions",
-    "provider": "openrouter",
-    "baseUrl": "https://openrouter.ai/api/v1",
-    "reasoning": true,
-    "thinkingLevelMap": {
-      "off": null
-    },
-    "input": [
-      "text",
-      "image"
-    ],
-    "cost": {
-      "input": 0.1,
-      "output": 0.2,
-      "cachedRead": 0.002,
-      "cachedWrite": 0.0
-    },
-    "contextWindow": 1048576,
-    "maxTokens": 943718,
-    "compat": {
-      "supportsDeveloperRole": false,
-      "thinkingFormat": "openrouter"
-    }
-  },
-  {
     "id": "meta/muse-wonder",
     "name": "Muse Wonder",
     "api": "openai-completions",
@@ -4668,6 +4696,35 @@
       "input": 0.25,
       "output": 1.0,
       "cachedRead": 0.05,
+      "cachedWrite": 0.0
+    },
+    "contextWindow": 1048576,
+    "maxTokens": 131072,
+    "compat": {
+      "supportsDeveloperRole": false,
+      "thinkingFormat": "openrouter"
+    }
+  },
+  {
+    "id": "prime-intellect/intellect-4",
+    "name": "INTELLECT-4",
+    "api": "openai-completions",
+    "provider": "openrouter",
+    "baseUrl": "https://openrouter.ai/api/v1",
+    "reasoning": true,
+    "thinkingLevelMap": {
+      "medium": null,
+      "minimal": null,
+      "off": null,
+      "xhigh": null
+    },
+    "input": [
+      "text"
+    ],
+    "cost": {
+      "input": 0.1,
+      "output": 0.4,
+      "cachedRead": 0.01,
       "cachedWrite": 0.0
     },
     "contextWindow": 1048576,

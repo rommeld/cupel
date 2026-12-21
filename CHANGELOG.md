@@ -4,6 +4,9 @@ Notable user-facing changes by release.
 
 ## [Unreleased]
 
+- OpenRouter no longer serves `meta/muse-spark-1.3-contributor`. Switch saved selections to the paid `meta/muse-spark-1.3` route.
+- The built-in catalog adds Gemini Helium on Google and OpenRouter, and paid INTELLECT-4 on OpenRouter.
+
 ## [v0.61.0] - 2026-12-19
 
 - Use `--trajectory <path>` to export a headless run as Harbor-compatible ATIF v1.7 JSON. The export includes tool calls and results, even if the run ends with a handled error or `SIGTERM`.
