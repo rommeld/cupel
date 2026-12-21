@@ -16,7 +16,9 @@ PR_WORKFLOW = ".github/workflows/pull-request.yml"
 CHECK_WORKFLOW = ".github/workflows/ci.yml"
 PACKAGING_UNRELATED = {b"AGENTS.md", b"CONTRIBUTING.md", b".github/cupel-logo.png"}
 DEPENDENCY_CONFIG = {
-    b"Cargo.lock", b"Cargo.toml", b"deny.toml", b"audit.toml", b".audit.toml",
+    b"Cargo.lock", b"Cargo.toml",
+    b"deny.toml", b".deny.toml", b"deny.exceptions.toml", b".deny.exceptions.toml",
+    b"audit.toml", b".audit.toml",
     b"rust-toolchain", b"rust-toolchain.toml", b".gitmodules",
 }
 

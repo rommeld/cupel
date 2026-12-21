@@ -64,6 +64,10 @@ class CiPolicyTests(unittest.TestCase):
             ("crates/cupel-tui/src/main.rs", "false", "true"),
             ("crates/example/Cargo.toml", "true", "true"),
             (".cargo/audit.toml", "true", "true"),
+            (".deny.toml", "true", "true"),
+            ("deny.exceptions.toml", "true", "true"),
+            (".deny.exceptions.toml", "true", "true"),
+            (".config/deny.exceptions.toml", "true", "true"),
             (".github/workflows/ci.yml", "true", "true"),
         ]:
             with self.subTest(path=path):
