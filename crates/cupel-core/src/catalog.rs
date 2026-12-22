@@ -211,7 +211,11 @@ mod tests {
         // that lost it would plan against its full window again.
         let mut seen = 0;
         for model in builtin_models() {
-            let plans_on_tier = model.provider.as_str() == Provider::OPENAI
+            let plans_on_tier = (model.provider.as_str() == Provider::OPENAI
+                && !matches!(
+                    model.id.as_str(),
+                    "gpt-6.3-astra" | "gpt-6.3-astra-persistent"
+                ))
                 || (model.provider.as_str() == Provider::OPENROUTER
                     && model.id.starts_with("openai/"))
                 || matches!(
@@ -241,6 +245,52 @@ mod tests {
             );
         }
         assert!(seen > 0, "no price-tier rows in the catalog");
+    }
+
+    #[test]
+    fn selected_astra_and_codex_routes_plan_up_to_the_input_ceiling() {
+        let models = builtin_models();
+        for (id, window) in [
+            ("gpt-6.3-astra", 922_000),
+            ("gpt-6.3-astra-persistent", 922_000),
+            ("codex/gpt-6.3-astra", 872_000),
+            ("codex/gpt-6.3-astra-persistent", 872_000),
+            ("codex/gpt-6.2-sol", 872_000),
+            ("codex/gpt-6.2-sol-ultrafast", 872_000),
+        ] {
+            let model = models.iter().find(|m| m.id == id).expect(id);
+            assert_eq!(model.context_window, window, "{id}");
+            assert_eq!(model.max_context_window, Some(window), "{id}");
+            assert_eq!(model.max_tokens, 128_000, "{id}");
+        }
+    }
+
+    #[test]
+    fn direct_astra_reprices_the_entire_request_above_272k() {
+        let models = builtin_models();
+        for id in ["gpt-6.3-astra", "gpt-6.3-astra-persistent"] {
+            let model = models.iter().find(|m| m.id == id).expect(id);
+            for (prompt, input_rate, cached_rate, output_rate) in
+                [(272_000, 8.0, 0.4, 40.0), (272_001, 16.0, 0.8, 60.0)]
+            {
+                let mut usage = crate::types::Usage {
+                    input: prompt - 100_000,
+                    cache_read: 100_000,
+                    output: 1_000,
+                    ..Default::default()
+                };
+                crate::model::calculate_cost(model, &mut usage);
+                let expected = (input_rate * usage.input as f64
+                    + cached_rate * usage.cache_read as f64
+                    + output_rate * usage.output as f64)
+                    / 1_000_000.0;
+                assert!(
+                    (usage.cost.total - expected).abs() < 1e-9,
+                    "{id}, {prompt} input tokens: expected {expected}, got {}",
+                    usage.cost.total
+                );
+            }
+        }
     }
 
     #[test]

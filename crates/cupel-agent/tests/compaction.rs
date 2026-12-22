@@ -391,6 +391,43 @@ async fn checkpoints_cover_complete_messages_and_stop_when_the_turn_fits() {
 }
 
 #[tokio::test]
+async fn threshold_compaction_uses_the_selected_routes_expanded_window() {
+    let models = cupel_core::catalog::builtin_models();
+    for (id, messages, expect_compaction) in [
+        ("codex/gpt-6.2-sol", 520, false),
+        ("codex/gpt-6.3-astra", 520, false),
+        ("codex/gpt-6.3-astra", 880, true),
+        ("gpt-6.3-astra", 880, false),
+    ] {
+        let provider = Arc::new(CompactionAwareProvider::new(0, ""));
+        let mut model = models.iter().find(|m| m.id == id).expect(id).clone();
+        model.api = Api::from(provider.api());
+        let mut agent = stateful_agent(Arc::clone(&provider), 16_000, big_history(messages));
+        agent.set_model(model);
+
+        let events = prompt_agent(&mut agent, "current question").await;
+        let compactions = compaction_events(&events);
+        assert_eq!(!compactions.is_empty(), expect_compaction, "{id}");
+        assert!(
+            compactions
+                .iter()
+                .all(|event| *event == (CompactionReason::Threshold, true)),
+            "{id}: {compactions:?}"
+        );
+        let requests = provider.seen_turn_requests.lock().unwrap();
+        assert_eq!(requests.len(), 1, "{id}");
+        assert_eq!(
+            requests[0].0.starts_with(COMPACTION_MARKER),
+            expect_compaction,
+            "{id}"
+        );
+        if !expect_compaction {
+            assert_eq!(requests[0].1, messages + 1, "{id}: full history retained");
+        }
+    }
+}
+
+#[tokio::test]
 async fn threshold_compaction_shrinks_the_request() {
     let provider = Arc::new(CompactionAwareProvider::new(0, ""));
     // Window 3000, reserve capped at 750 → threshold 2250 estimated tokens.

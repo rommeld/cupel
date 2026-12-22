@@ -113,6 +113,8 @@ fn match_candidates(model: &Model) -> Vec<String> {
 #[serde(rename_all = "camelCase", default)]
 struct BedrockCompat {
     force_adaptive_thinking: Option<bool>,
+    supports_temperature: Option<bool>,
+    prefix_mismatch_behavior: Option<String>,
 }
 
 /// Parsed several times per request, so it stays silent here, [`run`] logs
@@ -230,11 +232,11 @@ async fn run(
     if let Some(max_tokens) = max_tokens {
         inference = inference.max_tokens(i32::try_from(max_tokens).unwrap_or(i32::MAX));
     }
-    if let Some(temperature) = options.temperature {
-        // Temperature and extended thinking are mutually exclusive on Claude.
-        if options.reasoning.is_none() {
-            inference = inference.temperature(temperature as f32);
-        }
+    if let Some(temperature) = options.temperature
+        && options.reasoning.is_none()
+        && bedrock_compat(model).supports_temperature != Some(false)
+    {
+        inference = inference.temperature(temperature as f32);
     }
     request = request.inference_config(inference.build());
 
@@ -943,31 +945,38 @@ fn build_additional_model_request_fields(
     if !model.reasoning || !is_claude_model(model) {
         return None;
     }
-    let Some(level) = options.reasoning else {
-        // Match Anthropic's off convention, no entry explicitly disables
-        // thinking, a named entry sends that type alone (Sonnet 5.5,
-        // `between_tools`), and null means thinking cannot be switched off.
-        return off_effort(model, Some("disabled"))
-            .map(|off_type| json!({"thinking": {"type": off_type}}));
-    };
+    let off_type = off_effort(model, Some("disabled"));
+    let off_fields = || off_type.map(|ty| json!({"thinking": {"type": ty}}));
 
     if supports_adaptive_thinking(model) {
-        let Some(effort) = thinking_effort(
+        let effort = thinking_effort(
             model,
-            Some(level),
+            options.reasoning,
             EffortStyle::Claude {
                 native_xhigh: supports_native_xhigh(model),
             },
-        ) else {
-            return off_effort(model, Some("disabled"))
-                .map(|off_type| json!({"thinking": {"type": off_type}}));
-        };
-        return Some(json!({
+        );
+        let binding = bedrock_compat(model).prefix_mismatch_behavior;
+        // Always-on models need explicit adaptive thinking to carry block_binding.
+        if effort.is_none() && (off_type.is_some() || binding.is_none()) {
+            return off_fields();
+        }
+        let mut fields = json!({
             "thinking": {"type": "adaptive", "display": "summarized"},
-            "output_config": {"effort": effort},
-        }));
+        });
+        if let Some(effort) = effort {
+            fields["output_config"] = json!({"effort": effort});
+        }
+        if let Some(behavior) = binding {
+            fields["thinking"]["block_binding"] = json!({"prefix_mismatch_behavior": behavior});
+            fields["anthropic_beta"] = json!(["thinking-binding-controls-2026-08-01"]);
+        }
+        return Some(fields);
     }
 
+    let Some(level) = options.reasoning else {
+        return off_fields();
+    };
     // Budget based thinking for older Claude models.
     let budget = thinking_budget_override.unwrap_or_else(|| {
         adjust_max_tokens_for_thinking(
@@ -1312,6 +1321,30 @@ mod tests {
             fields(&sonnet, None),
             Some(json!({"thinking": {"type": "between_tools"}}))
         );
+    }
+
+    #[test]
+    fn claude56_asks_bedrock_to_drop_stale_thinking_blocks() {
+        for id in [
+            "global.anthropic.claude-sonnet-5-6",
+            "global.anthropic.claude-opus-5-6",
+        ] {
+            let model = catalog_model(id);
+            for level in [None, Some(ThinkingLevel::XHigh)] {
+                let mut expected = json!({
+                    "anthropic_beta": ["thinking-binding-controls-2026-08-01"],
+                    "thinking": {
+                        "type": "adaptive",
+                        "display": "summarized",
+                        "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+                    },
+                });
+                if level.is_some() {
+                    expected["output_config"] = json!({"effort": "xhigh"});
+                }
+                assert_eq!(fields(&model, level), Some(expected), "{id}: {level:?}");
+            }
+        }
     }
 
     #[test]

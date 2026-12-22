@@ -679,6 +679,11 @@ fn build_request_body(
                     }
                 }
             }
+            ThinkingFormat::Openrouter if !compat.supports_reasoning_effort => {
+                if effort.is_some() || off_effort(model, Some("none")).is_some() {
+                    body["reasoning"] = json!({"enabled": effort.is_some()});
+                }
+            }
             ThinkingFormat::Openrouter => {
                 if let Some(effort) = effort
                     .as_deref()
@@ -1590,6 +1595,23 @@ mod tests {
         // Nested object, not the flat OpenAI reasoning_effort field.
         assert_eq!(body["reasoning"], json!({"effort": "medium"}));
         assert!(body.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn openrouter_nex_ic_toggles_reasoning_without_an_effort() {
+        let model = crate::catalog::builtin_models()
+            .into_iter()
+            .find(|model| model.id == "nex-agi/nex-ic")
+            .expect("OpenRouter Nex-IC row");
+        let compat = completions_compat(&model);
+        for (reasoning, enabled) in [(None, false), (Some(ThinkingLevel::High), true)] {
+            let options = StreamOptions {
+                reasoning,
+                ..StreamOptions::default()
+            };
+            let body = build_request_body(&model, &empty_context(), &options, &compat);
+            assert_eq!(body["reasoning"], json!({"enabled": enabled}));
+        }
     }
 
     #[test]

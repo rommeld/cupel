@@ -34,9 +34,10 @@ pub enum Thinking {
     Explicit(&'static [(&'static str, Option<&'static str>)]),
 }
 
-/// Where a curated model's context window come from.
+/// Where a curated model's planning window comes from.
 pub enum Window {
     ModelsDev,
+    InputLimit,
     PriceTier,
 }
 
@@ -49,6 +50,7 @@ pub enum Compat {
     AdaptiveAnthropic,
     PreservedThinkingAnthropic,
     OpenrouterCompletions,
+    OpenrouterToggleReasoning,
     XaiResponses,
     Google,
 }
@@ -76,10 +78,16 @@ impl Compat {
                 "supportsTemperature": false,
                 "prefixMismatchBehavior": "drop_block",
             })),
-            Self::OpenrouterCompletions => Some(serde_json::json!({
-                "thinkingFormat": "openrouter",
-                "supportsDeveloperRole": false,
-            })),
+            Self::OpenrouterCompletions | Self::OpenrouterToggleReasoning => {
+                let mut compat = serde_json::json!({
+                    "thinkingFormat": "openrouter",
+                    "supportsDeveloperRole": false,
+                });
+                if matches!(self, Self::OpenrouterToggleReasoning) {
+                    compat["supportsReasoningEffort"] = serde_json::json!(false);
+                }
+                Some(compat)
+            }
             Self::XaiResponses => Some(serde_json::json!({
                 "supportsDeveloperRole": false,
                 "supportsLongCacheRetention": false,
@@ -322,7 +330,11 @@ pub const PROVIDERS: &[CuratedProvider] = &[
             openai("gpt-6-luna", None),
             openai("gpt-6.2-sol", None),
             openai("gpt-6.2-astra", None),
-            openai("gpt-6.3-astra", None),
+            // Plan to the documented input limit without changing long-context pricing.
+            Curated {
+                window: Window::InputLimit,
+                ..openai("gpt-6.3-astra", None)
+            },
         ],
     },
     CuratedProvider {
@@ -364,6 +376,22 @@ pub const PROVIDERS: &[CuratedProvider] = &[
                 Some("Claude Opus 5.5 (Bedrock)"),
                 Thinking::FromEffort,
             ),
+            Curated {
+                compat: Compat::PreservedThinkingAnthropic,
+                ..bedrock_adaptive(
+                    "global.anthropic.claude-sonnet-5-6",
+                    Some("Claude Sonnet 5.6 (Bedrock)"),
+                    Thinking::FromEffort,
+                )
+            },
+            Curated {
+                compat: Compat::PreservedThinkingAnthropic,
+                ..bedrock_adaptive(
+                    "global.anthropic.claude-opus-5-6",
+                    Some("Claude Opus 5.6 (Bedrock)"),
+                    Thinking::FromEffort,
+                )
+            },
             bedrock_adaptive(
                 "us.anthropic.claude-opus-5",
                 Some("Claude Opus 5 (Bedrock)"),
@@ -408,6 +436,7 @@ pub const PROVIDERS: &[CuratedProvider] = &[
             // First row = the `/provider fireworks` default.
             fireworks_anthropic("accounts/fireworks/models/deepseek-v4p1-flash"),
             fireworks_anthropic("accounts/fireworks/models/deepseek-v4p1-flash-1017"),
+            fireworks_anthropic("accounts/fireworks/models/deepseek-v4p1-flash-1214"),
             fireworks_anthropic("accounts/fireworks/routers/deepseek-flash-latest"),
             fireworks_anthropic("accounts/fireworks/models/minimax-m3"),
             // These models expose native effort scales through completions.
@@ -656,6 +685,10 @@ pub const PROVIDERS: &[CuratedProvider] = &[
             openrouter("radixark/daisyrose-27b", Thinking::FromEffort),
             openrouter("thinkingmachines/inkling-2-mini", Thinking::FromEffort),
             openrouter("amazon/ergo-1.0", Thinking::FromEffort),
+            Curated {
+                compat: Compat::OpenrouterToggleReasoning,
+                ..openrouter("nex-agi/nex-ic", Thinking::FromEffort)
+            },
         ],
     },
     CuratedProvider {
@@ -793,13 +826,14 @@ pub const OPENAI_CODEX_MODELS: &[PinnedCodex] = &[
     // Limits and supported efforts: OpenAI Codex models-manager/models.json
     // (2026-11-17). Prices: models.dev's OpenAI rows, with the requested
     // flat-pricing correction rather than the stale >272k tier.
+    // Cupel plans up to the maximum: https://developers.openai.com/codex/models
     PinnedCodex {
         id: "gpt-6.2-sol",
         name: "GPT-6.2 Sol",
         vision: true,
         cost: (2.0, 10.0, 0.1, 2.5),
         long_context_tier: false,
-        context_window: 500_000,
+        context_window: 872_000,
         max_context_window: Some(872_000),
         levels: CODEX_LEVELS_TO_MAX,
         temperature: false,
@@ -825,7 +859,7 @@ pub const OPENAI_CODEX_MODELS: &[PinnedCodex] = &[
         vision: true,
         cost: (8.0, 40.0, 0.4, 10.0),
         long_context_tier: true,
-        context_window: 272_000,
+        context_window: 872_000,
         max_context_window: Some(872_000),
         levels: CODEX_LEVELS_TO_MAX,
         temperature: false,
