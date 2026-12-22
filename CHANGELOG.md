@@ -4,6 +4,9 @@ Notable user-facing changes by release.
 
 ## [Unreleased]
 
+- The built-in catalog adds Claude Sonnet 5.6 and Opus 5.6 on Bedrock, DeepSeek V4.1 Flash 1214 on Fireworks, and Nex-IC on OpenRouter.
+- The OpenRouter DeepSeek V4.1 Flash 1214 entry uses the published base prices and a 393,216-token output limit. Peak rates still vary by time.
+
 ## [v0.62.0] - 2026-12-21
 
 - Use `/model` to select Claude Sonnet 5.6 or Opus 5.6 on Anthropic and OpenRouter. Opus 5.6 on Anthropic requires 30-day data retention unless your organization has an eligible zero-retention arrangement.

@@ -1011,6 +1011,64 @@
     }
   },
   {
+    "id": "global.anthropic.claude-sonnet-5-6",
+    "name": "Claude Sonnet 5.6 (Bedrock)",
+    "api": "bedrock-converse-stream",
+    "provider": "amazon-bedrock",
+    "baseUrl": "",
+    "reasoning": true,
+    "thinkingLevelMap": {
+      "minimal": null,
+      "off": null
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "cost": {
+      "input": 2.0,
+      "output": 10.0,
+      "cachedRead": 0.1,
+      "cachedWrite": 2.5
+    },
+    "contextWindow": 1000000,
+    "maxTokens": 128000,
+    "compat": {
+      "forceAdaptiveThinking": true,
+      "prefixMismatchBehavior": "drop_block",
+      "supportsTemperature": false
+    }
+  },
+  {
+    "id": "global.anthropic.claude-opus-5-6",
+    "name": "Claude Opus 5.6 (Bedrock)",
+    "api": "bedrock-converse-stream",
+    "provider": "amazon-bedrock",
+    "baseUrl": "",
+    "reasoning": true,
+    "thinkingLevelMap": {
+      "minimal": null,
+      "off": null
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "cost": {
+      "input": 4.0,
+      "output": 20.0,
+      "cachedRead": 0.2,
+      "cachedWrite": 5.0
+    },
+    "contextWindow": 1000000,
+    "maxTokens": 128000,
+    "compat": {
+      "forceAdaptiveThinking": true,
+      "prefixMismatchBehavior": "drop_block",
+      "supportsTemperature": false
+    }
+  },
+  {
     "id": "us.anthropic.claude-opus-5",
     "name": "Claude Opus 5 (Bedrock)",
     "api": "bedrock-converse-stream",
@@ -1227,6 +1285,32 @@
       "input": 0.3,
       "output": 1.2,
       "cachedRead": 0.006,
+      "cachedWrite": 0.0
+    },
+    "contextWindow": 1048576,
+    "maxTokens": 384000,
+    "compat": {
+      "sendSessionAffinityHeaders": true,
+      "supportsCacheControlOnTools": false,
+      "supportsEagerToolInputStreaming": false,
+      "supportsLongCacheRetention": false
+    }
+  },
+  {
+    "id": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+    "name": "DeepSeek V4.1 Flash 1214",
+    "api": "anthropic-messages",
+    "provider": "fireworks",
+    "baseUrl": "https://api.fireworks.ai/inference",
+    "reasoning": true,
+    "input": [
+      "text",
+      "image"
+    ],
+    "cost": {
+      "input": 0.15,
+      "output": 0.6,
+      "cachedRead": 0.003,
       "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
@@ -2680,13 +2764,13 @@
       "image"
     ],
     "cost": {
-      "input": 0.034,
+      "input": 0.15,
       "output": 0.6,
-      "cachedRead": 0.0165,
+      "cachedRead": 0.003,
       "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
-    "maxTokens": 384000,
+    "maxTokens": 393216,
     "compat": {
       "supportsDeveloperRole": false,
       "thinkingFormat": "openrouter"
@@ -5912,6 +5996,31 @@
     "maxTokens": 131072,
     "compat": {
       "supportsDeveloperRole": false,
+      "thinkingFormat": "openrouter"
+    }
+  },
+  {
+    "id": "nex-agi/nex-ic",
+    "name": "Nex-IC",
+    "api": "openai-completions",
+    "provider": "openrouter",
+    "baseUrl": "https://openrouter.ai/api/v1",
+    "reasoning": true,
+    "input": [
+      "text",
+      "image"
+    ],
+    "cost": {
+      "input": 0.6,
+      "output": 2.4,
+      "cachedRead": 0.012,
+      "cachedWrite": 0.0
+    },
+    "contextWindow": 262144,
+    "maxTokens": 235929,
+    "compat": {
+      "supportsDeveloperRole": false,
+      "supportsReasoningEffort": false,
       "thinkingFormat": "openrouter"
     }
   },

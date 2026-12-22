@@ -49,6 +49,7 @@ pub enum Compat {
     AdaptiveAnthropic,
     PreservedThinkingAnthropic,
     OpenrouterCompletions,
+    OpenrouterToggleReasoning,
     XaiResponses,
     Google,
 }
@@ -76,10 +77,16 @@ impl Compat {
                 "supportsTemperature": false,
                 "prefixMismatchBehavior": "drop_block",
             })),
-            Self::OpenrouterCompletions => Some(serde_json::json!({
-                "thinkingFormat": "openrouter",
-                "supportsDeveloperRole": false,
-            })),
+            Self::OpenrouterCompletions | Self::OpenrouterToggleReasoning => {
+                let mut compat = serde_json::json!({
+                    "thinkingFormat": "openrouter",
+                    "supportsDeveloperRole": false,
+                });
+                if matches!(self, Self::OpenrouterToggleReasoning) {
+                    compat["supportsReasoningEffort"] = serde_json::json!(false);
+                }
+                Some(compat)
+            }
             Self::XaiResponses => Some(serde_json::json!({
                 "supportsDeveloperRole": false,
                 "supportsLongCacheRetention": false,
@@ -364,6 +371,22 @@ pub const PROVIDERS: &[CuratedProvider] = &[
                 Some("Claude Opus 5.5 (Bedrock)"),
                 Thinking::FromEffort,
             ),
+            Curated {
+                compat: Compat::PreservedThinkingAnthropic,
+                ..bedrock_adaptive(
+                    "global.anthropic.claude-sonnet-5-6",
+                    Some("Claude Sonnet 5.6 (Bedrock)"),
+                    Thinking::FromEffort,
+                )
+            },
+            Curated {
+                compat: Compat::PreservedThinkingAnthropic,
+                ..bedrock_adaptive(
+                    "global.anthropic.claude-opus-5-6",
+                    Some("Claude Opus 5.6 (Bedrock)"),
+                    Thinking::FromEffort,
+                )
+            },
             bedrock_adaptive(
                 "us.anthropic.claude-opus-5",
                 Some("Claude Opus 5 (Bedrock)"),
@@ -408,6 +431,7 @@ pub const PROVIDERS: &[CuratedProvider] = &[
             // First row = the `/provider fireworks` default.
             fireworks_anthropic("accounts/fireworks/models/deepseek-v4p1-flash"),
             fireworks_anthropic("accounts/fireworks/models/deepseek-v4p1-flash-1017"),
+            fireworks_anthropic("accounts/fireworks/models/deepseek-v4p1-flash-1214"),
             fireworks_anthropic("accounts/fireworks/routers/deepseek-flash-latest"),
             fireworks_anthropic("accounts/fireworks/models/minimax-m3"),
             // These models expose native effort scales through completions.
@@ -656,6 +680,10 @@ pub const PROVIDERS: &[CuratedProvider] = &[
             openrouter("radixark/daisyrose-27b", Thinking::FromEffort),
             openrouter("thinkingmachines/inkling-2-mini", Thinking::FromEffort),
             openrouter("amazon/ergo-1.0", Thinking::FromEffort),
+            Curated {
+                compat: Compat::OpenrouterToggleReasoning,
+                ..openrouter("nex-agi/nex-ic", Thinking::FromEffort)
+            },
         ],
     },
     CuratedProvider {
