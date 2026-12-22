@@ -4786,6 +4786,22 @@ events = true
     }
 
     #[test]
+    fn footer_uses_the_expanded_window_after_model_selection() {
+        let mut app = test_app();
+        app.context_tokens = 560_000;
+        for (id, expected) in [
+            ("codex/gpt-6.2-sol", "ctx 560.0k/872.0k (64%)"),
+            ("codex/gpt-6.3-astra", "ctx 560.0k/872.0k (64%)"),
+            ("gpt-6.3-astra", "ctx 560.0k/922.0k (60%)"),
+        ] {
+            run_command(&mut app, &format!("/model {id}"));
+            let screen = draw(&mut app, 240, 20);
+            assert!(screen.contains(expected), "{id}: {screen}");
+            assert!(!screen.contains(" · max "), "{id}: {screen}");
+        }
+    }
+
+    #[test]
     fn footer_keeps_context_compact_without_a_larger_maximum() {
         let mut app = test_app();
         let mut model = app.agent.state().model;

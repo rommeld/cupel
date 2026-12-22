@@ -429,6 +429,15 @@ fn to_model(
     };
     let (context_window, max_context_window) = match row.window {
         Window::ModelsDev => (entry.limit.context, None),
+        Window::InputLimit => {
+            let limit = entry.limit.input.ok_or_else(|| {
+                format!(
+                    "{}/{} is curated as Window::InputLimit but models.dev lists no input limit",
+                    provider.cupel_id, row.id
+                )
+            })?;
+            (limit, Some(limit))
+        }
         Window::PriceTier => {
             // The lowest price tier threshold is the planning window, a
             // PriceTier row whose models.dev entry lists no tier is a

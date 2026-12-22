@@ -655,7 +655,7 @@
         }
       ]
     },
-    "contextWindow": 272000,
+    "contextWindow": 922000,
     "maxContextWindow": 922000,
     "maxTokens": 128000,
     "compat": {
@@ -692,7 +692,7 @@
         }
       ]
     },
-    "contextWindow": 272000,
+    "contextWindow": 922000,
     "maxContextWindow": 922000,
     "maxTokens": 128000,
     "compat": {
@@ -6472,7 +6472,7 @@
       "cachedRead": 0.1,
       "cachedWrite": 2.5
     },
-    "contextWindow": 500000,
+    "contextWindow": 872000,
     "maxContextWindow": 872000,
     "maxTokens": 128000,
     "compat": {
@@ -6501,7 +6501,7 @@
       "cachedRead": 0.1,
       "cachedWrite": 2.5
     },
-    "contextWindow": 500000,
+    "contextWindow": 872000,
     "maxContextWindow": 872000,
     "maxTokens": 128000,
     "compat": {
@@ -6599,7 +6599,7 @@
         }
       ]
     },
-    "contextWindow": 272000,
+    "contextWindow": 872000,
     "maxContextWindow": 872000,
     "maxTokens": 128000,
     "compat": {
@@ -6637,7 +6637,7 @@
         }
       ]
     },
-    "contextWindow": 272000,
+    "contextWindow": 872000,
     "maxContextWindow": 872000,
     "maxTokens": 128000,
     "compat": {
