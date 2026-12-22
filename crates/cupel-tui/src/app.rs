@@ -25,7 +25,7 @@ use cupel_coding_agent::system_prompt;
 use cupel_coding_agent::tools::ask_user::{Answer, PendingQuestion, QuestionReceiver};
 use cupel_coding_agent::usage::{HistoryUsage, UsageByModel, UsageTotals};
 use cupel_core::types::{
-    AssistantContent, AssistantMessageEvent, Message, StopReason, ToolResultContent,
+    AssistantContent, AssistantMessageEvent, ErrorKind, Message, StopReason, ToolResultContent,
     UserContentBody,
 };
 use ratatui::crossterm::event::{
@@ -111,6 +111,7 @@ pub struct App {
     pub run_started: Option<Instant>,
     pub questions: Option<QuestionReceiver>,
     pub question: Option<OpenQuestion>,
+    pending_transport_error: bool,
     pub pending_undo: Option<cupel_coding_agent::undo::UndoCommand>,
     pub pending_mcp_export: Option<(String, PathBuf)>,
     plugin_popup: Option<Popup>,
@@ -465,6 +466,7 @@ impl App {
             run_started: None,
             question: None,
             questions: None,
+            pending_transport_error: false,
         };
         app.replay_history(&history);
         for warning in std::mem::take(&mut app.meta.warnings) {
@@ -636,6 +638,7 @@ impl App {
         for message in messages {
             match message {
                 AgentMessage::Llm(Message::User(user)) => {
+                    self.show_terminal_transport_error();
                     let text = match &user.content {
                         UserContentBody::Text(text) => text.clone(),
                         UserContentBody::Blocks(_) => "(rich message)".to_string(),
@@ -690,6 +693,7 @@ impl App {
                 }
             }
         }
+        self.show_terminal_transport_error();
         self.transcript.promote_final_answer();
     }
 
@@ -1975,6 +1979,7 @@ impl App {
         // Reported tokens are spent event if the response subsequently failed.
         self.usage_by_model.record(assistant);
         self.totals = self.usage_by_model.totals();
+        self.pending_transport_error = false;
         if self.last_answer == Status::Cancelled {
             return;
         }
@@ -1990,11 +1995,28 @@ impl App {
             StopReason::Error | StopReason::Aborted
         ) {
             self.last_answer = Status::Failed;
+            let error = assistant
+                .error_message
+                .as_deref()
+                .unwrap_or("unknown error");
+            let is_transport = match assistant.error_kind {
+                Some(ErrorKind::Transport) => true,
+                Some(ErrorKind::NonReplayable) => {
+                    error.starts_with("Persistent response interrupted: ")
+                        || error.starts_with(concat!(
+                            "Google generation interrupted after streaming output; ",
+                            "automatic replay is unsafe: HTTP transport error: "
+                        ))
+                }
+                None => error.starts_with("HTTP transport error: "),
+                _ => false,
+            };
+            if assistant.stop_reason == StopReason::Error && is_transport {
+                self.pending_transport_error = true;
+                return;
+            }
             self.transcript.push(Cell::Error {
-                text: assistant
-                    .error_message
-                    .clone()
-                    .unwrap_or_else(|| "unkown error".to_string()),
+                text: error.to_owned(),
             });
             return;
         }
@@ -2023,6 +2045,16 @@ impl App {
                 usage.cost.total
             ),
         });
+    }
+
+    fn show_terminal_transport_error(&mut self) {
+        if std::mem::take(&mut self.pending_transport_error)
+            && self.last_answer != Status::Cancelled
+        {
+            self.transcript.push(Cell::Error {
+                text: "Connection to the provider failed. Please try again.".into(),
+            });
+        }
     }
 
     pub fn notice(&mut self, text: impl Into<String>) {
@@ -2954,12 +2986,13 @@ impl App {
                 attempt,
                 max_attempts,
                 delay_ms,
-                error_message,
+                ..
             } => {
+                self.pending_transport_error = false;
                 self.activity = Activity::Retrying;
                 self.transcript.push(Cell::Notice {
                     text: format!(
-                        "retrying in {:.1}s (attempt {attempt}/{max_attempts}): {error_message}",
+                        "retrying in {:.1}s (attempt {attempt}/{max_attempts})",
                         delay_ms as f64 / 1000.0
                     ),
                 });
@@ -2977,6 +3010,7 @@ impl App {
         if self.last_answer == Status::New {
             self.last_answer = Status::Failed;
         }
+        self.show_terminal_transport_error();
         // The trailing assistant prose was the run's fnal answer
         // promote it so the turn visibly ends with its results.
         self.transcript.promote_final_answer();

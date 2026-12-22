@@ -1,16 +1,23 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use cupel_agent::agent_loop::{AgentEventSink, agent_event_channel};
-use cupel_agent::{AgentEvent, AgentMessage, AgentToolResult};
+use cupel_agent::{Agent, AgentEvent, AgentMessage, AgentOptions, AgentToolResult};
 use cupel_coding_agent::session::load_transcript;
-use cupel_core::types::{AssistantMessageEvent, StopReason, ToolCall};
+use cupel_core::event_stream::{AssistantMessageStream, assistant_message_channel};
+use cupel_core::provider::{Provider, Registry};
+use cupel_core::types::{
+    AssistantContent, AssistantMessage, AssistantMessageEvent, Context, ErrorKind, Model,
+    StopReason, StreamOptions, TextContent, ToolCall, Usage, now_ms,
+};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{
     Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind,
 };
 
-use crate::app::{App, Status};
+use crate::app::{App, AppEvent, Status};
 use crate::drain_terminal_events;
 use crate::sessions::Sessions;
 use crate::transcript::Cell;
@@ -143,6 +150,151 @@ async fn scroll_and_cancel_with_agent_events_still_queued() {
     ));
     assert_eq!(app.last_answer, Status::Cancelled);
     assert_eq!(load_transcript(&path).unwrap().1, [message]);
+}
+
+const RAW_TRANSPORT_ERROR: &str = "HTTP transport error: fixture connection reset";
+
+struct RetryProvider {
+    retry_error: Option<(ErrorKind, &'static str)>,
+    calls: AtomicUsize,
+}
+
+impl Provider for RetryProvider {
+    fn api(&self) -> &str {
+        "retry-fixture"
+    }
+
+    fn stream(&self, model: &Model, _: Context, _: StreamOptions) -> AssistantMessageStream {
+        let (stream, sink) = assistant_message_channel();
+        let _ = sink.start();
+        let mut reply = AssistantMessage {
+            content: Vec::new(),
+            api: model.api.clone(),
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            response_model: None,
+            response_id: None,
+            replay_items: None,
+            usage: Usage::default(),
+            stop_reason: StopReason::Stop,
+            error_message: None,
+            error_kind: None,
+            timestamp: now_ms(),
+        };
+        let error = if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
+            Some((ErrorKind::Transport, RAW_TRANSPORT_ERROR))
+        } else {
+            self.retry_error
+        };
+        if let Some((kind, text)) = error {
+            reply.stop_reason = StopReason::Error;
+            reply.error_kind = Some(kind);
+            reply.error_message = Some(text.into());
+            let _ = sink.error(StopReason::Error, reply);
+        } else {
+            reply
+                .content
+                .push(AssistantContent::Text(TextContent::plain("recovered")));
+            let _ = sink.text_delta(0, "recovered".into());
+            let _ = sink.done(StopReason::Stop, reply);
+        }
+        stream
+    }
+}
+
+#[tokio::test]
+async fn transport_errors_only_reach_the_transcript_if_retries_fail() {
+    const FAILURE_NOTICE: &str = "Connection to the provider failed. Please try again.";
+    fn errors(app: &App) -> Vec<&str> {
+        app.transcript
+            .cells()
+            .iter()
+            .filter_map(|cell| match cell {
+                Cell::Error { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    const OTHER_ERROR: &str = "Persistent response ended without replayable output items";
+    for (retry_error, expected_errors) in [
+        (None, &[][..]),
+        (
+            Some((ErrorKind::Transport, RAW_TRANSPORT_ERROR)),
+            &[FAILURE_NOTICE][..],
+        ),
+        (
+            Some((
+                ErrorKind::NonReplayable,
+                "Persistent response interrupted: HTTP transport error: fixture connection reset",
+            )),
+            &[FAILURE_NOTICE][..],
+        ),
+        (
+            Some((ErrorKind::NonReplayable, OTHER_ERROR)),
+            &[OTHER_ERROR][..],
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let app = test_app_with_home(root.path(), "retry");
+        let path = app.recorder.sessions_dir().unwrap().join("retry.jsonl");
+        let provider = Arc::new(RetryProvider {
+            retry_error,
+            calls: AtomicUsize::new(0),
+        });
+        let mut model = app.agent.state().model;
+        model.api = provider.api().into();
+        let mut registry = Registry::new();
+        registry.register(Arc::<RetryProvider>::clone(&provider));
+        let registry = Arc::new(registry);
+        let mut options = AgentOptions::new(model.clone(), Arc::clone(&registry));
+        options.retry.max_retries = 1;
+        options.retry.base_delay_ms = 0;
+        let mut app = App::new(Agent::new(options), app.meta, app.recorder);
+        app.start_run("hello");
+
+        let mut retries = 0;
+        while app.is_running() {
+            let event = app.next_event().await;
+            let retry = matches!(event, AppEvent::Agent(Some(AgentEvent::AutoRetry { .. })));
+            app.on_event(event).await;
+            assert!(!app.transcript.cells().iter().any(|cell| matches!(cell,
+                Cell::Error { text } | Cell::Notice { text } if text.contains(RAW_TRANSPORT_ERROR)
+            )));
+            if retry {
+                retries += 1;
+                assert_eq!(app.activity_label(), "retrying");
+                assert!(
+                    errors(&app).is_empty(),
+                    "the failed attempt must not be shown"
+                );
+                assert!(app.transcript.cells().iter().any(|cell| matches!(cell,
+                    Cell::Notice { text } if text == "retrying in 0.0s (attempt 1/1)"
+                )));
+            }
+        }
+        assert_eq!(retries, 1);
+        assert_eq!(provider.calls.load(Ordering::Relaxed), 2);
+        assert_eq!(errors(&app), expected_errors);
+        assert_eq!(
+            app.last_answer,
+            if retry_error.is_none() {
+                Status::Done
+            } else {
+                Status::Failed
+            }
+        );
+        if retry_error.is_none() {
+            assert!(app.transcript.cells().iter().any(|cell| matches!(cell,
+                Cell::Answer { text } if text == "recovered"
+            )));
+        }
+
+        let mut options = AgentOptions::new(model, registry);
+        options.messages = load_transcript(&path).unwrap().1;
+        let resumed = App::new(Agent::new(options), app.meta, app.recorder);
+        assert_eq!(errors(&resumed), expected_errors);
+    }
 }
 
 /// Preload the backlog so every receive is ready until the consumer catches up.
