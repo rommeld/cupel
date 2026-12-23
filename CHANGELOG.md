@@ -2,12 +2,18 @@
 
 Notable user-facing changes by release.
 
-## [Unreleased]
+## [v0.62.1] - 2026-12-22
 
 - The TUI shows retry timing without printing provider connection errors for failed attempts. If the run ends because the connection failed, the TUI shows one message. Full details remain available through `RUST_LOG`.
 - GPT-6.3 Astra and GPT-6.2 Sol on Codex now plan for 872,000 tokens. GPT-6.3 Astra on the direct OpenAI API now plans for 922,000 input tokens. Direct OpenAI long-context pricing still applies to the whole request above 272,000 input tokens.
 - The built-in catalog adds Claude Sonnet 5.6 and Opus 5.6 on Bedrock, DeepSeek V4.1 Flash 1214 on Fireworks, and Nex-IC on OpenRouter.
 - The OpenRouter DeepSeek V4.1 Flash 1214 entry uses the published base prices and a 393,216-token output limit. Peak rates still vary by time.
+
+- Document the context window and retry changes
+- Keep provider transport errors out of the TUI transcript
+- Raise Astra and Sol context windows
+- Refresh the Bedrock, Fireworks, and OpenRouter catalog
+- changelog: refresh unreleased (#403)
 
 ## [v0.62.0] - 2026-12-21
 
