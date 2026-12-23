@@ -31,6 +31,7 @@ pub mod markdown;
 mod plugins;
 pub mod project_trust;
 pub mod sessions;
+pub mod startup;
 mod terminal_text;
 mod text_selection;
 pub mod theme;
@@ -79,6 +80,23 @@ pub async fn run(
     recorder: cupel_coding_agent::session::SessionRecorder,
     questions: Option<QuestionReceiver>,
 ) -> std::io::Result<Exit> {
+    run_with_startup(
+        agent,
+        meta,
+        recorder,
+        questions,
+        startup::Startup::default(),
+    )
+    .await
+}
+
+pub async fn run_with_startup(
+    agent: Agent,
+    meta: SessionMeta,
+    recorder: cupel_coding_agent::session::SessionRecorder,
+    questions: Option<QuestionReceiver>,
+    startup: startup::Startup,
+) -> std::io::Result<Exit> {
     // Register before entering raw mode so termination always takes the restore path.
     let signals = TerminationSignals::new()?;
     // `init` enters raw mode + the alternate screen and installs a
@@ -100,7 +118,10 @@ pub async fn run(
         disable_input_modes();
         ratatui_hook(info);
     }));
-    let result = event_loop(&mut terminal, agent, meta, recorder, questions, signals).await;
+    let mut app = app::App::new(agent, meta, recorder);
+    app.questions = questions;
+    app.set_startup(startup);
+    let result = event_loop(&mut terminal, app, signals).await;
     disable_input_modes();
     // A hung up terminal can reject restoration. Avoid restore()'s stderr
     // diagnostic, which can itself panic when stderr was that terminal too.
@@ -214,14 +235,9 @@ fn drain_terminal_events(
 
 async fn event_loop(
     terminal: &mut ratatui::DefaultTerminal,
-    agent: Agent,
-    meta: SessionMeta,
-    recorder: cupel_coding_agent::session::SessionRecorder,
-    questions: Option<QuestionReceiver>,
+    app: app::App,
     mut signals: TerminationSignals,
 ) -> std::io::Result<Exit> {
-    let mut app = app::App::new(agent, meta, recorder);
-    app.questions = questions;
     let mut sessions = sessions::Sessions::new(app);
     let mut updates = updates::Updates::default();
     if sessions.active().meta.settings.checks_for_updates() {
@@ -238,12 +254,7 @@ async fn event_loop(
     let mut pending_terminal_event: Option<Event> = None;
 
     let result = loop {
-        // Startup prompts use the same hooks as typed prompts, before blocking.
-        let app = sessions.active_mut();
-        if let Some(prompt) = app.pending_prompt.take() {
-            app.recorder.before_prompt(&prompt).await;
-            app.start_run(&prompt);
-        }
+        sessions.active_mut().start_ready_prompt().await;
         status.sync(terminal.backend_mut(), [sessions.status_record()]);
         if let Err(error) = terminal.draw(|frame| ui::render_sessions(frame, &mut sessions)) {
             break Err(error);
@@ -289,6 +300,9 @@ async fn event_loop(
             &mut sessions,
             &mut pending_terminal_event,
         );
+        if sessions.active().should_quit {
+            break Ok(Exit::Quit);
+        }
         sessions.drain_ready_events().await;
 
         let app = sessions.active_mut();
@@ -380,14 +394,6 @@ async fn event_loop(
         }
         if let Some((id, path)) = app.pending_mcp_export.take() {
             app.export_mcp_artifact(&id, &path).await;
-        }
-
-        // A prompt accepted by the (synchronous) key handler starts here,
-        // the prompt path hooks are awaited first, so a pending `stop` hook
-        // from the previous run is guaranteed to have finished.
-        if let Some(prompt) = app.pending_prompt.take() {
-            app.recorder.before_prompt(&prompt).await;
-            app.start_run(&prompt);
         }
 
         if app.should_quit {

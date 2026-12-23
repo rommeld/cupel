@@ -247,8 +247,16 @@ impl Autocomplete {
     /// Register the selectable values for one command's first argument.
     #[must_use]
     pub fn with_command_args(mut self, name: &str, candidates: Vec<Candidate>) -> Self {
-        self.command_args.push((name.to_string(), candidates));
+        self.set_command_args(name, candidates);
         self
+    }
+
+    pub fn set_command_args(&mut self, name: &str, candidates: Vec<Candidate>) {
+        if let Some((_, values)) = self.command_args.iter_mut().find(|(key, _)| key == name) {
+            *values = candidates;
+        } else {
+            self.command_args.push((name.to_string(), candidates));
+        }
     }
 
     #[must_use]

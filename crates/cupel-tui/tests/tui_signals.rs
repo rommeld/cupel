@@ -22,6 +22,24 @@ mod tests {
         StreamOptions, TextContent, ToolCall, Usage, now_ms,
     };
 
+    #[test]
+    fn tui_edits_submits_and_quits_during_mcp_discovery() {
+        let output = Command::new("python3")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../packaging/benchmark-tui-startup.py"
+            ))
+            .arg(env!("CARGO_BIN_EXE_cupel"))
+            .arg("--check")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     struct MockProvider {
         scenario: String,
     }

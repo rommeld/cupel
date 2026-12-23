@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use cupel_agent::{Agent, AgentOptions, ToolExecutionMode};
 use cupel_coding_agent::bootstrap::Frontend;
+use cupel_coding_agent::mcp::SessionOverrides;
 use cupel_coding_agent::modes::{self, SessionMeta};
 use cupel_coding_agent::settings::{DEFAULT_PRESET, Preset, Settings};
 use cupel_coding_agent::startup::ThinkingChoice;
@@ -48,9 +49,10 @@ enum AppError {
 }
 
 fn main() -> std::process::ExitCode {
-    // Build the runtime explicitly instead of Tokio's main attribute. It does the same thing,
-    // but you can see the moving part.
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        // The main thread runs the editor. Its background work is mostly I/O;
+        // don't start one scheduler thread per CPU for each terminal session.
+        .worker_threads(2)
         .enable_all()
         .build()
         .expect("failed to build tokio runtime");
@@ -261,38 +263,37 @@ async fn run() -> Result<Option<cupel_tui::sessions::Restart>, AppError> {
     // frontends create it on the first agent interaction (resources,
     // ensure_project_dot_cupel), so just launching cupel leaves no trace.
 
-    // load reads everything reloadable (context files, prompt
-    // templates, model catalog incl. the bounded ollama probe, bash deny
-    // rules, tools) in one place. The TUI's /hot reload runs the same
-    // loader, so a reload can never drift from a fresh start.
     let registry = Arc::new(cupel_core::default_registry());
     let home = cupel_coding_agent::resources::config_home();
     // Confirm before any project model reaches credential resolution or
     // any lifecycle hook can run. Piped stdin must never answer a popup.
-    if !use_plain && std::io::stdin().is_terminal() {
-        // Bootstrap has not read settings yet. Invalid themes fall back
-        // here, the TUI surfaces the settings warnings once it starts.
-        let (home_settings, _) = cupel_coding_agent::settings::load_home_settings(home.as_deref());
-        let (theme_files, _) = cupel_coding_agent::themes::load_theme_files(home.as_deref());
-        let themes = cupel_tui::theme::registry(&theme_files);
-        let theme = cupel_tui::theme::from_settings(&themes, home_settings.theme.as_deref())
-            .unwrap_or_else(|_| Arc::clone(&themes[0]));
-        cupel_tui::project_trust::confirm(home.as_deref(), &cwd, &theme)
-            .map_err(AppError::InteractiveMode)?;
+    if !use_plain {
+        cupel_tui::project_trust::confirm(home.as_deref(), &cwd, || {
+            let (settings, _) = cupel_coding_agent::settings::load_home_settings(home.as_deref());
+            let (files, _) = cupel_coding_agent::themes::load_theme_files(home.as_deref());
+            let themes = cupel_tui::theme::registry(&files);
+            cupel_tui::theme::from_settings(&themes, settings.theme.as_deref())
+                .unwrap_or_else(|_| Arc::clone(&themes[0]))
+        })
+        .map_err(AppError::InteractiveMode)?;
     } else if !cupel_coding_agent::project_trust::is_trusted(home.as_deref(), &cwd) {
         eprintln!(
             "project is not trusted: project hooks and sensitive model rows are disabled; \
              start cupel interactively to confirm project trust"
         );
     }
-    // Only the TUI can answer the agent's questions (see `Frontend`).
-    let frontend = if use_plain {
-        Frontend::Plain
+    let (mut ingredients, discovery) = if use_plain {
+        (
+            cupel_coding_agent::bootstrap::load(&cwd, home.clone(), &registry, Frontend::Plain)
+                .await,
+            None,
+        )
     } else {
-        Frontend::Tui
+        let (ingredients, discovery) =
+            cupel_coding_agent::bootstrap::prepare(&cwd, home.as_deref(), &registry, Frontend::Tui)
+                .await;
+        (ingredients, Some(discovery))
     };
-    let mut ingredients =
-        cupel_coding_agent::bootstrap::load(&cwd, home.clone(), &registry, frontend).await;
     // Surface plain mode warnings before model selection can fail. In the
     // TUI they travel with SessionMeta, never through the alternate screen.
     if use_plain {
@@ -311,12 +312,53 @@ async fn run() -> Result<Option<cupel_tui::sessions::Restart>, AppError> {
     let preset = ingredients.settings.presets.get(DEFAULT_PRESET);
     let explicit_default =
         preset.is_some() || ingredients.settings.invalid_default_preset.is_some();
-    let (model, api_key, startup_warning) = match select_model(
+    let selection = select_model(
         &args,
         &ingredients.models,
         &ingredients.settings,
         home.as_deref(),
-    ) {
+    );
+    let (selection, startup) = if let Some(discovery) = discovery {
+        // A missing model may be supplied by Ollama. With auto-selection, a
+        // credential configured for Ollama also outranks other keyless models.
+        let needs_probe = selection.is_err()
+            || (args.model.is_none()
+                && !explicit_default
+                && selection.as_ref().is_ok_and(|(model, key)| {
+                    key.is_none() && cupel_coding_agent::providers::is_keyless(model)
+                })
+                && ingredients.settings.api_key("ollama").is_some());
+        let (required, optional) = if needs_probe {
+            (Some(discovery.ollama), None)
+        } else {
+            (None, Some(discovery.ollama))
+        };
+        let startup = cupel_tui::startup::Startup::spawn(
+            home.clone(),
+            cwd.clone(),
+            discovery.mcp,
+            SessionOverrides::default(),
+            optional,
+            Arc::clone(&registry),
+        );
+        let selection = if let Some(probe) = required {
+            let (models, warnings) = probe.load(&registry).await;
+            ingredients.models.extend(models);
+            ingredients.warnings.extend(warnings);
+            select_model(
+                &args,
+                &ingredients.models,
+                &ingredients.settings,
+                home.as_deref(),
+            )
+        } else {
+            selection
+        };
+        (selection, startup)
+    } else {
+        (selection, cupel_tui::startup::Startup::default())
+    };
+    let (model, api_key, startup_warning) = match selection {
         Ok((model, key)) => (model, key, None),
         Err(e) if !use_plain && args.model.is_none() && !explicit_default => {
             let fallback = ingredients
@@ -409,7 +451,7 @@ async fn run() -> Result<Option<cupel_tui::sessions::Restart>, AppError> {
             .map_err(AppError::PlainMode)?;
         return Ok(None);
     }
-    let exit = cupel_tui::run(agent, meta, recorder, ingredients.questions)
+    let exit = cupel_tui::run_with_startup(agent, meta, recorder, ingredients.questions, startup)
         .await
         .map_err(AppError::InteractiveMode)?;
     Ok(match exit {

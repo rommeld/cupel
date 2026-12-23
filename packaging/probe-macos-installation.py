@@ -56,9 +56,13 @@ class Inference(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         pass
 
+    def check_request(self, body):
+        pass
+
     def do_POST(self):
         try:
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            self.check_request(body)
             messages = body["messages"]
             user = max(i for i, message in enumerate(messages) if message["role"] == "user")
             prompt = messages[user]["content"]
@@ -94,8 +98,8 @@ class Inference(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def loopback():
-    with ThreadingHTTPServer(("127.0.0.1", 0), Inference) as server:
+def loopback(handler=Inference):
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
         server.scripts, server.results, server.errors = {}, {}, []
         server.operations = {}
         thread = threading.Thread(target=server.serve_forever)
@@ -123,19 +127,20 @@ def environment(home):
 
 
 @contextmanager
-def terminal(binary, home, workspace, *, plain=False, observe=None):
+def open_terminal(binary, home, workspace, *, plain=False, observe=None, env=None, model="fixture"):
     master, slave = pty.openpty()
     try:
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 35, 120, 0, 0))
-        args = [binary, "--model", "fixture"] + (["--plain"] if plain else [])
-        with subprocess.Popen(args, cwd=workspace, env=environment(home), stdin=slave,
+        args = [binary] + (["--model", model] if model else []) + (["--plain"] if plain else [])
+        started = time.monotonic()
+        with subprocess.Popen(args, cwd=workspace, env=environment(home) | (env or {}), stdin=slave,
                               stdout=slave, stderr=slave) as child:
             pending = bytearray()
 
-            def wait_for(predicate, description):
-                deadline = time.monotonic() + 15
+            def wait_for(predicate, description, timeout=15):
+                deadline = time.monotonic() + timeout
                 while child.poll() is None and not predicate() and time.monotonic() < deadline:
-                    if select.select([master], [], [], 0.05)[0]:
+                    if select.select([master], [], [], min(0.05, max(0, deadline - time.monotonic())))[0]:
                         try:
                             chunk = os.read(master, 65536)
                         except OSError as error:
@@ -151,19 +156,15 @@ def terminal(binary, home, workspace, *, plain=False, observe=None):
                     tail = pending[-4000:].decode(errors="replace")
                     raise RuntimeError(f"waiting for {description}, exit={child.returncode}: {tail!r}")
 
-            def send(text):
-                pending.clear()
-                os.write(master, text.encode() + (b"\n" if plain else b"\r"))
+            def write(data):
+                os.write(master, data)
+
+            def editor_ready():
+                return (b"\x1b[?2004h" in pending
+                        and not termios.tcgetattr(slave)[3] & (termios.ECHO | termios.ICANON))
 
             try:
-                wait_for(lambda: b"\x1b]7501;state=idle:" in pending, "terminal startup")
-                yield send, wait_for, pending
-                if plain:
-                    send("/quit")
-                else:
-                    os.write(master, b"\x04")
-                wait_for(lambda: child.poll() is not None, "terminal quit")
-                require(child.returncode == 0, f"terminal failed with exit={child.returncode}")
+                yield child, pending, wait_for, write, editor_ready, started
             finally:
                 if child.poll() is None:
                     child.terminate()
@@ -171,9 +172,29 @@ def terminal(binary, home, workspace, *, plain=False, observe=None):
                         child.wait(timeout=3)
                     except subprocess.TimeoutExpired:
                         child.kill()
+                        child.wait()
     finally:
         os.close(master)
         os.close(slave)
+
+
+@contextmanager
+def terminal(binary, home, workspace, *, plain=False, observe=None):
+    with open_terminal(binary, home, workspace, plain=plain, observe=observe) as term:
+        child, pending, wait_for, write, _, _ = term
+
+        def send(text):
+            pending.clear()
+            write(text.encode() + (b"\n" if plain else b"\r"))
+
+        wait_for(lambda: b"\x1b]7501;state=idle:" in pending, "terminal startup")
+        yield send, wait_for, pending
+        if plain:
+            send("/quit")
+        else:
+            write(b"\x04")
+        wait_for(lambda: child.poll() is not None, "terminal quit")
+        require(child.returncode == 0, f"terminal failed with exit={child.returncode}")
 
 
 def patch(path, old, new):

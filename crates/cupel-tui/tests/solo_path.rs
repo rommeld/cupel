@@ -2,7 +2,7 @@
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -392,38 +392,10 @@ finally:
         json!({"overlap": overlap})
     }
 
-    struct OwnedRoot(PathBuf);
-
-    impl OwnedRoot {
-        fn new() -> Self {
-            let root = std::env::temp_dir().join(format!(
-                "cupel-solo-regression-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-            // Claim ownership atomically; never delete or reuse an existing path.
-            #[expect(
-                clippy::create_dir,
-                reason = "atomic fixture ownership must reject existing directories"
-            )]
-            std::fs::create_dir(&root).unwrap();
-            Self(root)
-        }
-    }
-
-    impl Drop for OwnedRoot {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
     #[tokio::test]
     async fn steering_prevents_late_model_completion_from_running_tools() {
-        let root = OwnedRoot::new();
-        let cwd = root.0.join("project");
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("project");
         std::fs::create_dir_all(&cwd).unwrap();
         std::fs::write(cwd.join("overlap.py"), OVERLAP).unwrap();
         let script = Arc::new(Script {
@@ -432,7 +404,7 @@ finally:
         });
         let mut registry = Registry::new();
         registry.register(Arc::clone(&script) as Arc<dyn Provider>);
-        let mut app = app(&root.0, Arc::new(registry), false, Vec::new());
+        let mut app = app(root.path(), Arc::new(registry), false, Vec::new());
         app.recorder.before_prompt("run both").await;
         app.start_run("run both");
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -484,9 +456,9 @@ finally:
 
     #[tokio::test]
     async fn solo_path_regression() {
-        let root = OwnedRoot::new();
+        let root = tempfile::tempdir().unwrap();
         for case in ["fresh", "configured", "resumed"] {
-            let observation = observe(&root.0.join(case), case).await;
+            let observation = observe(&root.path().join(case), case).await;
             assert_eq!(
                 observation["overlap"]["peak"], 2,
                 "unexpected tool concurrency for {case}"
