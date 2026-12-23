@@ -82,14 +82,14 @@ def make_history(home, workspace, count, size):
         (directory / f"{key}.jsonl").write_text(f"{json.dumps(header)}\n{opening}\n{tail}\n")
 
 
-def configure_mcp(home, script, delay):
+def configure_mcp(home, script, delay, name="fixture"):
     command = json.dumps(sys.executable)
     argv = json.dumps([str(script), str(delay)])
     (home / "config.toml").write_text(
-        f'[mcp]\ndefault = ["fixture"]\n[mcp.servers.fixture]\ncommand = {command}\nargs = {argv}\n')
+        f'[mcp]\ndefault = ["{name}"]\n[mcp.servers.{name}]\ncommand = {command}\nargs = {argv}\n')
 
 
-def check(binary, root):
+def check(binary, root, scenario):
     home = root / "home"
     workspace = root / "workspace"
     home.mkdir()
@@ -97,18 +97,31 @@ def check(binary, root):
     script = root / "mcp.py"
     script.write_text(MCP)
     prompt = b"startup-check-prompt"
+    second = b"queued-second-prompt"
     draft = b"draft-kept-during-discovery"
     with probe.loopback(Inference) as server, socket.create_server(("127.0.0.1", 0)) as gate:
         probe.configure(home, server, [workspace])
         skills = home / "skills" / "startup-fixture"
         skills.mkdir(parents=True)
         (skills / "SKILL.md").write_text(f"---\nname: startup-fixture\ndescription: {SKILL}\n---\n")
-        configure_mcp(home, script, f"gate:{gate.getsockname()[1]}")
-        server.scripts[prompt.decode()] = ([], REPLY)
-        server.operations[prompt.decode()] = ["describe", "call"]
+        delay = f"gate:{gate.getsockname()[1]}"
+        for text, reply in [(prompt, REPLY), (second, "second fixture response")]:
+            server.scripts[text.decode()] = ([], reply)
+            server.operations[text.decode()] = ["describe", "call"]
         server.arrivals = []
-        gate.settimeout(4)
-        for submit in (True, False):
+        gate.settimeout(5)
+        if scenario == "reload":
+            check_reload(binary, home, workspace, script, gate, delay)
+            return
+
+        configure_mcp(home, script, delay)
+        log = workspace / "hooks.jsonl"
+        for event in ("session-start", "user-prompt-submit"):
+            hook = workspace / ".cupel" / "hooks" / event / "log"
+            hook.parent.mkdir(parents=True)
+            hook.write_text('#!/bin/sh\ncat >> hooks.jsonl\nprintf "\\n" >> hooks.jsonl\n')
+            hook.chmod(0o700)
+        for dispatch in (True, False):
             with probe.open_terminal(binary, home, workspace) as term:
                 child, pending, wait_for, write, editor_ready, _ = term
                 wait_for(editor_ready, "raw editor while MCP is blocked", timeout=4)
@@ -118,25 +131,72 @@ def check(binary, root):
 
                     write(prompt)
                     wait_for(lambda: visible(prompt), "unsubmitted prompt to appear", timeout=4)
-                    if submit:
-                        pending.clear()
-                        write(b"\r")
-                        wait_for(lambda: visible(b"Connecting MCP servers"), "early submission wait", timeout=4)
+                    pending.clear()
+                    write(b"\r")
+                    wait_for(lambda: visible(b"Connecting MCP servers"), "early submission wait", timeout=4)
+                    pending.clear()
+                    write(second + (b"\r" if dispatch else b"\x1b[13;5u"))
+                    prefix = b"Follow-up: " if dispatch else b"Steer: "
+                    wait_for(lambda: visible(prefix + second), "second submission queued", timeout=4)
+                    if dispatch:
                         pending.clear()
                         write(draft)
                         wait_for(lambda: visible(draft), "editing during the wait", timeout=4)
                         probe.require(not server.arrivals, "request started before discovery")
                         connection.sendall(b"1")
-                        wait_for(lambda: visible(REPLY.encode()) or server.errors, "fixture reply", timeout=4)
+                        wait_for(lambda: visible(b"second fixture response") or server.errors,
+                                 "reply to queued prompt", timeout=4)
                         probe.require(not server.errors, str(server.errors))
                         wait_for(lambda: b"\x1b]7501;state=done:" in pending, "turn completion", timeout=4)
                         pending.clear()
                         write(b"\x01!")  # Home, then insert before the existing draft.
                         wait_for(lambda: visible(b"!" + draft), "draft retained after discovery", timeout=4)
+                    else:
+                        pending.clear()
+                        write(b"\x1b")
+                        wait_for(lambda: visible(prompt) and visible(second), "Esc restores both prompts", timeout=4)
+                        connection.sendall(b"1")
+                        wait_for(lambda: visible(b"fixture [Local MCP server]"), "discovery after Esc", timeout=4)
                     write(b"\x03")
                     wait_for(lambda: child.poll() is not None, "clean exit", timeout=1.5)
                     probe.require(child.returncode == 0, f"exit={child.returncode}")
-        probe.require(len(server.arrivals) == 1, f"expected one request, got {len(server.arrivals)}")
+            events = [(event["event"], event.get("prompt"))
+                      for event in map(json.loads, log.read_text().splitlines())] if log.exists() else []
+            expected = ([("session-start", None), ("user-prompt-submit", prompt.decode()),
+                         ("user-prompt-submit", second.decode())] if dispatch else [])
+            probe.require(events == expected, f"expected hooks {expected!r}, got {events!r}")
+            log.unlink(missing_ok=True)
+        probe.require(len(server.arrivals) == 2, f"expected two requests, got {len(server.arrivals)}")
+
+
+def check_reload(binary, home, workspace, script, gate, delay):
+    for finish in (True, False):
+        configure_mcp(home, script, delay, "stale-fixture")
+        output = bytearray()
+        with probe.open_terminal(binary, home, workspace, observe=output.extend) as term:
+            child, pending, wait_for, write, editor_ready, _ = term
+            wait_for(editor_ready, "raw editor before reload", timeout=4)
+            with gate.accept()[0] as stale:
+                configure_mcp(home, script, delay, "fresh-fixture")
+                pending.clear()
+                write(b"/hot-reload")
+                wait_for(lambda: b"/hot-reload" in CSI.sub(b"", pending), "reload command typed", timeout=4)
+                write(b"\r")
+                with gate.accept()[0] as replacement:
+                    stale.settimeout(2)
+                    probe.require(stale.recv(1) == b"", "reload did not cancel old discovery")
+                    pending.clear()
+                    draft = b"editing-during-replacement"
+                    write(draft)
+                    wait_for(lambda: draft in CSI.sub(b"", pending), "editor during replacement discovery", timeout=4)
+                    if finish:
+                        replacement.sendall(b"1")
+                        wait_for(lambda: b"fresh-fixture" in CSI.sub(b"", pending),
+                                 "replacement MCP status", timeout=4)
+                    write(b"\x03")
+                    wait_for(lambda: child.poll() is not None, "clean exit during reload", timeout=1.5)
+                    probe.require(child.returncode == 0, f"exit={child.returncode}")
+        probe.require(b"stale-fixture" not in CSI.sub(b"", output), "old MCP discovery result was installed")
 
 
 def measure(binary, home, workspace, server, marker, mcp, ollama):
@@ -204,7 +264,8 @@ def run(args, root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path, help="path to the release or installed cupel executable")
-    parser.add_argument("--check", action="store_true", help="check early submission and quit with gated MCP")
+    parser.add_argument("--check", nargs="?", const="all", choices=("all", "hooks", "reload"),
+                        help="check early submission and reload with gated MCP")
     parser.add_argument("--runs", type=int, default=20)
     parser.add_argument("--mcp-delay", type=float, default=1.25, help="seconds, below discovery timeout")
     parser.add_argument("--history-count", type=int, default=433)
@@ -216,7 +277,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="cupel-startup-") as directory:
         root = Path(directory).resolve()
         if args.check:
-            check(args.binary, root)
+            for scenario in (("hooks", "reload") if args.check == "all" else (args.check,)):
+                fixture = root / scenario
+                fixture.mkdir()
+                check(args.binary, fixture, scenario)
         else:
             run(args, root)
 

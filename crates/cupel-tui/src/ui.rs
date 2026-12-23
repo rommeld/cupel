@@ -2082,6 +2082,28 @@ pub(crate) mod tests {
         )
     }
 
+    async fn with_discovered_plugins(mut app: App) -> App {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let event = app.next_event().await;
+                let installed = matches!(
+                    event,
+                    crate::app::AppEvent::Startup(crate::startup::Event::Mcp(_))
+                );
+                app.on_event(event).await;
+                if installed {
+                    return app;
+                }
+            }
+        })
+        .await
+        .expect("MCP discovery finished")
+    }
+
+    async fn reload_with_plugins(app: App, target: crate::app::ReloadTarget) -> App {
+        with_discovered_plugins(app.hot_reload(target).await).await
+    }
+
     #[tokio::test]
     async fn hot_reload_completes_the_opening_prompt_without_reading_the_tail() {
         use std::io::Write as _;
@@ -2742,7 +2764,7 @@ pub(crate) mod tests {
         )
         .unwrap();
 
-        let app = app.hot_reload(ReloadTarget::Current).await;
+        let app = reload_with_plugins(app, ReloadTarget::Current).await;
         assert_eq!(app.recorder.session_id(), session_id);
         assert!(has_notice(&app, "MCP sign-in required"));
         assert!(app.agent.tools().iter().all(|tool| tool.name() != "mcp"));
@@ -2841,10 +2863,10 @@ pub(crate) mod tests {
             "{unrelated}\n[mcp.servers.tracker]\nurl = \"https://example.invalid/mcp\"\nauth = \"oauth\"\n"
         );
         std::fs::write(&config, &original).unwrap();
-        let mut first = first.hot_reload(ReloadTarget::Current).await;
+        let mut first = reload_with_plugins(first, ReloadTarget::Current).await;
         let other_project = root.join("other-project");
         std::fs::create_dir_all(&other_project).unwrap();
-        let mut second = App::open(
+        let second = App::open(
             &other_project,
             first.meta.home.clone(),
             first.agent.registry(),
@@ -2853,9 +2875,9 @@ pub(crate) mod tests {
             Vec::new(),
         )
         .await;
-        let mut stale = test_app_with_home(&root, "stale")
-            .hot_reload(ReloadTarget::Current)
-            .await;
+        let mut second = with_discovered_plugins(second).await;
+        let mut stale =
+            reload_with_plugins(test_app_with_home(&root, "stale"), ReloadTarget::Current).await;
 
         choose(&mut first, 4);
         let screen = draw(&mut first, 100, 22);
@@ -2885,7 +2907,7 @@ pub(crate) mod tests {
         press(&mut first, KeyCode::Enter);
         first.apply_pending_plugin().await;
         assert_eq!(selection(&first), (false, SelectionSource::Session));
-        let first = first.hot_reload(ReloadTarget::Current).await;
+        let first = reload_with_plugins(first, ReloadTarget::Current).await;
         assert_eq!(selection(&first), (false, SelectionSource::Session));
         assert_eq!(std::fs::read_to_string(&config).unwrap(), saved);
         assert!(first.agent.state().messages.is_empty());
@@ -2896,9 +2918,7 @@ pub(crate) mod tests {
         let prompt =
             serde_json::to_string(&cupel_agent::AgentMessage::user_text("saved prompt")).unwrap();
         std::fs::write(dir.join("saved.jsonl"), format!("{header}\n{prompt}\n")).unwrap();
-        let resumed = first
-            .hot_reload(ReloadTarget::Resume("saved prompt".into()))
-            .await;
+        let resumed = reload_with_plugins(first, ReloadTarget::Resume("saved prompt".into())).await;
         assert_eq!(resumed.recorder.session_id(), "saved");
         assert_eq!(selection(&resumed), (true, SelectionSource::Project));
         assert!(
@@ -2908,7 +2928,7 @@ pub(crate) mod tests {
                 .iter()
                 .all(|tool| tool.name() != "mcp")
         );
-        let mut new = resumed.hot_reload(ReloadTarget::New).await;
+        let mut new = reload_with_plugins(resumed, ReloadTarget::New).await;
         assert_eq!(selection(&new), (true, SelectionSource::Project));
         assert!(!root.join("home/auth.json").exists());
 
@@ -2980,7 +3000,7 @@ events = true
             ),
         )
         .unwrap();
-        app.hot_reload(ReloadTarget::Current).await
+        reload_with_plugins(app, ReloadTarget::Current).await
     }
 
     #[tokio::test]
@@ -3173,7 +3193,7 @@ events = true
             .unwrap()
             .replace("default = [\"fixture\"]", "default = []");
         std::fs::write(config, disabled).unwrap();
-        let mut app = app.hot_reload(crate::app::ReloadTarget::Current).await;
+        let mut app = reload_with_plugins(app, crate::app::ReloadTarget::Current).await;
         assert!(app.meta.plugins.event_servers().is_empty());
 
         run_command(&mut app, "/plugin");
@@ -3289,7 +3309,7 @@ events = true
         let path = root.join("home/config.toml");
         let unrelated = "# keep this comment\n[other]\nvalue = 7\n";
         std::fs::write(&path, unrelated).unwrap();
-        let mut app = initial.hot_reload(ReloadTarget::Current).await;
+        let mut app = reload_with_plugins(initial, ReloadTarget::Current).await;
         let original = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         original.set_nonblocking(true).unwrap();
         let url = format!("https://{}/mcp", original.local_addr().unwrap());
@@ -3325,6 +3345,7 @@ events = true
             ),
             observe_connection(&original),
         );
+        let sibling = with_discovered_plugins(sibling).await;
         assert!(sibling.meta.plugins.rows().any(|row| row.id == "tracker"));
 
         let replacement = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3409,7 +3430,7 @@ events = true
         );
         let local = Server::stdio_registration("local-mcp".to_owned(), Vec::new()).unwrap();
         mcp::register_server(&root.join("home"), "local", local).unwrap();
-        let mut app = app.hot_reload(ReloadTarget::Current).await;
+        let mut app = reload_with_plugins(app, ReloadTarget::Current).await;
         choose(&mut app, "local", 8);
         let screen = draw(&mut app, 108, 22);
         assert!(screen.contains("Remove registration: local?"), "{screen}");
@@ -3453,25 +3474,25 @@ events = true
         );
         let rebound = original.replace("tracker.invalid", "replacement.invalid");
         std::fs::write(&path, &original).unwrap();
-        let mut app = app.hot_reload(ReloadTarget::Current).await;
+        let mut app = reload_with_plugins(app, ReloadTarget::Current).await;
         let on = Some((true, SelectionSource::Session));
         let off = Some((false, SelectionSource::DefaultOff));
         enable(&mut app, "docs").await;
         for (edited, expected) in [(rebound.as_str(), off), (docs, None)] {
             enable(&mut app, "tracker").await;
-            app = app.hot_reload(ReloadTarget::Current).await;
+            app = reload_with_plugins(app, ReloadTarget::Current).await;
             assert_eq!(selection(&app, "tracker"), on);
             assert_eq!(selection(&app, "docs"), on);
             assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
 
             std::fs::write(&path, edited).unwrap();
-            app = app.hot_reload(ReloadTarget::Current).await;
+            app = reload_with_plugins(app, ReloadTarget::Current).await;
             assert_eq!(selection(&app, "tracker"), expected);
             assert_eq!(selection(&app, "docs"), on);
             assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
 
             std::fs::write(&path, &original).unwrap();
-            app = app.hot_reload(ReloadTarget::Current).await;
+            app = reload_with_plugins(app, ReloadTarget::Current).await;
             assert_eq!(
                 selection(&app, "tracker"),
                 off,

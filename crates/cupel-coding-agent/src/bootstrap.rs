@@ -205,16 +205,14 @@ impl DiscoveredMcp {
 }
 
 impl McpDiscovery {
-    pub async fn load(self, home: Option<&Path>, cwd: &Path) -> DiscoveredMcp {
+    pub async fn load(
+        self,
+        home: Option<&Path>,
+        cwd: &Path,
+        overrides: &mut SessionOverrides,
+    ) -> DiscoveredMcp {
         self.finish(async |workspace, defaults| {
-            McpSession::load(
-                home,
-                cwd,
-                &mut SessionOverrides::default(),
-                workspace,
-                defaults,
-            )
-            .await
+            McpSession::load(home, cwd, overrides, workspace, defaults).await
         })
         .await
     }

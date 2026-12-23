@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use cupel_agent::{Agent, AgentOptions, ToolExecutionMode};
 use cupel_coding_agent::bootstrap::Frontend;
+use cupel_coding_agent::mcp::SessionOverrides;
 use cupel_coding_agent::modes::{self, SessionMeta};
 use cupel_coding_agent::settings::{DEFAULT_PRESET, Preset, Settings};
 use cupel_coding_agent::startup::ThinkingChoice;
@@ -336,6 +337,7 @@ async fn run() -> Result<Option<cupel_tui::sessions::Restart>, AppError> {
             home.clone(),
             cwd.clone(),
             discovery.mcp,
+            SessionOverrides::default(),
             optional,
             Arc::clone(&registry),
         );

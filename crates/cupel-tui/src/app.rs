@@ -78,6 +78,7 @@ pub struct App {
     pub should_quit: bool,
     pub recorder: SessionRecorder,
     pub pending_prompt: Option<String>,
+    deferred_prompt_hooks: Vec<String>,
     pub queued: Vec<String>,
     pub steering: Vec<String>,
     pub mouse_captured: bool,
@@ -426,6 +427,7 @@ impl App {
             startup: Startup::default(),
             session_candidates: SessionCandidates::default(),
             pending_prompt: None,
+            deferred_prompt_hooks: Vec::new(),
             queued: Vec::new(),
             steering: Vec::new(),
             mouse_captured: true,
@@ -1374,15 +1376,22 @@ impl App {
         self.recorder.reset_jobs().await;
         let state = self.agent.state();
         let registry = self.agent.registry();
-        let mut ingredients = cupel_coding_agent::bootstrap::load_with_plugin_overrides(
+        let (mut ingredients, discovery) = cupel_coding_agent::bootstrap::prepare(
             cwd,
-            self.meta.home.clone(),
+            self.meta.home.as_deref(),
             &registry,
             Frontend::Tui,
-            &mut self.plugin_overrides,
         )
         .await;
         ingredients.bind_session(&self.recorder, cwd);
+        let startup = Startup::spawn(
+            self.meta.home.clone(),
+            cwd.to_path_buf(),
+            discovery.mcp,
+            self.plugin_overrides.clone(),
+            Some(discovery.ollama),
+            std::sync::Arc::clone(&registry),
+        );
         let warning_suffix = if ingredients.warnings.is_empty() {
             ""
         } else {
@@ -1434,6 +1443,7 @@ impl App {
         // The session continues, retain its open transcript, started state,
         // and pending hook chain rather than creating a fresh recorder.
         let mut app = Self::new(cupel_agent::Agent::new(options), meta, self.recorder);
+        app.set_startup(startup);
         app.session_work_time = self.session_work_time;
         app.questions = ingredients.questions;
         app.plugin_overrides = self.plugin_overrides;
@@ -1535,8 +1545,17 @@ impl App {
         session_id: String,
         seeded: Vec<AgentMessage>,
     ) -> Self {
-        let mut ingredients =
-            cupel_coding_agent::bootstrap::load(cwd, home.clone(), &registry, Frontend::Tui).await;
+        let (mut ingredients, discovery) =
+            cupel_coding_agent::bootstrap::prepare(cwd, home.as_deref(), &registry, Frontend::Tui)
+                .await;
+        let startup = Startup::spawn(
+            home.clone(),
+            cwd.to_path_buf(),
+            discovery.mcp,
+            SessionOverrides::default(),
+            Some(discovery.ollama),
+            std::sync::Arc::clone(&registry),
+        );
         let recorder = cupel_coding_agent::session::SessionRecorder::new(
             home.clone(),
             cwd,
@@ -1579,6 +1598,7 @@ impl App {
         };
 
         let mut app = Self::new(cupel_agent::Agent::new(options), meta, recorder);
+        app.set_startup(startup);
         app.questions = ingredients.questions;
         app.session_keys = carry.session_keys;
         app.mouse_captured = carry.mouse_captured;
@@ -1880,6 +1900,7 @@ impl App {
     /// due sooner), then queued ones, oldest first and ahead of whatever is typed.
     /// Returns how many came back.
     fn restore_queued(&mut self) -> usize {
+        self.deferred_prompt_hooks.clear();
         // Both copies go, a prompt that is back in the input box must not also reach
         // the model from the agent's queues.
         self.agent.clear_steering();
@@ -1929,24 +1950,29 @@ impl App {
                     self.steering.push(text.to_string());
                 }
             }
-            self.recorder.on_queued_prompt(text);
+            if self.pending_prompt.is_some() {
+                self.deferred_prompt_hooks.push(text.to_string());
+            } else {
+                self.recorder.on_queued_prompt(text);
+            }
         } else {
-            // Not started here, the event loop takes it via
-            // `take_ready_prompt`, awaits the prompt path hooks
-            // (session start / user prompt submit, plus settling a pending
-            // stop hook), then calls `start_run`. Keeping this method sync
-            // keeps every key handler.
             self.pending_prompt = Some(text.to_string());
         }
         // New activity, snap back to following the output.
         self.scroll_from_bottom = 0;
     }
 
-    pub(crate) fn take_ready_prompt(&mut self) -> Option<String> {
-        if self.startup.connecting_mcp() {
-            return None;
+    /// Run the first submission's hooks before queuing any later submission hooks.
+    pub(crate) async fn start_ready_prompt(&mut self) {
+        if !self.startup.connecting_mcp()
+            && let Some(prompt) = self.pending_prompt.take()
+        {
+            self.recorder.before_prompt(&prompt).await;
+            for prompt in self.deferred_prompt_hooks.drain(..) {
+                self.recorder.on_queued_prompt(&prompt);
+            }
+            self.start_run(&prompt);
         }
-        self.pending_prompt.take()
     }
 
     pub(crate) fn waiting_for_mcp(&self) -> bool {
@@ -2802,8 +2828,9 @@ impl App {
 
     pub async fn on_event(&mut self, event: AppEvent) {
         match event {
-            AppEvent::Startup(startup::Event::Mcp(Ok(result))) => {
+            AppEvent::Startup(startup::Event::Mcp(Ok((result, overrides)))) => {
                 result.bind_session(&self.recorder);
+                self.plugin_overrides = overrides;
                 self.meta.skills = result.skills;
                 self.install_plugins(result.plugins);
                 for warning in result.warnings {

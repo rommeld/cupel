@@ -13,7 +13,7 @@ The benchmark uses a 120×35 PTY and a temporary, already trusted project. It us
 - **Request** measures process launch to the first request parsed by the local inference fixture. The fixture checks the tool schema and the configured skill in the request.
 - **Submit to request** measures the wait after pressing Enter as soon as the marker appears.
 
-Use `--check` to run a separate regression check that gates MCP discovery until the editor accepts text and shows the submitted prompt waiting. It also checks that the editor can quit without waiting for discovery.
+Use `--check` to verify hook order, Esc restoration, and editing and quitting during replacement MCP discovery. The check uses a gate to control when discovery can finish.
 
 ## macOS arm64 results
 
@@ -27,4 +27,8 @@ Release build on Mac16,8, macOS 27.3.1. All times are in milliseconds. Each cell
 | Large history and delayed MCP | 24.6 / 28.8 | 1311.7 / 1318.7 | 1285.0 / 1291.3 |
 | Large history, delayed MCP, and stalled Ollama | 26.7 / 29.9 | 1313.1 / 1321.3 | 1287.7 / 1291.4 |
 
-The release build did not meet the 15 ms median target. MCP still determines when the first request can start, but the editor accepts text before it completes. These runs used the local fixtures rather than live Linear and Entire servers.
+The synthetic result did not meet the 15 ms median target. MCP still determines when the first request can start, but the editor accepts text before it completes.
+
+## Outstanding reference run
+
+[DEN-103](https://linear.app/cupel-coding/issue/DEN-103) tracks the separate run with live Linear and Entire on the reference machine. Report that result separately from the synthetic measurements above.

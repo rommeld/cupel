@@ -254,12 +254,7 @@ async fn event_loop(
     let mut pending_terminal_event: Option<Event> = None;
 
     let result = loop {
-        // Startup prompts use the same hooks as typed prompts, before blocking.
-        let app = sessions.active_mut();
-        if let Some(prompt) = app.take_ready_prompt() {
-            app.recorder.before_prompt(&prompt).await;
-            app.start_run(&prompt);
-        }
+        sessions.active_mut().start_ready_prompt().await;
         status.sync(terminal.backend_mut(), [sessions.status_record()]);
         if let Err(error) = terminal.draw(|frame| ui::render_sessions(frame, &mut sessions)) {
             break Err(error);
@@ -399,14 +394,6 @@ async fn event_loop(
         }
         if let Some((id, path)) = app.pending_mcp_export.take() {
             app.export_mcp_artifact(&id, &path).await;
-        }
-
-        // A prompt accepted by the (synchronous) key handler starts here,
-        // the prompt path hooks are awaited first, so a pending `stop` hook
-        // from the previous run is guaranteed to have finished.
-        if let Some(prompt) = app.take_ready_prompt() {
-            app.recorder.before_prompt(&prompt).await;
-            app.start_run(&prompt);
         }
 
         if app.should_quit {

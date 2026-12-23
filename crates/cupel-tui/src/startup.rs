@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use cupel_coding_agent::bootstrap::{DiscoveredMcp, McpDiscovery};
+use cupel_coding_agent::mcp::SessionOverrides;
 use cupel_coding_agent::models::OllamaDiscovery;
 use cupel_core::provider::Registry;
 use cupel_core::types::Model;
@@ -11,12 +12,12 @@ type Models = (Vec<Model>, Vec<String>);
 
 #[derive(Default)]
 pub struct Startup {
-    mcp: Option<JoinHandle<DiscoveredMcp>>,
+    mcp: Option<JoinHandle<(DiscoveredMcp, SessionOverrides)>>,
     ollama: Option<JoinHandle<Models>>,
 }
 
 pub enum Event {
-    Mcp(Result<DiscoveredMcp, JoinError>),
+    Mcp(Result<(DiscoveredMcp, SessionOverrides), JoinError>),
     Ollama(Result<Models, JoinError>),
 }
 
@@ -26,12 +27,14 @@ impl Startup {
         home: Option<PathBuf>,
         cwd: PathBuf,
         mcp: McpDiscovery,
+        mut overrides: SessionOverrides,
         ollama: Option<OllamaDiscovery>,
         registry: Arc<Registry>,
     ) -> Self {
         Self {
             mcp: Some(tokio::spawn(async move {
-                mcp.load(home.as_deref(), &cwd).await
+                let result = mcp.load(home.as_deref(), &cwd, &mut overrides).await;
+                (result, overrides)
             })),
             ollama: ollama.map(|probe| tokio::spawn(async move { probe.load(&registry).await })),
         }
