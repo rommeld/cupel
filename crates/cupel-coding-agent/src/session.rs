@@ -351,8 +351,6 @@ impl SessionRecorder {
     /// `config_home`.
     #[must_use]
     pub fn new(home: Option<PathBuf>, cwd: &Path, session_id: &str, model_id: &str) -> Self {
-        let path =
-            sessions_dir(home.as_deref(), cwd).map(|d| d.join(format!("{session_id}.jsonl")));
         // Home hooks are user installed. Repository executables are never
         // loaded merely because cupel was launched inside a checkout.
         let mut hook_roots = Vec::new();
@@ -362,6 +360,23 @@ impl SessionRecorder {
         if crate::project_trust::is_trusted(home.as_deref(), cwd) {
             hook_roots.push(cwd.join(".cupel"));
         }
+        Self::with_hooks(home.as_deref(), cwd, session_id, model_id, hook_roots)
+    }
+
+    /// Record a worker session without loading any home or project hooks.
+    #[must_use]
+    pub fn without_hooks(home: &Path, cwd: &Path, session_id: &str, model_id: &str) -> Self {
+        Self::with_hooks(Some(home), cwd, session_id, model_id, Vec::new())
+    }
+
+    fn with_hooks(
+        home: Option<&Path>,
+        cwd: &Path,
+        session_id: &str,
+        model_id: &str,
+        hook_roots: Vec<PathBuf>,
+    ) -> Self {
+        let path = sessions_dir(home, cwd).map(|d| d.join(format!("{session_id}.jsonl")));
         let session_ref = path.clone().unwrap_or_default();
         Self {
             header: TranscriptHeader {
@@ -408,6 +423,16 @@ impl SessionRecorder {
     #[must_use]
     pub fn transcript(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    /// Create a resumable header before handing a persistent worker ID to its client.
+    pub fn persist_header(&mut self) -> Result<(), String> {
+        self.ensure_file();
+        if self.file.is_some() {
+            Ok(())
+        } else {
+            Err("worker transcript is unavailable".into())
+        }
     }
 
     #[must_use]
