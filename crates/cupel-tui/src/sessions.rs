@@ -96,6 +96,7 @@ impl Sessions {
     }
 
     pub async fn shutdown(&mut self) {
+        self.app.cancel_startup();
         if self.app.is_running() {
             self.app.abort_run();
         }

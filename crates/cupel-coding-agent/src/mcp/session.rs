@@ -499,7 +499,10 @@ impl McpSession {
             return session;
         }
 
-        let client = http::client(None).map_err(Arc::new);
+        let client = selected
+            .iter()
+            .any(|(_, server)| server.stdio().is_none() && server.tls_ca_pem.is_none())
+            .then(|| http::client(None).map_err(Arc::new));
         let start = Instant::now();
         // Cold starts and large hosted catalogs must not consume the legacy discovery window.
         selected.sort_by_key(|(_, server)| server.all_tools());
@@ -532,7 +535,7 @@ impl McpSession {
                         };
                         let client = match server.tls_ca_pem.as_deref() {
                             Some(pem) => http::client(Some(pem)).map_err(Arc::new),
-                            None => client,
+                            None => client.expect("default HTTPS client for selected server"),
                         }
                         .map_err(Unavailable::Client)?;
                         let account = if server.auth().uses_credentials() {

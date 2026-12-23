@@ -33,10 +33,11 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::{Position, Rect};
 
-use crate::autocomplete::{Autocomplete, Candidate};
+use crate::autocomplete::{Autocomplete, Candidate, command_arg_token_at_cursor};
 use crate::input::InputState;
 use crate::login;
 use crate::plugins::{Action, Popup};
+use crate::startup::{self, Startup};
 use crate::text_selection::{Point, TextSelection};
 use crate::theme::Theme;
 use crate::transcript::{Cell, ToolDisplay, ToolOutcome, Transcript, TranscriptCache};
@@ -77,6 +78,7 @@ pub struct App {
     pub should_quit: bool,
     pub recorder: SessionRecorder,
     pub pending_prompt: Option<String>,
+    deferred_prompt_hooks: Vec<String>,
     pub queued: Vec<String>,
     pub steering: Vec<String>,
     pub mouse_captured: bool,
@@ -119,6 +121,8 @@ pub struct App {
     plugin_account: Option<PluginAccountTask>,
     plugin_polls: Option<PluginPollTask>,
     plugin_overrides: SessionOverrides,
+    startup: Startup,
+    session_candidates: SessionCandidates,
 }
 
 /// A manually browsed prompt viewport, valid until the editing cursor changes.
@@ -229,6 +233,16 @@ pub enum AppEvent {
     PluginAccount(Result<PluginAccountResult, tokio::task::JoinError>),
     PluginEvents(PluginEventsResult),
     PluginPoll(Option<()>),
+    Startup(startup::Event),
+    SessionCandidates(Vec<Candidate>),
+}
+
+#[derive(Default)]
+enum SessionCandidates {
+    #[default]
+    Unrequested,
+    Loading(tokio::sync::oneshot::Receiver<Vec<Candidate>>),
+    Loaded,
 }
 
 pub struct PluginEventsResult(crate::plugins::EventLoad);
@@ -315,15 +329,7 @@ impl App {
         // after `/thinking ` the levels no more typing ids from memory.
         // meta.models is the merged catalog (builtins + models.json +
         // discovered ollama models), resolved once at startup.
-        let model_candidates: Vec<Candidate> = meta
-            .models
-            .iter()
-            .map(|model| Candidate {
-                display: format!("{}  ({})", model.id, model.provider.as_str()),
-                value: model.id.clone(),
-                is_dir: false,
-            })
-            .collect();
+        let model_candidates = model_candidates(&meta.models);
         let thinking_candidates: Vec<Candidate> = [
             ("off", "no extended thinking"),
             ("minimal", "shortest thinking budget"),
@@ -340,15 +346,7 @@ impl App {
             is_dir: false,
         })
         .collect();
-        let provider_candidates: Vec<Candidate> =
-            cupel_coding_agent::providers::catalog_providers(&meta.models)
-                .into_iter()
-                .map(|(provider, model)| Candidate {
-                    display: format!("{provider}  (default {})", model.id),
-                    value: provider,
-                    is_dir: false,
-                })
-                .collect();
+        let provider_candidates = provider_candidates(&meta.models);
         let login_candidates = vec![Candidate {
             display:
                 "openai-codex  - ChatGPT Plus/Pro browser login (append 'device' for headless)"
@@ -384,11 +382,6 @@ impl App {
             value: "openai-codex".to_string(),
             is_dir: false,
         }];
-        // Saved sessions are selected by their opening prompt, not internal keys.
-        let session_candidates: Vec<Candidate> = recorder
-            .sessions_dir()
-            .map(list_session_candidates)
-            .unwrap_or_default();
         let autocomplete = Autocomplete::new(&meta.cwd)
             .with_commands(command_candidates)
             .with_command_args("model", model_candidates)
@@ -398,7 +391,7 @@ impl App {
             .with_command_args("provider", provider_candidates)
             .with_command_args("login", login_candidates)
             .with_command_args("logout", logout_candidates)
-            .with_command_args("hot-reload", session_candidates);
+            .with_command_args("hot-reload", Vec::new());
         // Restored history (a resume session) exists before the App does,
         // snapshot it so the transcript can replay it as cells.
         let history = agent.state().messages;
@@ -431,7 +424,10 @@ impl App {
             pending_plugin: None,
             plugin_account: None,
             plugin_overrides: SessionOverrides::default(),
+            startup: Startup::default(),
+            session_candidates: SessionCandidates::default(),
             pending_prompt: None,
+            deferred_prompt_hooks: Vec::new(),
             queued: Vec::new(),
             steering: Vec::new(),
             mouse_captured: true,
@@ -714,7 +710,7 @@ impl App {
             || self.pending_undo.is_some()
             || self.pending_mcp_export.is_some()
             || (self.pending_plugin.is_some() && !self.is_running())
-            || self.pending_prompt.is_some()
+            || (self.pending_prompt.is_some() && !self.startup.connecting_mcp())
     }
 
     #[must_use]
@@ -760,7 +756,7 @@ impl App {
     /// restart keeps what is on disk and nothing else.
     #[must_use]
     pub fn restart_blocker(&self) -> Option<&'static str> {
-        if self.is_running() {
+        if self.is_running() || self.pending_prompt.is_some() {
             return Some("is still working");
         }
         if self.recorder.has_active_remote_skill() {
@@ -1106,8 +1102,7 @@ impl App {
                     // Refresh decides what happens next, a completed file no
                     // longer forms a token (trailing space) so the popup
                     // closes, a directory still does, so it keeps completing.
-                    self.autocomplete
-                        .refresh(self.input.text(), self.input.cursor());
+                    self.refresh_autocomplete();
                     return;
                 }
                 _ => {}
@@ -1157,6 +1152,13 @@ impl App {
                 self.notice("login cancelled");
             }
             (KeyCode::Esc, ..) if self.is_running() => self.abort_run(),
+            (KeyCode::Esc, ..) if self.waiting_for_mcp() => {
+                if let Some(prompt) = self.pending_prompt.take() {
+                    self.steering.insert(0, prompt);
+                    self.restore_queued();
+                    self.refresh_autocomplete();
+                }
+            }
             (KeyCode::Esc, ..) => {
                 self.selected_cell = None;
                 self.text_selection = None;
@@ -1275,6 +1277,24 @@ impl App {
     /// Edits (typing, deleting, pasting) re evaluate the popup and may open
     /// a session but  completion is typing driven.
     fn refresh_autocomplete(&mut self) {
+        if matches!(self.session_candidates, SessionCandidates::Unrequested)
+            && command_arg_token_at_cursor(self.input.text(), self.input.cursor())
+                .is_some_and(|(name, _, _)| name == "hot-reload")
+        {
+            self.session_candidates = match self.recorder.sessions_dir() {
+                Some(dir) => {
+                    let dir = dir.to_path_buf();
+                    let (send, receive) = tokio::sync::oneshot::channel();
+                    let _ = std::thread::Builder::new()
+                        .name("session-completion".into())
+                        .spawn(move || {
+                            let _ = send.send(list_session_candidates(&dir));
+                        });
+                    SessionCandidates::Loading(receive)
+                }
+                None => SessionCandidates::Loaded,
+            };
+        }
         self.autocomplete
             .refresh(self.input.text(), self.input.cursor());
     }
@@ -1352,18 +1372,26 @@ impl App {
             self.notice("start a new session to reload configuration after MCP skill activation");
             return self;
         }
+        self.cancel_startup();
         self.recorder.reset_jobs().await;
         let state = self.agent.state();
         let registry = self.agent.registry();
-        let mut ingredients = cupel_coding_agent::bootstrap::load_with_plugin_overrides(
+        let (mut ingredients, discovery) = cupel_coding_agent::bootstrap::prepare(
             cwd,
-            self.meta.home.clone(),
+            self.meta.home.as_deref(),
             &registry,
             Frontend::Tui,
-            &mut self.plugin_overrides,
         )
         .await;
         ingredients.bind_session(&self.recorder, cwd);
+        let startup = Startup::spawn(
+            self.meta.home.clone(),
+            cwd.to_path_buf(),
+            discovery.mcp,
+            self.plugin_overrides.clone(),
+            Some(discovery.ollama),
+            std::sync::Arc::clone(&registry),
+        );
         let warning_suffix = if ingredients.warnings.is_empty() {
             ""
         } else {
@@ -1415,6 +1443,7 @@ impl App {
         // The session continues, retain its open transcript, started state,
         // and pending hook chain rather than creating a fresh recorder.
         let mut app = Self::new(cupel_agent::Agent::new(options), meta, self.recorder);
+        app.set_startup(startup);
         app.session_work_time = self.session_work_time;
         app.questions = ingredients.questions;
         app.plugin_overrides = self.plugin_overrides;
@@ -1477,6 +1506,7 @@ impl App {
         session_id: String,
         seeded: Vec<AgentMessage>,
     ) -> Self {
+        self.cancel_startup();
         // Close the old session cleanly, settles pending hooks and fires session end,
         // so external consumers see a real boundary.
         self.recorder.end_session().await;
@@ -1515,8 +1545,17 @@ impl App {
         session_id: String,
         seeded: Vec<AgentMessage>,
     ) -> Self {
-        let mut ingredients =
-            cupel_coding_agent::bootstrap::load(cwd, home.clone(), &registry, Frontend::Tui).await;
+        let (mut ingredients, discovery) =
+            cupel_coding_agent::bootstrap::prepare(cwd, home.as_deref(), &registry, Frontend::Tui)
+                .await;
+        let startup = Startup::spawn(
+            home.clone(),
+            cwd.to_path_buf(),
+            discovery.mcp,
+            SessionOverrides::default(),
+            Some(discovery.ollama),
+            std::sync::Arc::clone(&registry),
+        );
         let recorder = cupel_coding_agent::session::SessionRecorder::new(
             home.clone(),
             cwd,
@@ -1559,6 +1598,7 @@ impl App {
         };
 
         let mut app = Self::new(cupel_agent::Agent::new(options), meta, recorder);
+        app.set_startup(startup);
         app.questions = ingredients.questions;
         app.session_keys = carry.session_keys;
         app.mouse_captured = carry.mouse_captured;
@@ -1860,6 +1900,7 @@ impl App {
     /// due sooner), then queued ones, oldest first and ahead of whatever is typed.
     /// Returns how many came back.
     fn restore_queued(&mut self) -> usize {
+        self.deferred_prompt_hooks.clear();
         // Both copies go, a prompt that is back in the input box must not also reach
         // the model from the agent's queues.
         self.agent.clear_steering();
@@ -1909,17 +1950,41 @@ impl App {
                     self.steering.push(text.to_string());
                 }
             }
-            self.recorder.on_queued_prompt(text);
+            if self.pending_prompt.is_some() {
+                self.deferred_prompt_hooks.push(text.to_string());
+            } else {
+                self.recorder.on_queued_prompt(text);
+            }
         } else {
-            // Not started here, the event loop takes it via
-            // `take_pending_prompt`, awaits the prompt path hooks
-            // (session start / user prompt submit, plus settling a pending
-            // stop hook), then calls `start_run`. Keeping this method sync
-            // keeps every key handler.
             self.pending_prompt = Some(text.to_string());
         }
         // New activity, snap back to following the output.
         self.scroll_from_bottom = 0;
+    }
+
+    /// Run the first submission's hooks before queuing any later submission hooks.
+    pub(crate) async fn start_ready_prompt(&mut self) {
+        if !self.startup.connecting_mcp()
+            && let Some(prompt) = self.pending_prompt.take()
+        {
+            self.recorder.before_prompt(&prompt).await;
+            for prompt in self.deferred_prompt_hooks.drain(..) {
+                self.recorder.on_queued_prompt(&prompt);
+            }
+            self.start_run(&prompt);
+        }
+    }
+
+    pub(crate) fn waiting_for_mcp(&self) -> bool {
+        self.startup.connecting_mcp() && self.pending_prompt.is_some()
+    }
+
+    pub(crate) fn set_startup(&mut self, startup: Startup) {
+        self.startup = startup;
+    }
+
+    pub(crate) fn cancel_startup(&mut self) {
+        self.startup = Startup::default();
     }
 
     /// Start the agent run for a prompt (the async half of `send`).
@@ -2360,7 +2425,9 @@ impl App {
                 }
             }
             "plugin" => {
-                if args.is_empty() && self.pending_plugin.is_none() {
+                if args.is_empty() && self.startup.connecting_mcp() {
+                    self.notice("Connecting MCP servers; retry /plugin when discovery finishes.");
+                } else if args.is_empty() && self.pending_plugin.is_none() {
                     self.cancel_mouse_drag();
                     self.last_esc = None;
                     self.plugin_popup = Some(Popup::default());
@@ -2704,7 +2771,16 @@ impl App {
         let plugin_account = &mut self.plugin_account;
         let plugin_popup = &mut self.plugin_popup;
         let plugin_polls = &mut self.plugin_polls;
+        let startup = &mut self.startup;
+        let session_candidates = &mut self.session_candidates;
         tokio::select! {
+            event = startup.next_event() => AppEvent::Startup(event),
+            candidates = async {
+                match session_candidates {
+                    SessionCandidates::Loading(receive) => receive.await.unwrap_or_default(),
+                    _ => std::future::pending().await,
+                }
+            } => AppEvent::SessionCandidates(candidates),
             event = async {
                 match run_events {
                     Some(events) => events.next().await,
@@ -2752,6 +2828,39 @@ impl App {
 
     pub async fn on_event(&mut self, event: AppEvent) {
         match event {
+            AppEvent::Startup(startup::Event::Mcp(Ok((result, overrides)))) => {
+                result.bind_session(&self.recorder);
+                self.plugin_overrides = overrides;
+                self.meta.skills = result.skills;
+                self.install_plugins(result.plugins);
+                for warning in result.warnings {
+                    self.notice(warning);
+                }
+            }
+            AppEvent::Startup(startup::Event::Mcp(Err(error))) => {
+                self.notice(format!("MCP discovery interrupted: {error}"));
+            }
+            AppEvent::Startup(startup::Event::Ollama(Ok((models, warnings)))) => {
+                if !models.is_empty() {
+                    self.meta.models.extend(models);
+                    self.autocomplete
+                        .set_command_args("model", model_candidates(&self.meta.models));
+                    self.autocomplete
+                        .set_command_args("provider", provider_candidates(&self.meta.models));
+                    self.refresh_autocomplete_if_open();
+                }
+                for warning in warnings {
+                    self.notice(warning);
+                }
+            }
+            AppEvent::Startup(startup::Event::Ollama(Err(error))) => {
+                self.notice(format!("Ollama discovery interrupted: {error}"));
+            }
+            AppEvent::SessionCandidates(candidates) => {
+                self.session_candidates = SessionCandidates::Loaded;
+                self.autocomplete.set_command_args("hot-reload", candidates);
+                self.refresh_autocomplete_if_open();
+            }
             AppEvent::Agent(event) => self.on_agent_event(event).await,
             AppEvent::Login(event) => self.on_login_event(event),
             AppEvent::Question(question) => self.on_question(question),
@@ -3079,12 +3188,33 @@ fn preset_summary(preset: &Preset) -> String {
     )
 }
 
+fn model_candidates(models: &[cupel_core::types::Model]) -> Vec<Candidate> {
+    models
+        .iter()
+        .map(|model| Candidate {
+            display: format!("{}  ({})", model.id, model.provider.as_str()),
+            value: model.id.clone(),
+            is_dir: false,
+        })
+        .collect()
+}
+
+fn provider_candidates(models: &[cupel_core::types::Model]) -> Vec<Candidate> {
+    cupel_coding_agent::providers::catalog_providers(models)
+        .into_iter()
+        .map(|(provider, model)| Candidate {
+            display: format!("{provider}  (default {})", model.id),
+            value: provider,
+            is_dir: false,
+        })
+        .collect()
+}
+
 /// Opening-prompt completion candidates, newest first. Keep the full prompt as
 /// the value so prompts sharing a truncated label remain distinguishable.
 fn list_session_candidates(dir: &std::path::Path) -> Vec<Candidate> {
-    cupel_coding_agent::session::list_sessions_in(dir)
+    cupel_coding_agent::session::opening_prompts_in(dir)
         .into_iter()
-        .filter(|session| !session.prompt.is_empty())
         .map(|session| Candidate {
             display: format!(
                 "{}  {}",

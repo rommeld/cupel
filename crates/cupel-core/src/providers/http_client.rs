@@ -1,4 +1,5 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, OnceLock};
 
 use reqwest::{Client, ClientBuilder, RequestBuilder, Url};
 
@@ -43,27 +44,35 @@ fn is_loopback(host: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
-#[derive(Clone)]
+type CachedClient = Arc<OnceLock<core::result::Result<Client, String>>>;
+
+#[derive(Clone, Default)]
 pub(crate) struct HttpClient {
-    https: core::result::Result<Client, String>,
-    loopback: core::result::Result<Client, String>,
+    https: CachedClient,
+    loopback: CachedClient,
 }
 
 impl HttpClient {
     pub(crate) fn new() -> Self {
-        Self {
-            https: build(Client::builder().https_only(true)),
-            loopback: build(Client::builder().no_proxy().resolve_to_addrs(
-                "localhost",
-                &LOCALHOST_ADDRESSES.map(|address| SocketAddr::new(address, 0)),
-            )),
-        }
+        Self::default()
     }
 
     pub(crate) fn post(&self, url: &str) -> Result<RequestBuilder> {
         let (client, url) = match Endpoint::parse(url)? {
-            Endpoint::Https(url) => (&self.https, url),
-            Endpoint::LoopbackHttp(url) => (&self.loopback, url),
+            Endpoint::Https(url) => (
+                self.https
+                    .get_or_init(|| build(Client::builder().https_only(true))),
+                url,
+            ),
+            Endpoint::LoopbackHttp(url) => (
+                self.loopback.get_or_init(|| {
+                    build(Client::builder().no_proxy().resolve_to_addrs(
+                        "localhost",
+                        &LOCALHOST_ADDRESSES.map(|address| SocketAddr::new(address, 0)),
+                    ))
+                }),
+                url,
+            ),
         };
         let client = client.as_ref().map_err(|error| {
             InferenceError::Config(format!("could not build provider HTTP client: {error}"))
