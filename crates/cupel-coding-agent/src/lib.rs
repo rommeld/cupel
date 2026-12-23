@@ -33,5 +33,6 @@ pub mod truncate;
 pub mod undo;
 pub mod update;
 pub mod usage;
+pub mod worker_tools;
 pub mod workspace_execution;
 pub mod workspace_worker;

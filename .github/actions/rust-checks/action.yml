@@ -28,6 +28,11 @@ runs:
     - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
       with:
         python-version: '3.13'
+    - name: Test Linear delivery with the ACP binary
+      shell: bash
+      env:
+        CUPEL_LINEAR_TEST_ACP: target/debug/cupel-acp
+      run: python3 -m unittest discover -s packaging -p test_linear_agent.py -v
     - name: Test MCP code mode with the pinned worker
       shell: bash
       run: |
