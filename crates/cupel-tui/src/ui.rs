@@ -3007,6 +3007,21 @@ events = true
     async fn plugin_popup_reviews_the_last_event_filter_row_before_saving() {
         use std::time::Duration;
 
+        async fn wait_for_plugin_load(app: &mut App) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let event = app.next_event().await;
+                    let loaded = matches!(event, crate::app::AppEvent::PluginEvents(_));
+                    app.on_event(event).await;
+                    if loaded {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for the plugin popup to load");
+        }
+
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("long-project-directory-".repeat(7));
         let mut app = event_plugin_app(&root).await;
@@ -3017,19 +3032,13 @@ events = true
         }
         assert!(draw(&mut app, 100, 26).contains("Browse event types"));
         press(&mut app, KeyCode::Enter);
-        let event = tokio::time::timeout(Duration::from_secs(5), app.next_event())
-            .await
-            .unwrap();
-        app.on_event(event).await;
+        wait_for_plugin_load(&mut app).await;
         press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Char('n'));
         let args = format!("{{\"region\":\"{}ZONE-END\"}}", "x".repeat(120));
         app.on_terminal_event(Event::Paste(args));
         press(&mut app, KeyCode::Enter);
-        let event = tokio::time::timeout(Duration::from_secs(5), app.next_event())
-            .await
-            .unwrap();
-        app.on_event(event).await;
+        wait_for_plugin_load(&mut app).await;
 
         let screen = draw(&mut app, 38, 15);
         assert!(!screen.contains("Y save"), "{screen}");
