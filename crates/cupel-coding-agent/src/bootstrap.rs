@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use tokio::sync::Mutex;
@@ -164,10 +164,102 @@ pub(crate) async fn load_with_mcp(
         Option<BTreeSet<String>>,
     ) -> Result<McpSession, StartupError>,
 ) -> Ingredients {
+    let (mut ingredients, discovery) = prepare(cwd, home, registry, frontend).await;
+    let (mut mcp, (models, warnings)) = tokio::join!(
+        discovery.mcp.finish(load_mcp),
+        discovery.ollama.load(registry),
+    );
+    ingredients.models.extend(models);
+    ingredients.warnings.extend(warnings);
+    ingredients.warnings.append(&mut mcp.warnings);
+    ingredients.skills = mcp.skills;
+    ingredients.plugins = mcp.plugins;
+    ingredients.hooks.skill_policy = ingredients.plugins.skill_policy();
+    ingredients.tools.extend(ingredients.plugins.tool());
+    ingredients
+}
+
+/// Discovery that can run after the frontend is ready to accept input.
+pub struct Discovery {
+    pub mcp: McpDiscovery,
+    pub ollama: crate::models::OllamaDiscovery,
+}
+
+pub struct McpDiscovery {
+    workspace: WorkspaceExecution,
+    defaults: Option<BTreeSet<String>>,
+    approval: Option<tokio::sync::mpsc::UnboundedSender<crate::tools::ask_user::PendingQuestion>>,
+    skills: Vec<Skill>,
+}
+
+pub struct DiscoveredMcp {
+    pub plugins: Plugins,
+    pub skills: Vec<Skill>,
+    pub warnings: Vec<String>,
+}
+
+impl DiscoveredMcp {
+    pub fn bind_session(&self, recorder: &crate::session::SessionRecorder) {
+        self.plugins.bind(recorder);
+    }
+}
+
+impl McpDiscovery {
+    pub async fn load(self, home: Option<&Path>, cwd: &Path) -> DiscoveredMcp {
+        self.finish(async |workspace, defaults| {
+            McpSession::load(
+                home,
+                cwd,
+                &mut SessionOverrides::default(),
+                workspace,
+                defaults,
+            )
+            .await
+        })
+        .await
+    }
+
+    async fn finish(
+        self,
+        load_mcp: impl AsyncFnOnce(
+            WorkspaceExecution,
+            Option<BTreeSet<String>>,
+        ) -> Result<McpSession, StartupError>,
+    ) -> DiscoveredMcp {
+        let Self {
+            workspace,
+            defaults,
+            approval,
+            mut skills,
+        } = self;
+        let (plugins, warnings) = match load_mcp(workspace, defaults).await {
+            Ok(mut mcp) => {
+                let warnings = mcp.warnings().collect();
+                mcp.configure_skills(&mut skills, approval).await;
+                (Plugins::new(mcp), warnings)
+            }
+            Err(error) => (Plugins::default(), vec![error.to_string()]),
+        };
+        DiscoveredMcp {
+            plugins,
+            skills,
+            warnings,
+        }
+    }
+}
+
+/// Local session ingredients. The caller must finish MCP discovery and bind
+/// its result before sending the first request.
+pub async fn prepare(
+    cwd: &Path,
+    home: Option<&Path>,
+    registry: &cupel_core::provider::Registry,
+    frontend: Frontend,
+) -> (Ingredients, Discovery) {
     let workspace_execution = WorkspaceExecution::open();
     let roots = crate::resources::roots_for(home.map(Path::to_path_buf), cwd);
     let templates = crate::commands::load_prompt_templates(&roots);
-    let (mut skills, skill_warnings) = skills::discover(home, cwd);
+    let (skills, skill_warnings) = skills::discover(home, cwd);
     let (instructions, context_files, guide_warnings) =
         InstructionCache::load(&roots, &skills).await;
     let instructions = Arc::new(Mutex::new(instructions));
@@ -188,15 +280,12 @@ pub(crate) async fn load_with_mcp(
             None
         }
     };
-    let ((models, model_warnings), mcp) = tokio::join!(
-        crate::models::build_catalog(registry, home, cwd, &home_settings),
-        load_mcp(workspace_execution, mcp_defaults),
-    );
-    warnings.extend(model_warnings);
+    let (models, ollama) =
+        crate::models::prepare_catalog(registry, home, cwd, &home_settings, &mut warnings);
     let (guard, guard_warnings) = BashGuard::from_config(home, cwd);
     warnings.extend(guard_warnings);
     let settings = Settings::layered(home_settings, project_settings);
-    let mut hooks = SessionHooks::new(
+    let hooks = SessionHooks::new(
         guard,
         LoopKiller::new(settings.loop_killer_max_repeats()),
         home.map(Path::to_path_buf),
@@ -217,34 +306,20 @@ pub(crate) async fn load_with_mcp(
         Frontend::Tui => Some(AskUserTool::new()),
         Frontend::Plain => None,
     };
-    let plugins = match mcp {
-        Ok(mut mcp) => {
-            warnings.extend(mcp.warnings());
-            mcp.configure_skills(&mut skills, ask_user.as_ref().map(|(ask, _)| ask.sender()))
-                .await;
-            Plugins::new(mcp)
-        }
-        Err(error) => {
-            warnings.push(error.to_string());
-            Plugins::default()
-        }
+    let mcp = McpDiscovery {
+        workspace: workspace_execution,
+        defaults: mcp_defaults,
+        approval: ask_user.as_ref().map(|(ask, _)| ask.sender()),
+        skills: skills.clone(),
     };
-    hooks.skill_policy = plugins.skill_policy();
-    if let Some(tool) = plugins.tool() {
-        tools.push(tool);
-    }
     let questions = ask_user.map(|(tool, questions)| {
         tools.push(Arc::new(tool));
         questions
     });
     // Full descriptions travel in the tool schemas.
-    let tool_names: Vec<&str> = tools
-        .iter()
-        .map(|tool| tool.name())
-        .filter(|name| *name != "mcp")
-        .collect();
+    let tool_names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
 
-    Ingredients {
+    let ingredients = Ingredients {
         base_system_prompt: system_prompt::build_system_prompt(cwd, &tool_names, &context_files),
         skills,
         context_files,
@@ -256,9 +331,10 @@ pub(crate) async fn load_with_mcp(
         warnings,
         questions,
         workspace_execution,
-        plugins,
+        plugins: Plugins::default(),
         instructions,
-    }
+    };
+    (ingredients, Discovery { mcp, ollama })
 }
 
 /// The coding tools available to a session.
@@ -303,7 +379,7 @@ pub struct SessionHooks {
     guard: BashGuard,
     loop_killer: LoopKiller,
     home: Option<PathBuf>,
-    http: reqwest::Client,
+    http: OnceLock<reqwest::Client>,
     undo: Option<Arc<crate::undo::UndoJournal>>,
     worker: Option<Arc<crate::workspace_worker::Client>>,
     skill_policy: Option<Arc<SkillPolicy>>,
@@ -317,7 +393,7 @@ impl SessionHooks {
             guard,
             loop_killer,
             home,
-            http: reqwest::Client::new(),
+            http: OnceLock::new(),
             undo: None,
             worker: None,
             skill_policy: None,
@@ -362,7 +438,11 @@ impl AgentHooks for SessionHooks {
         if provider != cupel_core::types::Provider::OPENAI_CODEX {
             return None;
         }
-        crate::auth::openai_codex_access_token(self.home.as_deref(), &self.http).await
+        crate::auth::openai_codex_access_token(
+            self.home.as_deref(),
+            self.http.get_or_init(reqwest::Client::new),
+        )
+        .await
     }
     async fn before_tool_call(
         &self,

@@ -18,17 +18,22 @@ use crate::theme::Theme;
 /// Ask once per canonical project and persist either answer in cupel home.
 /// There is no CLI auto trust flag, noninteractive startup stays restricted
 /// unless an earlier interactive decision explicitly granted trust.
-pub fn confirm(home: Option<&Path>, cwd: &Path, theme: &Theme) -> std::io::Result<()> {
+pub fn confirm(
+    home: Option<&Path>,
+    cwd: &Path,
+    theme: impl FnOnce() -> std::sync::Arc<Theme>,
+) -> std::io::Result<()> {
     if decision(home, cwd).is_some() {
         return Ok(());
     }
+    let theme = theme();
     let mut terminal = ratatui::init();
     let result = (|| {
         // Pasted tabs/newlines are an Paste, not consent keystrokes.
         execute!(std::io::stdout(), EnableBracketedPaste)?;
         let mut selected = ProjectTrust::Restricted;
         loop {
-            terminal.draw(|frame| render(frame, cwd, selected, theme))?;
+            terminal.draw(|frame| render(frame, cwd, selected, &theme))?;
             if let Event::Key(key) = event::read()? {
                 match on_key(&mut selected, key) {
                     Some(Answer::Save(trust)) => return Ok(trust),

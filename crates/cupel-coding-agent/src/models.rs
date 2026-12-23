@@ -18,10 +18,9 @@
 //! `ANTHROPIC_AUTH_TOKEN`) rewrite every `anthropic` row, see
 //! `AnthropicEnv`. Exported variables beat file config, as for keys.
 //!
-//! The catalog is resolved once at startup in `run()` (discovery is a
-//! network call, the TUI's key handlers are synchronous) and threaded to
-//! the frontends via `SessionMeta.models`.
+//! The TUI can use the configured catalog before the network probe finishes.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use cupel_core::types::Model;
@@ -242,30 +241,36 @@ impl AnthropicEnv {
     }
 }
 
-/// The full startup catalog, built ins, user layers, then ollama
-/// discovery for ids not already defined. Async because discovery is a
-/// (bounded, fail soft) network probe. Returns the catalog and load warnings.
-pub async fn build_catalog(
+pub(crate) fn prepare_catalog(
     registry: &cupel_core::provider::Registry,
     home: Option<&Path>,
     cwd: &Path,
     settings: &Settings,
-) -> (Vec<Model>, Vec<String>) {
-    let mut warnings = Vec::new();
+    warnings: &mut Vec<String>,
+) -> (Vec<Model>, OllamaDiscovery) {
     let mut layers = vec![cupel_core::catalog::builtin_models()];
-    layers.extend(load_user_models(home, cwd, settings, &mut warnings));
+    layers.extend(load_user_models(home, cwd, settings, warnings));
     let mut merged = merge_models(layers);
     AnthropicEnv::from_env().apply(&mut merged);
 
-    // Discovered models rank below everything explicit, only ids nobody
-    // defined get appended.
-    let host = crate::ollama::ollama_host();
-    for model in crate::ollama::discover(&host).await {
-        if !merged.iter().any(|m| m.id == model.id) {
-            merged.push(model);
-        }
+    let discovery = OllamaDiscovery(merged.iter().map(|model| model.id.clone()).collect());
+    (filter_registered(merged, registry, warnings), discovery)
+}
+
+/// A bounded probe that only returns models not already defined locally.
+pub struct OllamaDiscovery(BTreeSet<String>);
+
+impl OllamaDiscovery {
+    pub async fn load(
+        mut self,
+        registry: &cupel_core::provider::Registry,
+    ) -> (Vec<Model>, Vec<String>) {
+        let host = crate::ollama::ollama_host();
+        let mut models = crate::ollama::discover(&host).await;
+        models.retain(|model| self.0.insert(model.id.clone()));
+        let mut warnings = Vec::new();
+        (filter_registered(models, registry, &mut warnings), warnings)
     }
-    (filter_registered(merged, registry, &mut warnings), warnings)
 }
 
 /// The help output catalog, built ins + user layers, no network probe (help

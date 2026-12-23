@@ -16,7 +16,7 @@
 //! mutates a run's private context snapshot). Resume replays the full
 //! conversation and restores accepted ReFold checkpoints from local records.
 
-use std::io::Write as _;
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 
 use cupel_agent::AgentMessage;
@@ -105,13 +105,7 @@ const LABEL_MAX_CHARS: usize = 60;
 /// transcript must not hide the rest of the listing.
 #[must_use]
 pub fn list_sessions_in(dir: &Path) -> Vec<SessionSummary> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new(); // no sessions dir yet = nothing to list
-    };
-    let mut sessions: Vec<SessionSummary> = entries
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|ext| ext == "jsonl"))
+    let mut sessions: Vec<SessionSummary> = transcript_paths(dir)
         .filter_map(|path| match read_transcript(&path) {
             Ok((header, messages)) => Some(summarize(path, &header, &messages)),
             Err(e) => {
@@ -124,45 +118,100 @@ pub fn list_sessions_in(dir: &Path) -> Vec<SessionSummary> {
     sessions
 }
 
+fn transcript_paths(dir: &Path) -> impl Iterator<Item = PathBuf> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+}
+
+pub struct OpeningPrompt {
+    pub started_at: u64,
+    pub prompt: String,
+    pub label: String,
+}
+
+/// Read only through the first user message for completion. Resume validates
+/// the full transcript separately, and `/sessions` still counts all messages.
+#[must_use]
+pub fn opening_prompts_in(dir: &Path) -> Vec<OpeningPrompt> {
+    let mut prompts: Vec<_> = transcript_paths(dir)
+        .filter(|path| path.is_file())
+        .filter_map(|path| match read_opening_prompt(&path) {
+            Ok(prompt) => prompt,
+            Err(error) => {
+                tracing::warn!(path = %path.display(), "skipping unreadable transcript: {error}");
+                None
+            }
+        })
+        .collect();
+    prompts.sort_by_key(|row| std::cmp::Reverse(row.started_at));
+    prompts
+}
+
+fn read_opening_prompt(path: &Path) -> Result<Option<OpeningPrompt>, String> {
+    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut lines = BufReader::new(file).lines();
+    let first = lines
+        .next()
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    let header = parse_header(first.as_deref())?;
+    for (index, line) in lines.enumerate() {
+        let line = line.map_err(|error| error.to_string())?;
+        if let Some(message) = parse_message_line(&line, index + 2)
+            && let Some(prompt) = user_prompt(&message)
+        {
+            let prompt = normalize_prompt(&prompt);
+            return Ok((!prompt.is_empty()).then(|| OpeningPrompt {
+                started_at: header.started_at,
+                label: prompt_label(&prompt),
+                prompt,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+fn user_prompt(message: &AgentMessage) -> Option<String> {
+    let AgentMessage::Llm(cupel_core::types::Message::User(user)) = message else {
+        return None;
+    };
+    Some(match &user.content {
+        cupel_core::types::UserContentBody::Text(text) => text.clone(),
+        cupel_core::types::UserContentBody::Blocks(blocks) => blocks
+            .iter()
+            .filter_map(|block| match block {
+                cupel_core::types::UserContent::Text(text) => Some(text.text.as_str()),
+                cupel_core::types::UserContent::Image(_) => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+    })
+}
+
 /// Derive a listing row from a parsed transcript.
 fn summarize(
     path: PathBuf,
     header: &TranscriptHeader,
     messages: &[AgentMessage],
 ) -> SessionSummary {
-    // The first LLM user message is the session's opening prompt.
-    let prompt = messages
-        .iter()
-        .find_map(|m| match m {
-            AgentMessage::Llm(cupel_core::types::Message::User(user)) => match &user.content {
-                cupel_core::types::UserContentBody::Text(text) => Some(text.clone()),
-                cupel_core::types::UserContentBody::Blocks(blocks) => Some(
-                    blocks
-                        .iter()
-                        .filter_map(|block| match block {
-                            cupel_core::types::UserContent::Text(text) => Some(text.text.as_str()),
-                            cupel_core::types::UserContent::Image(_) => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                ),
-            },
-            _ => None,
-        })
-        .unwrap_or_default();
-    let prompt = normalize_prompt(&prompt);
-    // Truncate on character boundaries (a byte slice could split a multi byte
-    // character and panic). Searching always uses the full opening prompt.
-    let label: String = prompt.chars().take(LABEL_MAX_CHARS).collect();
+    let prompt = normalize_prompt(&messages.iter().find_map(user_prompt).unwrap_or_default());
     SessionSummary {
         id: header.session_id.clone(),
         path,
+        label: prompt_label(&prompt),
         prompt,
         started_at: header.started_at,
         model: header.model.clone(),
         message_count: messages.len(),
-        label,
     }
+}
+
+fn prompt_label(prompt: &str) -> String {
+    prompt.chars().take(LABEL_MAX_CHARS).collect()
 }
 
 fn normalize_prompt(prompt: &str) -> String {
@@ -247,8 +296,16 @@ fn read_transcript(path: &Path) -> Result<(TranscriptHeader, Vec<AgentMessage>),
     let content = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read transcript {}: {e}", path.display()))?;
     let mut lines = content.lines();
+    let header = parse_header(lines.next())?;
+    let messages = lines
+        .enumerate()
+        .filter_map(|(i, line)| parse_message_line(line, i + 2))
+        .collect();
+    Ok((header, messages))
+}
 
-    let header_line = lines.next().ok_or("transcript is empty")?;
+fn parse_header(line: Option<&str>) -> Result<TranscriptHeader, String> {
+    let header_line = line.ok_or("transcript is empty")?;
     let header: TranscriptHeader = serde_json::from_str(header_line)
         .map_err(|e| format!("transcript header is not readable: {e}"))?;
     if header.version != TRANSCRIPT_VERSION {
@@ -257,19 +314,20 @@ fn read_transcript(path: &Path) -> Result<(TranscriptHeader, Vec<AgentMessage>),
             header.version
         ));
     }
+    Ok(header)
+}
 
-    let mut messages = Vec::new();
-    for (i, line) in lines.enumerate() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        match serde_json::from_str::<AgentMessage>(line) {
-            Ok(message) => messages.push(message),
-            // +2, 1 based and the header consumed line 1.
-            Err(e) => tracing::warn!(line = i + 2, "skipping malformed transcript line: {e}"),
+fn parse_message_line(line: &str, number: usize) -> Option<AgentMessage> {
+    if line.trim().is_empty() {
+        return None;
+    }
+    match serde_json::from_str(line) {
+        Ok(message) => Some(message),
+        Err(e) => {
+            tracing::warn!(line = number, "skipping malformed transcript line: {e}");
+            None
         }
     }
-    Ok((header, messages))
 }
 
 /// Owns one session's transcript file, hook dispatch, and live tool state.

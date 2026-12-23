@@ -1,0 +1,225 @@
+"""Measure editor paint and first-request readiness with isolated fixtures."""
+
+import argparse
+import importlib.util
+import json
+import math
+from pathlib import Path
+import platform
+import re
+import socket
+import statistics
+import sys
+import tempfile
+import time
+
+spec = importlib.util.spec_from_file_location(
+    "installation_probe", Path(__file__).with_name("probe-macos-installation.py"))
+probe = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(probe)
+
+MCP = '''\
+import json, socket, sys, time
+
+delay = sys.argv[1]
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request["method"]
+    if method == "server/discover":
+        if not delay.startswith("gate:"):
+            time.sleep(float(delay))
+        result = {"supportedVersions": ["2026-07-28"], "capabilities": {"tools": {}}}
+    elif method == "initialize":
+        time.sleep(float(delay))
+        result = {"protocolVersion": request["params"]["protocolVersion"],
+                  "serverInfo": {"name": "Fixture"}, "capabilities": {"tools": {}}}
+    elif method == "notifications/initialized":
+        continue
+    elif method == "tools/list":
+        if delay.startswith("gate:"):
+            with socket.create_connection(("127.0.0.1", int(delay[5:])), timeout=10) as gate:
+                gate.recv(1)
+        result = {"tools": [{"name": "fixture_lookup", "inputSchema": {"type": "object"},
+                             "annotations": {"readOnlyHint": True}}]}
+    else:
+        raise ValueError(method)
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+'''
+CSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
+REPLY = "fixture responded"
+SKILL = "startup fixture skill description"
+
+
+class Inference(probe.Inference):
+    def do_GET(self):
+        probe.require(self.path == "/api/tags", f"unexpected GET {self.path}")
+        time.sleep(self.server.ollama_delay)
+        body = b'{"models":[{"name":"fixture"},{"name":"fixture-ollama"}]}'
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # The editor may quit before the optional probe finishes.
+
+    def check_request(self, body):
+        self.server.arrivals.append(time.monotonic())
+        probe.require(any(message["role"] in ("system", "developer") and SKILL in message["content"]
+                          for message in body["messages"]), "first request is missing the configured skill")
+
+
+def make_history(home, workspace, count, size):
+    slug = re.sub(r"[^a-zA-Z0-9_-]", "-", str(workspace))
+    directory = home / "sessions" / slug
+    directory.mkdir(parents=True)
+    tail = json.dumps({"kind": "fixture", "timestamp": 0, "payload": "x" * (size - 80)})
+    opening = json.dumps({"role": "user", "timestamp": 0, "content": "opening prompt fixture"})
+    for i in range(count):
+        key = f"history-{i}"
+        header = {"version": 1, "sessionId": key, "cwd": str(workspace), "model": "fixture",
+                  "startedAt": i}
+        (directory / f"{key}.jsonl").write_text(f"{json.dumps(header)}\n{opening}\n{tail}\n")
+
+
+def configure_mcp(home, script, delay):
+    command = json.dumps(sys.executable)
+    argv = json.dumps([str(script), str(delay)])
+    (home / "config.toml").write_text(
+        f'[mcp]\ndefault = ["fixture"]\n[mcp.servers.fixture]\ncommand = {command}\nargs = {argv}\n')
+
+
+def check(binary, root):
+    home = root / "home"
+    workspace = root / "workspace"
+    home.mkdir()
+    workspace.mkdir()
+    script = root / "mcp.py"
+    script.write_text(MCP)
+    prompt = b"startup-check-prompt"
+    draft = b"draft-kept-during-discovery"
+    with probe.loopback(Inference) as server, socket.create_server(("127.0.0.1", 0)) as gate:
+        probe.configure(home, server, [workspace])
+        skills = home / "skills" / "startup-fixture"
+        skills.mkdir(parents=True)
+        (skills / "SKILL.md").write_text(f"---\nname: startup-fixture\ndescription: {SKILL}\n---\n")
+        configure_mcp(home, script, f"gate:{gate.getsockname()[1]}")
+        server.scripts[prompt.decode()] = ([], REPLY)
+        server.operations[prompt.decode()] = ["describe", "call"]
+        server.arrivals = []
+        gate.settimeout(4)
+        for submit in (True, False):
+            with probe.open_terminal(binary, home, workspace) as term:
+                child, pending, wait_for, write, editor_ready, _ = term
+                wait_for(editor_ready, "raw editor while MCP is blocked", timeout=4)
+                with gate.accept()[0] as connection:
+                    def visible(text):
+                        return text in CSI.sub(b"", pending)
+
+                    write(prompt)
+                    wait_for(lambda: visible(prompt), "unsubmitted prompt to appear", timeout=4)
+                    if submit:
+                        pending.clear()
+                        write(b"\r")
+                        wait_for(lambda: visible(b"Connecting MCP servers"), "early submission wait", timeout=4)
+                        pending.clear()
+                        write(draft)
+                        wait_for(lambda: visible(draft), "editing during the wait", timeout=4)
+                        probe.require(not server.arrivals, "request started before discovery")
+                        connection.sendall(b"1")
+                        wait_for(lambda: visible(REPLY.encode()) or server.errors, "fixture reply", timeout=4)
+                        probe.require(not server.errors, str(server.errors))
+                        wait_for(lambda: b"\x1b]7501;state=done:" in pending, "turn completion", timeout=4)
+                        pending.clear()
+                        write(b"\x01!")  # Home, then insert before the existing draft.
+                        wait_for(lambda: visible(b"!" + draft), "draft retained after discovery", timeout=4)
+                    write(b"\x03")
+                    wait_for(lambda: child.poll() is not None, "clean exit", timeout=1.5)
+                    probe.require(child.returncode == 0, f"exit={child.returncode}")
+        probe.require(len(server.arrivals) == 1, f"expected one request, got {len(server.arrivals)}")
+
+
+def measure(binary, home, workspace, server, marker, mcp, ollama):
+    server.scripts[marker] = ([], REPLY)
+    server.operations[marker] = ["describe", "call"] if mcp else None
+    server.arrivals = []
+    server.ollama_delay = ollama
+    env = {"OLLAMA_HOST": f"http://127.0.0.1:{server.server_port}"}
+    with probe.open_terminal(binary, home, workspace, env=env) as term:
+        child, pending, wait_for, write, editor_ready, started = term
+        wait_for(editor_ready, "raw editor with echo off")
+        pending.clear()
+        write(marker.encode())
+        wait_for(lambda: marker.encode() in CSI.sub(b"", pending), "editor to paint unsubmitted text")
+        first_input = time.monotonic()
+        pending.clear()
+        submitted = time.monotonic()
+        write(b"\r")
+        wait_for(lambda: REPLY.encode() in CSI.sub(b"", pending) or server.errors,
+                 "first fixture response")
+        probe.require(not server.errors, str(server.errors))
+        write(b"\x04")
+        wait_for(lambda: child.poll() is not None, "clean exit")
+        probe.require(child.returncode == 0, f"exit={child.returncode}")
+    probe.require(len(server.arrivals) == 1, f"expected one request, got {len(server.arrivals)}")
+    (arrival,) = server.arrivals
+    return tuple((end - start) * 1000 for end, start in
+                 [(first_input, started), (arrival, started), (arrival, submitted)])
+
+
+def run(args, root):
+    cases = [
+        ("control", False, 0, 0),
+        ("large history", True, 0, 0),
+        ("delayed MCP", False, args.mcp_delay, 0),
+        ("history + MCP", True, args.mcp_delay, 0),
+        ("history + MCP + stalled Ollama", True, args.mcp_delay, 0.4),
+    ]
+    script = root / "mcp.py"
+    script.write_text(MCP)
+    print(f"{platform.platform()} · {args.binary} · 120×35 PTY · {args.runs} measured launches/case")
+    print("Case                               Editor (ms)      Request (ms)      Submit → request (ms)")
+    print("                                   median / p95     median / p95      median / p95")
+    with probe.loopback(Inference) as server:
+        for case, (label, history, mcp, ollama) in enumerate(cases):
+            home = root / f"home-{case}"
+            workspace = root / f"workspace-{case}"
+            home.mkdir()
+            workspace.mkdir()
+            probe.configure(home, server, [workspace])
+            skills = home / "skills" / "startup-fixture"
+            skills.mkdir(parents=True)
+            (skills / "SKILL.md").write_text(f"---\nname: startup-fixture\ndescription: {SKILL}\n---\n")
+            if history:
+                make_history(home, workspace, args.history_count, args.history_bytes)
+            if mcp:
+                configure_mcp(home, script, mcp)
+            samples = [measure(args.binary, home, workspace, server, f"startup{case}mark{i}", mcp, ollama)
+                       for i in range(args.runs + 1)][1:]  # One warm-up launch per case.
+            columns = [f"{statistics.median(values):7.1f} / {sorted(values)[math.ceil(.95 * len(values)) - 1]:7.1f}"
+                       for values in zip(*samples)]
+            print(f"{label:<33}" + "  ".join(columns), flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path, help="path to the release or installed cupel executable")
+    parser.add_argument("--check", action="store_true", help="check early submission and quit with gated MCP")
+    parser.add_argument("--runs", type=int, default=20)
+    parser.add_argument("--mcp-delay", type=float, default=1.25, help="seconds, below discovery timeout")
+    parser.add_argument("--history-count", type=int, default=433)
+    parser.add_argument("--history-bytes", type=int, default=590_000)
+    args = parser.parse_args()
+    if args.runs < 1 or args.history_count < 1 or args.history_bytes < 100 or not 0 < args.mcp_delay < 2:
+        parser.error("use positive run/history counts, history bytes ≥100, and 0 < MCP delay < 2 s")
+    args.binary = args.binary.resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix="cupel-startup-") as directory:
+        root = Path(directory).resolve()
+        if args.check:
+            check(args.binary, root)
+        else:
+            run(args, root)
+
+
+if __name__ == "__main__":
+    main()

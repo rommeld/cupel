@@ -719,6 +719,14 @@ fn input_inner(area: Rect) -> Rect {
 fn render_activity(frame: &mut Frame<'_>, app: &App, area: Rect, theme: &Theme) {
     if app.question.is_some() {
         frame.render_widget(Line::styled(" ? Your answer", theme.question), area);
+    } else if app.waiting_for_mcp() {
+        frame.render_widget(
+            Line::styled(
+                " Connecting MCP servers · Esc to edit submitted prompt",
+                theme.notice,
+            ),
+            area,
+        );
     } else if app.is_running() {
         let elapsed = app
             .run_started
@@ -2072,6 +2080,39 @@ pub(crate) mod tests {
             },
             recorder,
         )
+    }
+
+    #[tokio::test]
+    async fn hot_reload_completes_the_opening_prompt_without_reading_the_tail() {
+        use std::io::Write as _;
+        use std::time::Duration;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut app = test_app_with_home(root.path(), "completion");
+        let dir = app.recorder.sessions_dir().unwrap();
+        std::fs::create_dir_all(dir).unwrap();
+        let value = format!("{} find the 登录 bug", "é".repeat(65));
+        let header = serde_json::json!({"version": 1, "sessionId": "saved",
+            "cwd": app.meta.cwd, "model": "test-model", "startedAt": 0});
+        let opening = serde_json::json!({"role": "user", "timestamp": 0, "content": [
+            {"type": "text", "text": "é".repeat(65)},
+            {"type": "text", "text": "find  the\n登录 bug"},
+        ]});
+        let path = dir.join("saved.jsonl");
+        let mut file = std::fs::File::create(&path).unwrap();
+        writeln!(file, "{header}\n{opening}").unwrap();
+        file.write_all(b"\xff\n").unwrap();
+        assert!(cupel_coding_agent::session::load_transcript(&path).is_err());
+
+        type_text(&mut app, "/hot-reload find the 登录");
+        let event = tokio::time::timeout(Duration::from_secs(3), app.next_event())
+            .await
+            .expect("opening prompt completion loads on demand");
+        app.on_event(event).await;
+        let (rows, _) = app.autocomplete.visible().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].value, value);
+        assert_eq!(rows[0].display, format!("1970-01-01  {}", "é".repeat(60)));
     }
 
     #[tokio::test]
