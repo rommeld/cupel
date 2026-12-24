@@ -1,6 +1,7 @@
 """Measure editor paint and first-request readiness with isolated fixtures."""
 
 import argparse
+import codecs
 import importlib.util
 import json
 import math
@@ -12,6 +13,7 @@ import statistics
 import sys
 import tempfile
 import time
+import unicodedata
 
 spec = importlib.util.spec_from_file_location(
     "installation_probe", Path(__file__).with_name("probe-macos-installation.py"))
@@ -45,9 +47,65 @@ for line in sys.stdin:
         raise ValueError(method)
     print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
 '''
-CSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
+TERMINAL_TOKEN = re.compile(
+    r"\x1b\[([0-?]*)[ -/]*([@-~])|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+    r"|[^\x00-\x1f\x7f]+|[\x00-\x1a\x1c-\x1f\x7f]"
+)
 REPLY = "fixture responded"
 SKILL = "startup fixture skill description"
+
+
+class Screen:
+    """Apply the cursor-addressed frame diffs emitted by the benchmark TUI."""
+
+    def __init__(self, watch=None):
+        self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self.pending = ""
+        self.watch = watch
+        self.seen_watch = False
+        self.clear()
+
+    def clear(self):
+        self.rows = [[" "] * 120 for _ in range(35)]
+        self.row = self.column = 0
+
+    def __contains__(self, text):
+        return any(text in "".join(row) for row in self.rows)
+
+    def feed(self, chunk):
+        data = self.pending + self.decoder.decode(chunk)
+        offset = 0
+        while match := TERMINAL_TOKEN.match(data, offset):
+            offset = match.end()
+            token = match[0]
+            params, command = match.groups()
+            if command in ("H", "f"):
+                row, _, column = params.partition(";")
+                self.row = min(len(self.rows) - 1, max(0, int(row or 1) - 1))
+                self.column = min(len(self.rows[0]) - 1, max(0, int(column or 1) - 1))
+            elif (command, params) in (("h", "?1049"), ("l", "?1049"), ("J", "2")):
+                self.clear()
+            elif token == "\r":
+                self.column = 0
+            elif token == "\n":
+                self.row = min(len(self.rows) - 1, self.row + 1)
+            elif token[0] >= " " and token != "\x7f":
+                row = self.rows[self.row]
+                for char in token:
+                    if self.column >= len(row):
+                        break  # ratatui positions the cursor explicitly for the next row
+                    if unicodedata.combining(char):
+                        if self.column:
+                            row[self.column - 1] += char
+                        continue
+                    row[self.column] = char
+                    self.column += 1
+                    if unicodedata.east_asian_width(char) in ("W", "F") and self.column < len(row):
+                        row[self.column] = " "
+                        self.column += 1
+                if self.watch and not self.seen_watch:
+                    self.seen_watch = self.watch in "".join(row)
+        self.pending = data[offset:]
 
 
 class Inference(probe.Inference):
@@ -122,12 +180,13 @@ def check(binary, root, scenario):
             hook.write_text('#!/bin/sh\ncat >> hooks.jsonl\nprintf "\\n" >> hooks.jsonl\n')
             hook.chmod(0o700)
         for dispatch in (True, False):
-            with probe.open_terminal(binary, home, workspace) as term:
+            screen = Screen()
+            with probe.open_terminal(binary, home, workspace, observe=screen.feed) as term:
                 child, pending, wait_for, write, editor_ready, _ = term
                 wait_for(editor_ready, "raw editor while MCP is blocked", timeout=4)
                 with gate.accept()[0] as connection:
                     def visible(text):
-                        return text in CSI.sub(b"", pending)
+                        return text.decode() in screen
 
                     write(prompt)
                     wait_for(lambda: visible(prompt), "unsubmitted prompt to appear", timeout=4)
@@ -172,15 +231,15 @@ def check(binary, root, scenario):
 def check_reload(binary, home, workspace, script, gate, delay):
     for finish in (True, False):
         configure_mcp(home, script, delay, "stale-fixture")
-        output = bytearray()
-        with probe.open_terminal(binary, home, workspace, observe=output.extend) as term:
+        screen = Screen(watch="stale-fixture")
+        with probe.open_terminal(binary, home, workspace, observe=screen.feed) as term:
             child, pending, wait_for, write, editor_ready, _ = term
             wait_for(editor_ready, "raw editor before reload", timeout=4)
             with gate.accept()[0] as stale:
                 configure_mcp(home, script, delay, "fresh-fixture")
                 pending.clear()
                 write(b"/hot-reload")
-                wait_for(lambda: b"/hot-reload" in CSI.sub(b"", pending), "reload command typed", timeout=4)
+                wait_for(lambda: "/hot-reload" in screen, "reload command typed", timeout=4)
                 write(b"\r")
                 with gate.accept()[0] as replacement:
                     stale.settimeout(2)
@@ -188,15 +247,14 @@ def check_reload(binary, home, workspace, script, gate, delay):
                     pending.clear()
                     draft = b"editing-during-replacement"
                     write(draft)
-                    wait_for(lambda: draft in CSI.sub(b"", pending), "editor during replacement discovery", timeout=4)
+                    wait_for(lambda: draft.decode() in screen, "editor during replacement discovery", timeout=4)
                     if finish:
                         replacement.sendall(b"1")
-                        wait_for(lambda: b"fresh-fixture" in CSI.sub(b"", pending),
-                                 "replacement MCP status", timeout=4)
+                        wait_for(lambda: "fresh-fixture" in screen, "replacement MCP status", timeout=4)
                     write(b"\x03")
                     wait_for(lambda: child.poll() is not None, "clean exit during reload", timeout=1.5)
                     probe.require(child.returncode == 0, f"exit={child.returncode}")
-        probe.require(b"stale-fixture" not in CSI.sub(b"", output), "old MCP discovery result was installed")
+        probe.require(not screen.seen_watch, "old MCP discovery result was installed")
 
 
 def measure(binary, home, workspace, server, marker, mcp, ollama):
@@ -205,18 +263,18 @@ def measure(binary, home, workspace, server, marker, mcp, ollama):
     server.arrivals = []
     server.ollama_delay = ollama
     env = {"OLLAMA_HOST": f"http://127.0.0.1:{server.server_port}"}
-    with probe.open_terminal(binary, home, workspace, env=env) as term:
+    screen = Screen()
+    with probe.open_terminal(binary, home, workspace, env=env, observe=screen.feed) as term:
         child, pending, wait_for, write, editor_ready, started = term
         wait_for(editor_ready, "raw editor with echo off")
         pending.clear()
         write(marker.encode())
-        wait_for(lambda: marker.encode() in CSI.sub(b"", pending), "editor to paint unsubmitted text")
+        wait_for(lambda: marker in screen, "editor to paint unsubmitted text")
         first_input = time.monotonic()
         pending.clear()
         submitted = time.monotonic()
         write(b"\r")
-        wait_for(lambda: REPLY.encode() in CSI.sub(b"", pending) or server.errors,
-                 "first fixture response")
+        wait_for(lambda: REPLY in screen or server.errors, "first fixture response")
         probe.require(not server.errors, str(server.errors))
         write(b"\x04")
         wait_for(lambda: child.poll() is not None, "clean exit")

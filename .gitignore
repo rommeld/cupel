@@ -56,8 +56,6 @@
 !/packaging/
 !/packaging/**.py
 !/packaging/**.sh
-!/packaging/linear-agent.md
-!/packaging/linear-agent.Dockerfile
 !/packaging/tui-startup-benchmark.md
 !/packaging/protected/
 !/packaging/protected/*
