@@ -1040,6 +1040,64 @@
     }
   },
   {
+    "id": "us.anthropic.claude-sonnet-5-6",
+    "name": "Claude Sonnet 5.6 (Bedrock US)",
+    "api": "bedrock-converse-stream",
+    "provider": "amazon-bedrock",
+    "baseUrl": "",
+    "reasoning": true,
+    "thinkingLevelMap": {
+      "minimal": null,
+      "off": null
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "cost": {
+      "input": 2.2,
+      "output": 11.0,
+      "cachedRead": 0.11,
+      "cachedWrite": 2.75
+    },
+    "contextWindow": 1000000,
+    "maxTokens": 128000,
+    "compat": {
+      "forceAdaptiveThinking": true,
+      "prefixMismatchBehavior": "drop_block",
+      "supportsTemperature": false
+    }
+  },
+  {
+    "id": "in.anthropic.claude-sonnet-5-6",
+    "name": "Claude Sonnet 5.6 (Bedrock India)",
+    "api": "bedrock-converse-stream",
+    "provider": "amazon-bedrock",
+    "baseUrl": "",
+    "reasoning": true,
+    "thinkingLevelMap": {
+      "minimal": null,
+      "off": null
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "cost": {
+      "input": 2.2,
+      "output": 11.0,
+      "cachedRead": 0.11,
+      "cachedWrite": 2.75
+    },
+    "contextWindow": 1000000,
+    "maxTokens": 128000,
+    "compat": {
+      "forceAdaptiveThinking": true,
+      "prefixMismatchBehavior": "drop_block",
+      "supportsTemperature": false
+    }
+  },
+  {
     "id": "global.anthropic.claude-opus-5-6",
     "name": "Claude Opus 5.6 (Bedrock)",
     "api": "bedrock-converse-stream",
@@ -1059,6 +1117,35 @@
       "output": 20.0,
       "cachedRead": 0.2,
       "cachedWrite": 5.0
+    },
+    "contextWindow": 1000000,
+    "maxTokens": 128000,
+    "compat": {
+      "forceAdaptiveThinking": true,
+      "prefixMismatchBehavior": "drop_block",
+      "supportsTemperature": false
+    }
+  },
+  {
+    "id": "us.anthropic.claude-opus-5-6",
+    "name": "Claude Opus 5.6 (Bedrock US)",
+    "api": "bedrock-converse-stream",
+    "provider": "amazon-bedrock",
+    "baseUrl": "",
+    "reasoning": true,
+    "thinkingLevelMap": {
+      "minimal": null,
+      "off": null
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "cost": {
+      "input": 4.4,
+      "output": 22.0,
+      "cachedRead": 0.22,
+      "cachedWrite": 5.5
     },
     "contextWindow": 1000000,
     "maxTokens": 128000,
@@ -1451,6 +1538,36 @@
     },
     "contextWindow": 262144,
     "maxTokens": 131072,
+    "compat": {
+      "supportsDeveloperRole": false,
+      "supportsStore": false
+    }
+  },
+  {
+    "id": "accounts/fireworks/models/qwen4-max",
+    "name": "Qwen4 Max",
+    "api": "openai-completions",
+    "provider": "fireworks",
+    "baseUrl": "https://api.fireworks.ai/inference/v1",
+    "reasoning": true,
+    "thinkingLevelMap": {
+      "max": null,
+      "medium": null,
+      "minimal": null,
+      "off": "none"
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "cost": {
+      "input": 1.5,
+      "output": 4.5,
+      "cachedRead": 0.075,
+      "cachedWrite": 0.0
+    },
+    "contextWindow": 1048573,
+    "maxTokens": 262144,
     "compat": {
       "supportsDeveloperRole": false,
       "supportsStore": false
@@ -4237,34 +4354,6 @@
     }
   },
   {
-    "id": "thinkingmachines/inkling-small",
-    "name": "Inkling Small",
-    "api": "openai-completions",
-    "provider": "openrouter",
-    "baseUrl": "https://openrouter.ai/api/v1",
-    "reasoning": true,
-    "thinkingLevelMap": {
-      "off": "none",
-      "xhigh": null
-    },
-    "input": [
-      "text",
-      "image"
-    ],
-    "cost": {
-      "input": 0.45,
-      "output": 1.2,
-      "cachedRead": 0.1,
-      "cachedWrite": 0.0
-    },
-    "contextWindow": 524288,
-    "maxTokens": 262144,
-    "compat": {
-      "supportsDeveloperRole": false,
-      "thinkingFormat": "openrouter"
-    }
-  },
-  {
     "id": "thinkingmachines/inkling-2-small",
     "name": "Inkling 2 Small",
     "api": "openai-completions",
@@ -5436,6 +5525,38 @@
       "input": 0.07,
       "output": 0.281,
       "cachedRead": 0.003,
+      "cachedWrite": 0.0
+    },
+    "contextWindow": 1048576,
+    "maxTokens": 65536,
+    "compat": {
+      "supportsDeveloperRole": false,
+      "thinkingFormat": "openrouter"
+    }
+  },
+  {
+    "id": "tencent/hy4.1-flash",
+    "name": "Hy4.1 flash",
+    "api": "openai-completions",
+    "provider": "openrouter",
+    "baseUrl": "https://openrouter.ai/api/v1",
+    "reasoning": true,
+    "thinkingLevelMap": {
+      "low": null,
+      "max": null,
+      "medium": null,
+      "minimal": null,
+      "off": "none",
+      "xhigh": null
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "cost": {
+      "input": 0.035,
+      "output": 0.1405,
+      "cachedRead": 0.0015,
       "cachedWrite": 0.0
     },
     "contextWindow": 1048576,

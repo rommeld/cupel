@@ -7,7 +7,6 @@
 !/crates/cupel-coding-agent/examples/grep-ranking.tsv
 /crates/cupel-acp/examples/*
 !/crates/cupel-acp/examples/explore_benchmark.py
-!/crates/cupel-acp/examples/explore_benchmark.md
 !/crates/cupel-acp/examples/mcp_benchmark.py
 !/crates/cupel-acp/examples/mcp_smoke.py
 /crates/.DS_Store
@@ -56,7 +55,6 @@
 !/packaging/
 !/packaging/**.py
 !/packaging/**.sh
-!/packaging/tui-startup-benchmark.md
 !/packaging/protected/
 !/packaging/protected/*
 
