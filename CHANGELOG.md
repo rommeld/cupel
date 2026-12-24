@@ -4,6 +4,10 @@ Notable user-facing changes by release.
 
 ## [Unreleased]
 
+- The catalog adds Hy4.1 Flash on OpenRouter, Qwen4 Max on Fireworks, Claude Sonnet 5.6 in the US and India on Bedrock, and Claude Opus 5.6 in the US on Bedrock.
+- The catalog source now records Google's 65,536-token synchronous output limit for Gemini 4 Carbon. Cupel keeps its existing long-decode support.
+- OpenRouter no longer serves `thinkingmachines/inkling-small`. Switch saved selections to `thinkingmachines/inkling-2-small`.
+
 ## [v0.62.1] - 2026-12-22
 
 - The TUI shows retry timing without printing provider connection errors for failed attempts. If the run ends because the connection failed, the TUI shows one message. Full details remain available through `RUST_LOG`.

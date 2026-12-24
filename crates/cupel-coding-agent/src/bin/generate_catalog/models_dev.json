@@ -230,6 +230,42 @@
         ],
         "temperature": false
       },
+      "in.anthropic.claude-sonnet-5-6": {
+        "cost": {
+          "cache_read": 0.11,
+          "cache_write": 2.75,
+          "input": 2.2,
+          "output": 11.0,
+          "tiers": []
+        },
+        "limit": {
+          "context": 1000000,
+          "input": null,
+          "output": 128000
+        },
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "pdf"
+          ]
+        },
+        "name": "Claude Sonnet 5.6 (India)",
+        "reasoning": true,
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ]
+          }
+        ],
+        "temperature": false
+      },
       "us.anthropic.claude-fable-5": {
         "cost": {
           "cache_read": 1.1,
@@ -377,6 +413,42 @@
         ],
         "temperature": false
       },
+      "us.anthropic.claude-opus-5-6": {
+        "cost": {
+          "cache_read": 0.22,
+          "cache_write": 5.5,
+          "input": 4.4,
+          "output": 22.0,
+          "tiers": []
+        },
+        "limit": {
+          "context": 1000000,
+          "input": null,
+          "output": 128000
+        },
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "pdf"
+          ]
+        },
+        "name": "Claude Opus 5.6 (US)",
+        "reasoning": true,
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ]
+          }
+        ],
+        "temperature": false
+      },
       "us.anthropic.claude-sonnet-5": {
         "cost": {
           "cache_read": 0.22,
@@ -437,6 +509,42 @@
           ]
         },
         "name": "Claude Sonnet 5.5 (US)",
+        "reasoning": true,
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ]
+          }
+        ],
+        "temperature": false
+      },
+      "us.anthropic.claude-sonnet-5-6": {
+        "cost": {
+          "cache_read": 0.11,
+          "cache_write": 2.75,
+          "input": 2.2,
+          "output": 11.0,
+          "tiers": []
+        },
+        "limit": {
+          "context": 1000000,
+          "input": null,
+          "output": 128000
+        },
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "pdf"
+          ]
+        },
+        "name": "Claude Sonnet 5.6 (US)",
         "reasoning": true,
         "reasoning_options": [
           {
@@ -1328,6 +1436,40 @@
         ],
         "temperature": true
       },
+      "accounts/fireworks/models/qwen4-max": {
+        "cost": {
+          "cache_read": 0.075,
+          "cache_write": 0.0,
+          "input": 1.5,
+          "output": 4.5,
+          "tiers": []
+        },
+        "limit": {
+          "context": 1048573,
+          "input": null,
+          "output": 262144
+        },
+        "modalities": {
+          "input": [
+            "text",
+            "image"
+          ]
+        },
+        "name": "Qwen4 Max",
+        "reasoning": true,
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "none",
+              "low",
+              "high",
+              "xhigh"
+            ]
+          }
+        ],
+        "temperature": true
+      },
       "accounts/fireworks/routers/deepseek-flash-latest": {
         "cost": {
           "cache_read": 0.006,
@@ -1970,7 +2112,7 @@
         "limit": {
           "context": 1048576,
           "input": null,
-          "output": 32768
+          "output": 65536
         },
         "modalities": {
           "input": [
@@ -6457,6 +6599,38 @@
         ],
         "temperature": true
       },
+      "tencent/hy4.1-flash": {
+        "cost": {
+          "cache_read": 0.0015,
+          "cache_write": 0.0,
+          "input": 0.035,
+          "output": 0.1405,
+          "tiers": []
+        },
+        "limit": {
+          "context": 1048576,
+          "input": 983040,
+          "output": 65536
+        },
+        "modalities": {
+          "input": [
+            "text",
+            "image"
+          ]
+        },
+        "name": "Hy4.1 flash",
+        "reasoning": true,
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "none",
+              "high"
+            ]
+          }
+        ],
+        "temperature": true
+      },
       "thinkingmachines/inkling": {
         "cost": {
           "cache_read": 0.27,
@@ -6555,43 +6729,6 @@
           {
             "type": "effort",
             "values": [
-              "minimal",
-              "low",
-              "medium",
-              "high",
-              "max"
-            ]
-          }
-        ],
-        "temperature": true
-      },
-      "thinkingmachines/inkling-small": {
-        "cost": {
-          "cache_read": 0.1,
-          "cache_write": 0.0,
-          "input": 0.45,
-          "output": 1.2,
-          "tiers": []
-        },
-        "limit": {
-          "context": 524288,
-          "input": null,
-          "output": 262144
-        },
-        "modalities": {
-          "input": [
-            "text",
-            "image",
-            "audio"
-          ]
-        },
-        "name": "Inkling Small",
-        "reasoning": true,
-        "reasoning_options": [
-          {
-            "type": "effort",
-            "values": [
-              "none",
               "minimal",
               "low",
               "medium",

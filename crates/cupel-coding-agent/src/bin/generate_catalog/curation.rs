@@ -387,8 +387,32 @@ pub const PROVIDERS: &[CuratedProvider] = &[
             Curated {
                 compat: Compat::PreservedThinkingAnthropic,
                 ..bedrock_adaptive(
+                    "us.anthropic.claude-sonnet-5-6",
+                    Some("Claude Sonnet 5.6 (Bedrock US)"),
+                    Thinking::FromEffort,
+                )
+            },
+            Curated {
+                compat: Compat::PreservedThinkingAnthropic,
+                ..bedrock_adaptive(
+                    "in.anthropic.claude-sonnet-5-6",
+                    Some("Claude Sonnet 5.6 (Bedrock India)"),
+                    Thinking::FromEffort,
+                )
+            },
+            Curated {
+                compat: Compat::PreservedThinkingAnthropic,
+                ..bedrock_adaptive(
                     "global.anthropic.claude-opus-5-6",
                     Some("Claude Opus 5.6 (Bedrock)"),
+                    Thinking::FromEffort,
+                )
+            },
+            Curated {
+                compat: Compat::PreservedThinkingAnthropic,
+                ..bedrock_adaptive(
+                    "us.anthropic.claude-opus-5-6",
+                    Some("Claude Opus 5.6 (Bedrock US)"),
                     Thinking::FromEffort,
                 )
             },
@@ -450,6 +474,7 @@ pub const PROVIDERS: &[CuratedProvider] = &[
                 "accounts/fireworks/models/qwen3p8-2p4t-a95b",
                 Thinking::FromEffort,
             ),
+            fireworks_completions("accounts/fireworks/models/qwen4-max", Thinking::FromEffort),
             fireworks_anthropic("accounts/fireworks/models/kimi-k3"),
             fireworks_anthropic("accounts/fireworks/routers/kimi-k3-fast"),
             // Fireworks' own model, built on Kimi K3 and trained to reason in
@@ -615,7 +640,6 @@ pub const PROVIDERS: &[CuratedProvider] = &[
             openrouter("meta/muse-spark-open", Thinking::FromEffort),
             openrouter("meta/muse-glimmer-30b", Thinking::FromEffort),
             openrouter("thinkingmachines/inkling", Thinking::FromEffort),
-            openrouter("thinkingmachines/inkling-small", Thinking::FromEffort),
             openrouter("thinkingmachines/inkling-2-small", Thinking::FromEffort),
             openrouter("xiaomi/mimo-v2.6-pro", Thinking::FromEffort),
             openrouter("xiaomi/mimo-v2.6-pro-ultraspeed", Thinking::FromEffort),
@@ -665,6 +689,7 @@ pub const PROVIDERS: &[CuratedProvider] = &[
             openrouter("sakana/sakana-namazu", Thinking::FromEffort),
             openrouter("tencent/hy4", Thinking::FromEffort),
             openrouter("tencent/hy4-flash", Thinking::FromEffort),
+            openrouter("tencent/hy4.1-flash", Thinking::FromEffort),
             openrouter("ricursiveai/ripple-65b-preview", Thinking::FromEffort),
             openrouter("ibm-granite/granite-4.2-8b", Thinking::FromEffort),
             openrouter("cohere/command-a-plus", Thinking::FromEffort),
