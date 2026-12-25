@@ -1598,6 +1598,23 @@ mod tests {
     }
 
     #[test]
+    fn openrouter_ergo_has_no_reasoning_controls() {
+        let model = crate::catalog::builtin_models()
+            .into_iter()
+            .find(|model| model.id == "amazon/ergo-1.0")
+            .expect("OpenRouter Ergo row");
+        let compat = completions_compat(&model);
+        for reasoning in [None, Some(ThinkingLevel::High)] {
+            let options = StreamOptions {
+                reasoning,
+                ..StreamOptions::default()
+            };
+            let body = build_request_body(&model, &empty_context(), &options, &compat);
+            assert!(body.get("reasoning").is_none(), "{body}");
+        }
+    }
+
+    #[test]
     fn openrouter_nex_ic_toggles_reasoning_without_an_effort() {
         let model = crate::catalog::builtin_models()
             .into_iter()

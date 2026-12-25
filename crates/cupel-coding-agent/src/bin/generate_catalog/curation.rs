@@ -9,6 +9,8 @@
 
 use cupel_core::types::{Api, Provider};
 
+use crate::models_dev::{Cost, Limit, Modalities, ModelEntry};
+
 pub const MODELS_DEV_URL: &str = "https://models.dev/api.json";
 
 pub const ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
@@ -118,6 +120,17 @@ pub struct CuratedProvider {
 
 /// Kimi K2.7 Code on OpenRouter is always thinking.
 const KIMI_K27_CODE_OPENROUTER_THINKING: &[(&str, Option<&str>)] = &[("off", None)];
+
+/// Reasoning is mandatory and the endpoint accepts no effort setting.
+const FIXED_REASONING: Thinking = Thinking::Explicit(&[
+    ("off", None),
+    ("minimal", None),
+    ("low", None),
+    ("medium", None),
+    ("high", None),
+    ("xhigh", None),
+    ("max", None),
+]);
 
 /// Fireworks' Kimi routers default to thinking when effort is omitted.
 const KIMI_LATEST_FIREWORKS_THINKING: &[(&str, Option<&str>)] =
@@ -279,6 +292,36 @@ const fn openrouter_tiered(id: &'static str) -> Curated {
         window: Window::PriceTier,
         ..openrouter(id, Thinking::FromEffort)
     }
+}
+
+/// Move Kimi to PROVIDERS once models.dev lists the OpenRouter route.
+/// Source: https://openrouter.ai/api/v1/models (2026-12-25), low through max.
+pub fn pinned_openrouter_models() -> [(Curated, ModelEntry); 1] {
+    [(
+        openrouter(
+            "moonshotai/kimi-k3.2-flash",
+            Thinking::Explicit(&[("off", None), ("minimal", None)]),
+        ),
+        ModelEntry {
+            name: "Kimi K3.2 Flash".into(),
+            reasoning: true,
+            modalities: Modalities {
+                input: vec!["text".into(), "image".into()],
+            },
+            cost: Some(Cost {
+                input: 0.30,
+                output: 1.20,
+                cache_read: 0.006,
+                ..Cost::default()
+            }),
+            limit: Limit {
+                context: 1_048_576,
+                output: 943_718,
+                input: None,
+            },
+            ..ModelEntry::default()
+        },
+    )]
 }
 
 /// Table order = catalog order = /model and /provider order.
@@ -690,7 +733,6 @@ pub const PROVIDERS: &[CuratedProvider] = &[
             openrouter("tencent/hy4", Thinking::FromEffort),
             openrouter("tencent/hy4-flash", Thinking::FromEffort),
             openrouter("tencent/hy4.1-flash", Thinking::FromEffort),
-            openrouter("ricursiveai/ripple-65b-preview", Thinking::FromEffort),
             openrouter("ibm-granite/granite-4.2-8b", Thinking::FromEffort),
             openrouter("cohere/command-a-plus", Thinking::FromEffort),
             openrouter("bytedance-seed/seed-2-1-turbo", Thinking::FromEffort),
@@ -709,7 +751,7 @@ pub const PROVIDERS: &[CuratedProvider] = &[
             openrouter("motif-technologies/motif-3", Thinking::FromEffort),
             openrouter("radixark/daisyrose-27b", Thinking::FromEffort),
             openrouter("thinkingmachines/inkling-2-mini", Thinking::FromEffort),
-            openrouter("amazon/ergo-1.0", Thinking::FromEffort),
+            openrouter("amazon/ergo-1.0", FIXED_REASONING),
             Curated {
                 compat: Compat::OpenrouterToggleReasoning,
                 ..openrouter("nex-agi/nex-ic", Thinking::FromEffort)
@@ -743,19 +785,7 @@ pub const PROVIDERS: &[CuratedProvider] = &[
                     ("max", None),
                 ]),
             ),
-            // Reasoning is always on. Neither an effort nor an off switch is valid.
-            xai(
-                "grok-4.20-0309-reasoning",
-                Thinking::Explicit(&[
-                    ("off", None),
-                    ("minimal", None),
-                    ("low", None),
-                    ("medium", None),
-                    ("high", None),
-                    ("xhigh", None),
-                    ("max", None),
-                ]),
-            ),
+            xai("grok-4.20-0309-reasoning", FIXED_REASONING),
             xai("grok-4.20-0309-non-reasoning", Thinking::FromEffort),
         ],
     },

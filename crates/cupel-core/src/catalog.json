@@ -1426,7 +1426,7 @@
       "cachedRead": 0.006,
       "cachedWrite": 0.0
     },
-    "contextWindow": 1000000,
+    "contextWindow": 1048576,
     "maxTokens": 384000,
     "compat": {
       "sendSessionAffinityHeaders": true,
@@ -1817,7 +1817,7 @@
       "cachedRead": 0.003,
       "cachedWrite": 0.0
     },
-    "contextWindow": 1000000,
+    "contextWindow": 1048576,
     "maxTokens": 384000,
     "compat": {
       "supportsDeveloperRole": false,
@@ -1846,7 +1846,7 @@
       "cachedRead": 0.003,
       "cachedWrite": 0.0
     },
-    "contextWindow": 1000000,
+    "contextWindow": 1048576,
     "maxTokens": 384000,
     "compat": {
       "supportsDeveloperRole": false,
@@ -1933,7 +1933,7 @@
       "cachedRead": 0.024,
       "cachedWrite": 0.0
     },
-    "contextWindow": 1000000,
+    "contextWindow": 1048576,
     "maxTokens": 384000,
     "compat": {
       "supportsDeveloperRole": false,
@@ -2254,8 +2254,8 @@
       "cachedRead": 0.25,
       "cachedWrite": 0.0
     },
-    "contextWindow": 1048576,
-    "maxTokens": 65536,
+    "contextWindow": 1000000,
+    "maxTokens": 131072,
     "compat": {
       "supportsDeveloperRole": false,
       "thinkingFormat": "openrouter"
@@ -2531,9 +2531,9 @@
       "image"
     ],
     "cost": {
-      "input": 0.2298,
-      "output": 8.991,
-      "cachedRead": 0.17205,
+      "input": 0.3,
+      "output": 8.0,
+      "cachedRead": 0.15,
       "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
@@ -2560,9 +2560,9 @@
       "text"
     ],
     "cost": {
-      "input": 0.0774,
-      "output": 1.554,
-      "cachedRead": 0.0765,
+      "input": 0.45,
+      "output": 2.0,
+      "cachedRead": 0.0,
       "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
@@ -2619,9 +2619,9 @@
       "image"
     ],
     "cost": {
-      "input": 0.042,
-      "output": 0.184,
-      "cachedRead": 0.041,
+      "input": 0.075,
+      "output": 0.25,
+      "cachedRead": 0.015,
       "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
@@ -2633,7 +2633,7 @@
   },
   {
     "id": "z-ai/glm-5.3-flashx",
-    "name": "GLM 5.3 FlashX",
+    "name": "GLM-5.3-FlashX",
     "api": "openai-completions",
     "provider": "openrouter",
     "baseUrl": "https://openrouter.ai/api/v1",
@@ -2763,9 +2763,9 @@
       "text"
     ],
     "cost": {
-      "input": 0.75726,
-      "output": 1.5004,
-      "cachedRead": 0.21,
+      "input": 0.89,
+      "output": 1.5069,
+      "cachedRead": 0.2,
       "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
@@ -2792,9 +2792,9 @@
       "text"
     ],
     "cost": {
-      "input": 0.66,
-      "output": 1.98,
-      "cachedRead": 0.022,
+      "input": 1.32,
+      "output": 3.96,
+      "cachedRead": 0.044,
       "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
@@ -2881,13 +2881,13 @@
       "image"
     ],
     "cost": {
-      "input": 0.15,
-      "output": 0.6,
-      "cachedRead": 0.003,
+      "input": 0.013,
+      "output": 0.21,
+      "cachedRead": 0.006,
       "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
-    "maxTokens": 393216,
+    "maxTokens": 262144,
     "compat": {
       "supportsDeveloperRole": false,
       "thinkingFormat": "openrouter"
@@ -3244,9 +3244,9 @@
       "text"
     ],
     "cost": {
-      "input": 0.2,
-      "output": 0.4,
-      "cachedRead": 0.0,
+      "input": 0.069,
+      "output": 0.115,
+      "cachedRead": 0.034,
       "cachedWrite": 0.0
     },
     "contextWindow": 262144,
@@ -3292,9 +3292,9 @@
       "text"
     ],
     "cost": {
-      "input": 0.06375,
-      "output": 0.19125,
-      "cachedRead": 0.031875,
+      "input": 0.075,
+      "output": 0.225,
+      "cachedRead": 0.0375,
       "cachedWrite": 0.0
     },
     "contextWindow": 262144,
@@ -4579,7 +4579,7 @@
       "cachedRead": 0.05,
       "cachedWrite": 0.0
     },
-    "contextWindow": 1000000,
+    "contextWindow": 1048576,
     "maxTokens": 524288,
     "compat": {
       "supportsDeveloperRole": false,
@@ -4728,7 +4728,7 @@
       "cachedWrite": 0.0
     },
     "contextWindow": 262144,
-    "maxTokens": 16384,
+    "maxTokens": 128000,
     "compat": {
       "supportsDeveloperRole": false,
       "thinkingFormat": "openrouter"
@@ -5522,9 +5522,9 @@
       "image"
     ],
     "cost": {
-      "input": 0.07,
-      "output": 0.281,
-      "cachedRead": 0.003,
+      "input": 0.035,
+      "output": 0.1405,
+      "cachedRead": 0.0015,
       "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
@@ -5561,29 +5561,6 @@
     },
     "contextWindow": 1048576,
     "maxTokens": 65536,
-    "compat": {
-      "supportsDeveloperRole": false,
-      "thinkingFormat": "openrouter"
-    }
-  },
-  {
-    "id": "ricursiveai/ripple-65b-preview",
-    "name": "Ripple 65B Preview",
-    "api": "openai-completions",
-    "provider": "openrouter",
-    "baseUrl": "https://openrouter.ai/api/v1",
-    "reasoning": true,
-    "input": [
-      "text"
-    ],
-    "cost": {
-      "input": 0.2,
-      "output": 0.6,
-      "cachedRead": 0.02,
-      "cachedWrite": 0.0
-    },
-    "contextWindow": 131072,
-    "maxTokens": 131072,
     "compat": {
       "supportsDeveloperRole": false,
       "thinkingFormat": "openrouter"
@@ -5699,7 +5676,7 @@
       ]
     },
     "contextWindow": 128000,
-    "maxContextWindow": 224000,
+    "maxContextWindow": 229376,
     "maxTokens": 131072,
     "compat": {
       "supportsDeveloperRole": false,
@@ -5738,7 +5715,7 @@
       ]
     },
     "contextWindow": 128000,
-    "maxContextWindow": 224000,
+    "maxContextWindow": 229376,
     "maxTokens": 131072,
     "compat": {
       "supportsDeveloperRole": false,
@@ -5877,7 +5854,7 @@
       "input": 0.1,
       "output": 0.5,
       "cachedRead": 0.004,
-      "cachedWrite": 0.125
+      "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
     "maxTokens": 524288,
@@ -6101,8 +6078,13 @@
     "baseUrl": "https://openrouter.ai/api/v1",
     "reasoning": true,
     "thinkingLevelMap": {
+      "high": null,
+      "low": null,
+      "max": null,
+      "medium": null,
       "minimal": null,
-      "off": null
+      "off": null,
+      "xhigh": null
     },
     "input": [
       "text"
@@ -6142,6 +6124,34 @@
     "compat": {
       "supportsDeveloperRole": false,
       "supportsReasoningEffort": false,
+      "thinkingFormat": "openrouter"
+    }
+  },
+  {
+    "id": "moonshotai/kimi-k3.2-flash",
+    "name": "Kimi K3.2 Flash",
+    "api": "openai-completions",
+    "provider": "openrouter",
+    "baseUrl": "https://openrouter.ai/api/v1",
+    "reasoning": true,
+    "thinkingLevelMap": {
+      "minimal": null,
+      "off": null
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "cost": {
+      "input": 0.3,
+      "output": 1.2,
+      "cachedRead": 0.006,
+      "cachedWrite": 0.0
+    },
+    "contextWindow": 1048576,
+    "maxTokens": 943718,
+    "compat": {
+      "supportsDeveloperRole": false,
       "thinkingFormat": "openrouter"
     }
   },
