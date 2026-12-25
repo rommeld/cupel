@@ -204,6 +204,7 @@ impl Provider for RetryProvider {
 #[tokio::test]
 async fn unsent_steering_returns_to_the_editor_on_abort_or_dispatch_failure() {
     use crate::app::Delivery;
+    use cupel_core::types::Api;
     use tokio::sync::Notify;
 
     #[derive(Default)]
@@ -220,18 +221,25 @@ async fn unsent_steering_returns_to_the_editor_on_abort_or_dispatch_failure() {
         }
     }
 
-    for api in [
-        None,
-        Some("unregistered"),
-        Some(cupel_core::types::Api::ANTHROPIC_MESSAGES),
+    for (api, expected_error) in [
+        (None, None),
+        (Some("unregistered"), Some("no API provider registered")),
+        (Some(Api::ANTHROPIC_MESSAGES), Some("no API key")),
+        (
+            Some(Api::OPENAI_CODEX_RESPONSES),
+            Some("needs a ChatGPT login"),
+        ),
     ] {
         let (mut app, requests) = answering_app();
         let model = app.agent.state().model;
         let abort = api.is_none();
         if let Some(api) = api {
-            let mut missing = model.clone();
-            missing.api = api.into();
-            app.agent.set_model(missing);
+            let mut failing = model.clone();
+            failing.api = api.into();
+            app.agent.set_model(failing);
+            if api == Api::OPENAI_CODEX_RESPONSES {
+                app.agent.set_api_key(Some("not-a-login-token".into()));
+            }
         }
         let gate = Arc::new(Gate::default());
         app.agent
@@ -249,19 +257,21 @@ async fn unsent_steering_returns_to_the_editor_on_abort_or_dispatch_failure() {
         if abort {
             app.on_terminal_event(escape());
         }
+        // Only gate this run. An unexpected follow-up must fail the assertion, not hang.
+        app.agent.set_hooks(Arc::new(cupel_agent::NoHooks));
         gate.resume.notify_one();
         while app.is_running() {
             let event = app.next_event().await;
             app.on_event(event).await;
         }
         assert_eq!(app.input.text(), "clarify\n\nalso\n\nlater\n\ndraft");
-        if api == Some(cupel_core::types::Api::ANTHROPIC_MESSAGES) {
+        if let Some(expected_error) = expected_error {
             assert!(
                 app.agent
                     .state()
                     .error_message
                     .as_deref()
-                    .is_some_and(|e| e.contains("no API key"))
+                    .is_some_and(|e| e.contains(expected_error))
             );
         }
         assert!(requests.lock().unwrap().is_empty());
@@ -274,8 +284,8 @@ async fn unsent_steering_returns_to_the_editor_on_abort_or_dispatch_failure() {
                 Status::Failed
             }
         );
-        app.agent.set_hooks(Arc::new(cupel_agent::NoHooks));
         app.agent.set_model(model);
+        app.agent.set_api_key(None);
         app.start_run("unrelated");
         while app.is_running() {
             let event = app.next_event().await;
@@ -323,6 +333,9 @@ pub(crate) fn answering_app() -> (App, Arc<std::sync::Mutex<Vec<Context>>>) {
     let mut registry = Registry::new();
     registry.register(Arc::new(
         cupel_core::providers::anthropic::AnthropicProvider::new(),
+    ));
+    registry.register(Arc::new(
+        cupel_core::providers::openai_codex_responses::OpenAiCodexResponsesProvider::new(),
     ));
     registry.register(Arc::new(provider));
     (
