@@ -15,7 +15,7 @@ edition = "2024"
 license = "MIT"
 repository = "https://github.com/rommeld/cupel"
 
-version = "0.62.1"
+version = "0.62.2"
 
 [workspace.dependencies]
 cupel-core = { path = "crates/cupel-core" }

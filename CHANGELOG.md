@@ -4,9 +4,19 @@ Notable user-facing changes by release.
 
 ## [Unreleased]
 
+## [v0.62.2] - 2026-12-25
+
 - The catalog adds Hy4.1 Flash on OpenRouter, Qwen4 Max on Fireworks, Claude Sonnet 5.6 in the US and India on Bedrock, and Claude Opus 5.6 in the US on Bedrock.
 - The catalog source now records Google's 65,536-token synchronous output limit for Gemini 4 Carbon. Cupel keeps its existing long-decode support.
 - OpenRouter no longer serves `thinkingmachines/inkling-small`. Switch saved selections to `thinkingmachines/inkling-2-small`.
+
+- Refresh the OpenRouter, Google, Bedrock, and Fireworks catalog
+- Check rendered terminal cells in the startup probe
+- Remove the native Linear bridge from Cupel
+- Add a private Linear agent bridge and isolated ACP workers
+- Wait for plugin results in the event filter approval test
+- Preserve prompt hooks and keep MCP reload responsive
+- Let the TUI accept input during startup discovery
 
 ## [v0.62.1] - 2026-12-22
 
