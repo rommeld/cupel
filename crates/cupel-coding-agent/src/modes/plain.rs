@@ -523,6 +523,8 @@ async fn run_session(
                     ))?;
                 }
                 AgentEvent::MessageEnd { .. }
+                | AgentEvent::SteeringInterrupted
+                | AgentEvent::FollowUpStart
                 | AgentEvent::TurnStart
                 | AgentEvent::ToolExecutionStart { .. }
                 | AgentEvent::ToolExecutionUpdate { .. }

@@ -88,11 +88,14 @@ pub(crate) fn estimate(context: &Context) -> u64 {
 pub(crate) async fn render(
     context: &AgentContext,
     hooks: &dyn AgentHooks,
+    pending: &[AgentMessage],
     request_messages: &[AgentMessage],
     closed_prefix: Option<&refold::Prefix>,
     turn_labels: bool,
 ) -> Context {
-    let mut transformed = hooks.transform_context(context.messages.clone()).await;
+    let mut history = context.messages.clone();
+    history.extend_from_slice(pending);
+    let mut transformed = hooks.transform_context(history).await;
     let prefix = closed_prefix.filter(|prefix| {
         (!prefix.edits.is_empty() || (turn_labels && !prefix.turn_labels.is_empty()))
             && transformed.get(..prefix.end) == context.messages.get(..prefix.end)

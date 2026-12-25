@@ -97,7 +97,7 @@ async fn run(
     // token, so a non JWT "key" (someone pasted an sk ... API key) is
     // caught here with a pointer at the fix, not with the server 401.
     let account_id = account_id_from_access_token(&api_key).ok_or_else(|| {
-        InferenceError::Other(
+        InferenceError::Config(
             "openai-codex needs a ChatGPT login, not an API key - run /login openai-codex"
                 .to_string(),
         )

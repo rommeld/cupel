@@ -653,7 +653,7 @@ fn cache_point() -> Result<bedrock::ContentBlock> {
         bedrock::CachePointBlock::builder()
             .r#type(bedrock::CachePointType::Default)
             .build()
-            .map_err(|e| InferenceError::Other(e.to_string()))?,
+            .map_err(|e| InferenceError::Config(e.to_string()))?,
     ))
 }
 
@@ -692,21 +692,21 @@ fn image_block(mime_type: &str, data: &str) -> Result<bedrock::ContentBlock> {
         "image/gif" => bedrock::ImageFormat::Gif,
         "image/webp" => bedrock::ImageFormat::Webp,
         other => {
-            return Err(InferenceError::Other(format!(
+            return Err(InferenceError::Config(format!(
                 "Unknown image type: {other}"
             )));
         }
     };
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(data)
-        .map_err(|e| InferenceError::Other(format!("Invalid base64 image data: {e}")))?;
+        .map_err(|e| InferenceError::Config(format!("Invalid base64 image data: {e}")))?;
     let image = bedrock::ImageBlock::builder()
         .format(format)
         .source(bedrock::ImageSource::Bytes(aws_smithy_types::Blob::new(
             bytes,
         )))
         .build()
-        .map_err(|e| InferenceError::Other(e.to_string()))?;
+        .map_err(|e| InferenceError::Config(e.to_string()))?;
     Ok(bedrock::ContentBlock::Image(image))
 }
 
@@ -757,7 +757,7 @@ fn convert_messages(
             .role(role)
             .set_content(Some(content))
             .build()
-            .map_err(|e| InferenceError::Other(e.to_string()))
+            .map_err(|e| InferenceError::Config(e.to_string()))
     };
 
     let mut i = 0;
@@ -804,7 +804,7 @@ fn convert_messages(
                                 .name(&tool_call.name)
                                 .input(json_to_document(&tool_call.arguments))
                                 .build()
-                                .map_err(|e| InferenceError::Other(e.to_string()))?;
+                                .map_err(|e| InferenceError::Config(e.to_string()))?;
                             content.push(bedrock::ContentBlock::ToolUse(tool_use));
                         }
                         AssistantContent::Thinking(thinking) => {
@@ -829,7 +829,7 @@ fn convert_messages(
                                             .text(&thinking.thinking)
                                             .signature(signature)
                                             .build()
-                                            .map_err(|e| InferenceError::Other(e.to_string()))?;
+                                            .map_err(|e| InferenceError::Config(e.to_string()))?;
                                         content.push(bedrock::ContentBlock::ReasoningContent(
                                             bedrock::ReasoningContentBlock::ReasoningText(
                                                 text_block,
@@ -842,7 +842,7 @@ fn convert_messages(
                                 let text_block = bedrock::ReasoningTextBlock::builder()
                                     .text(&thinking.thinking)
                                     .build()
-                                    .map_err(|e| InferenceError::Other(e.to_string()))?;
+                                    .map_err(|e| InferenceError::Config(e.to_string()))?;
                                 content.push(bedrock::ContentBlock::ReasoningContent(
                                     bedrock::ReasoningContentBlock::ReasoningText(text_block),
                                 ));
@@ -875,7 +875,7 @@ fn convert_messages(
                             bedrock::ToolResultStatus::Success
                         })
                         .build()
-                        .map_err(|e| InferenceError::Other(e.to_string()))?;
+                        .map_err(|e| InferenceError::Config(e.to_string()))?;
                     content.push(bedrock::ContentBlock::ToolResult(block));
                     i += 1;
                 }
@@ -897,7 +897,7 @@ fn convert_messages(
             .role(bedrock::ConversationRole::User)
             .set_content(Some(content))
             .build()
-            .map_err(|e| InferenceError::Other(e.to_string()))?;
+            .map_err(|e| InferenceError::Config(e.to_string()))?;
     }
 
     Ok(result)
@@ -921,7 +921,7 @@ fn convert_tool_config(context: &Context) -> Result<Option<bedrock::ToolConfigur
                     &tool.parameters,
                 )))
                 .build()
-                .map_err(|e| InferenceError::Other(e.to_string()))?;
+                .map_err(|e| InferenceError::Config(e.to_string()))?;
             Ok(bedrock::Tool::ToolSpec(spec))
         })
         .collect::<Result<_>>()?;
@@ -930,7 +930,7 @@ fn convert_tool_config(context: &Context) -> Result<Option<bedrock::ToolConfigur
         bedrock::ToolConfiguration::builder()
             .set_tools(Some(bedrock_tools))
             .build()
-            .map_err(|e| InferenceError::Other(e.to_string()))?,
+            .map_err(|e| InferenceError::Config(e.to_string()))?,
     ))
 }
 
@@ -1115,6 +1115,14 @@ mod tests {
             let model = catalog_model("global.anthropic.claude-sonnet-5-5");
             let message = error_message(&model, &error);
             assert!(is_retryable_assistant_error(&message));
+        }
+    }
+
+    #[test]
+    fn invalid_images_fail_before_dispatch() {
+        for mime in ["image/unsupported", "image/png"] {
+            let error = super::image_block(mime, "not base64!").unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Config, "{error}");
         }
     }
 

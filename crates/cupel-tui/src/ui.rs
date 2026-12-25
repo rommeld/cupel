@@ -16,7 +16,7 @@ use ratatui::widgets::{
     ScrollbarState,
 };
 
-use crate::app::{App, format_elapsed};
+use crate::app::{App, Delivery, format_elapsed, prompt_text};
 use crate::input::InputLayout;
 use crate::sessions::Sessions;
 use crate::terminal_text::sanitize;
@@ -38,7 +38,8 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &Theme) {
         .lines()
         .len()
         .clamp(1, 5) as u16;
-    let waiting = app.steering.len() + app.queued.len();
+    let pending = app.agent.pending_inputs();
+    let waiting = pending.len();
     let queued_lines = if waiting == 0 { 0 } else { waiting as u16 + 1 };
     // Reserve the editor, model status, footer, queues and one transcript row first.
     // The pane itself uses at most half the screen, its outside gaps are separate rows.
@@ -98,7 +99,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &Theme) {
     if let Some(question) = question {
         render_question(frame, question, question_area, theme);
     }
-    render_queued(frame, app, queued_area, theme);
+    render_queued(frame, pending, queued_area, theme);
     render_activity(frame, app, activity_area, theme);
     render_prompt_frame(frame, app, model_area, bottom_edge, theme);
     render_input(frame, app, input_area, theme);
@@ -685,20 +686,29 @@ fn question_lines(app: &App, width: usize, theme: &Theme) -> QuestionLines {
 /// The waiting prompts above the input box, "Steer" rows first (they go in sooner),
 /// then "Follow up" rows, oldest first. The first line of each prompt, then the key
 /// that takes them back.
-fn render_queued(frame: &mut Frame<'_>, app: &App, area: Rect, theme: &Theme) {
-    if app.steering.is_empty() && app.queued.is_empty() {
+fn render_queued(
+    frame: &mut Frame<'_>,
+    pending: Vec<(Delivery, cupel_agent::AgentMessage)>,
+    area: Rect,
+    theme: &Theme,
+) {
+    if pending.is_empty() {
         return;
     }
-    let first_line = |text: &String| text.lines().next().unwrap_or_default().to_string();
-    let lines: Vec<Line<'_>> = app
-        .steering
-        .iter()
-        .map(|text| format!(" Steer: {}", first_line(text)))
-        .chain(
-            app.queued
-                .iter()
-                .map(|text| format!(" Follow-up: {}", first_line(text))),
-        )
+    let lines: Vec<Line<'_>> = pending
+        .into_iter()
+        .filter_map(|(delivery, message)| {
+            let label = match delivery {
+                Delivery::Steer => "Steer now",
+                Delivery::SteerNext => "Steer next",
+                Delivery::Queue => "Follow-up",
+            };
+            let text = prompt_text(message)?;
+            Some(format!(
+                " {label}: {}",
+                text.lines().next().unwrap_or_default()
+            ))
+        })
         .chain([" ↳ alt+up to edit all queued messages".to_string()])
         .map(|line| Line::from(Span::styled(line, theme.chrome)))
         .collect();
@@ -1050,11 +1060,21 @@ fn render_shortcuts(frame: &mut Frame<'_>, app: &App, hints_row: Rect, theme: &T
             ("Shift+Enter", " newline"),
         ]
     } else if app.is_running() {
-        &[
-            ("Enter", " queue"),
-            ("Ctrl+Enter", " steer now"),
-            ("Ctrl+C", " stop"),
-        ]
+        if width < 66 {
+            &[
+                ("Enter", " queue"),
+                (app.steer_next_key().0, " next"),
+                ("Ctrl+J", " now"),
+                ("Esc", " stop"),
+            ]
+        } else {
+            &[
+                ("Enter", " queue"),
+                (app.steer_next_key().0, " steer next"),
+                ("Ctrl+Enter", " steer now"),
+                ("Esc", " stop"),
+            ]
+        }
     } else if !app.input.text().trim().is_empty() {
         &[("Enter", " send"), ("Shift+Enter", " newline")]
     } else {
@@ -1223,7 +1243,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn draw(app: &mut App, width: u16, height: u16) -> String {
+    pub(crate) fn draw(app: &mut App, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
             .draw(|frame| render(frame, app, frame.area(), &CUPEL))
@@ -1848,7 +1868,9 @@ pub(crate) mod tests {
                 if running {
                     assert!(status_row.contains(" | time 0s"), "{screen}");
                     assert!(
-                        hints.starts_with(" Enter queue · Ctrl+Enter steer now · Ctrl+C stop"),
+                        hints.starts_with(
+                            " Enter queue · Ctrl+N steer next · Ctrl+Enter steer now · Esc stop"
+                        ),
                         "{screen}"
                     );
                 } else {
@@ -2331,7 +2353,7 @@ pub(crate) mod tests {
             Some(Cell::Assistant { text }) if text == "part of a reply"
         ));
         assert!(app.is_running());
-        assert!(app.queued.is_empty());
+        assert!(app.agent.pending_inputs().is_empty());
     }
 
     #[tokio::test]
@@ -2371,7 +2393,8 @@ pub(crate) mod tests {
         app.recorder.on_agent_end();
         app.agent
             .follow_up(cupel_agent::AgentMessage::user_text("old queued prompt"));
-        app.queued.push("old queued prompt".into());
+        app.agent
+            .steer_next(cupel_agent::AgentMessage::user_text("old steer"));
         app.selected_cell = Some(0);
         app.totals.input = 100;
         app.context_tokens = 100;
@@ -2385,17 +2408,16 @@ pub(crate) mod tests {
         if let Some(target) = app.pending_reload.take() {
             app = app.hot_reload(target).await;
         }
-        // Accepted work prevents a reset. The session and both queue copies survive.
         assert_eq!(app.recorder.session_id(), "cupel-old");
-        assert_eq!(app.queued, ["old queued prompt"]);
+        assert_eq!(pending_text(&app), ["old steer", "old queued prompt"]);
         assert_eq!(std::fs::read_to_string(&old_path).unwrap(), old_contents);
         assert!(app.transcript.cells().iter().any(|cell| matches!(cell, Cell::Notice { text } if text.contains("idle work and empty prompt queues"))));
         // Explicit cancellation restores the accepted text before a separate idle reset.
         app.abort_run();
-        assert_eq!(app.input.text(), "old queued prompt");
-        assert!(app.queued.is_empty());
+        assert_eq!(app.input.text(), "old steer\n\nold queued prompt");
+        assert!(app.agent.pending_inputs().is_empty());
         assert!(app.agent.take_follow_up().is_none());
-        assert_eq!(app.input.submit(), "old queued prompt");
+        assert_eq!(app.input.submit(), "old steer\n\nold queued prompt");
         run_command(&mut app, "/new");
         if let Some(target) = app.pending_reload.take() {
             app = app.hot_reload(target).await;
@@ -2404,7 +2426,7 @@ pub(crate) mod tests {
         assert_ne!(new_id, "cupel-old");
         assert!(app.agent.state().messages.is_empty());
         assert!(app.agent.take_follow_up().is_none());
-        assert!(app.queued.is_empty());
+        assert!(app.agent.pending_inputs().is_empty());
         assert!(app.selected_cell.is_none());
         assert_eq!(app.totals.input, 0);
         assert_eq!(app.context_tokens, 0);
@@ -3922,6 +3944,8 @@ events = true
             .expect("expected prompt key help");
         assert!(keys.contains("Shift+Enter  - insert a newline"));
         assert!(keys.contains("Ctrl+Enter   - steer"));
+        assert!(keys.contains("Ctrl+N       - steer next"));
+        assert!(keys.contains("can still run commands"));
         assert!(keys.contains("Up/Down      - move by line; browse history from an empty editor"));
         assert!(keys.contains("Ctrl/Alt+Left/Right - jump by word"));
         assert!(!keys.contains("Alt+Enter"));
@@ -5036,24 +5060,102 @@ events = true
 
     #[tokio::test]
     async fn enter_while_running_queues_the_prompt() {
-        let mut app = test_app();
+        let (mut app, requests) = crate::streaming_tests::answering_app();
         app.start_run("build it");
         submit_paste(&mut app, "no, the other file");
         assert!(app.input.is_empty(), "the prompt left the input box");
-        assert_eq!(app.queued, ["no, the other file"]);
+        assert_eq!(pending_text(&app), ["no, the other file"]);
         let screen = draw(&mut app, 80, 20);
         assert!(screen.contains("Follow-up: no, the other file"), "{screen}");
         assert!(screen.contains("alt+up to edit all queued messages"));
 
-        // The empty registry fails every run at once. The queued prompt
-        // outlives the failed run and starts the next one.
         while app.is_running() {
             let event = app.next_event().await;
             app.on_event(event).await;
         }
         assert_eq!(user_prompts(&app), ["build it", "no, the other file"]);
-        assert!(app.queued.is_empty());
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        assert!(app.agent.pending_inputs().is_empty());
         assert!(!draw(&mut app, 80, 20).contains("Follow-up:"));
+    }
+
+    fn pending_text(app: &App) -> Vec<String> {
+        app.agent
+            .pending_inputs()
+            .into_iter()
+            .filter_map(|(_, message)| crate::app::prompt_text(message))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn steer_next_binding_and_pending_rows_follow_delivery_order() {
+        for (binding, key) in [("Ctrl+N", 'n'), ("Ctrl+P", 'p')] {
+            let mut app = test_app();
+            if key != 'n' {
+                app.meta
+                    .settings
+                    .extra
+                    .insert("steerNextKey".into(), binding.into());
+            }
+            app.start_run("build it");
+            submit_paste(&mut app, "same");
+            type_text(&mut app, "same");
+            if key != 'n' {
+                app.on_terminal_event(Event::Key(KeyEvent::new(
+                    KeyCode::Char('n'),
+                    KeyModifiers::CONTROL,
+                )));
+                assert_eq!(app.input.text(), "same");
+            }
+            app.on_terminal_event(Event::Key(KeyEvent::new(
+                KeyCode::Char(key),
+                KeyModifiers::CONTROL,
+            )));
+            type_text(&mut app, "now");
+            app.on_terminal_event(Event::Key(KeyEvent::new(
+                KeyCode::Char('j'),
+                KeyModifiers::CONTROL,
+            )));
+            for (width, hint) in [(48, "next"), (120, "steer next")] {
+                let screen = draw(&mut app, width, 20);
+                assert!(
+                    screen
+                        .lines()
+                        .last()
+                        .unwrap()
+                        .contains(&format!("{binding} {hint}")),
+                    "{screen}"
+                );
+                let next = screen.find("Steer next: same").unwrap();
+                let now = screen.find("Steer now: now").unwrap();
+                let queued = screen.find("Follow-up: same").unwrap();
+                assert!(next < now && now < queued, "{screen}");
+            }
+            app.on_terminal_event(Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)));
+            assert_eq!(app.input.text(), "same\n\nnow\n\nsame");
+            assert!(app.agent.pending_inputs().is_empty());
+            while app.is_running() {
+                let event = app.next_event().await;
+                app.on_event(event).await;
+            }
+            assert_eq!(user_prompts(&app), ["build it"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn identical_prompt_does_not_acknowledge_a_waiting_follow_up() {
+        let mut app = test_app();
+        app.start_run("same");
+        submit_paste(&mut app, "same");
+        let event = app.next_event().await;
+        assert!(matches!(
+            event,
+            crate::app::AppEvent::Agent(Some(AgentEvent::MessageEnd { .. }))
+        ));
+        app.on_event(event).await;
+        assert_eq!(user_prompts(&app), ["same"]);
+        app.abort_run();
+        assert_eq!(app.input.text(), "same");
     }
 
     #[tokio::test]
@@ -5065,7 +5167,7 @@ events = true
         // Alt+Up, back into the input box, the run keeps going.
         app.on_terminal_event(Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)));
         assert_eq!(app.input.text(), "first");
-        assert!(app.queued.is_empty());
+        assert!(app.agent.pending_inputs().is_empty());
         assert!(app.agent.cancel_token().is_some_and(|t| !t.is_cancelled()));
 
         // Queue it again plus one more, start a draft, then Esc, all of it
@@ -5092,7 +5194,6 @@ events = true
     #[tokio::test]
     async fn a_delivered_prompt_closes_the_turn_before_it() {
         let mut app = test_app();
-        app.queued.push("next".to_string());
         app.on_agent_event(Some(AgentEvent::MessageUpdate {
             event: cupel_core::types::AssistantMessageEvent::TextDelta {
                 content_index: 0,
@@ -5100,11 +5201,11 @@ events = true
             },
         }))
         .await;
+        app.on_agent_event(Some(AgentEvent::FollowUpStart)).await;
         app.on_agent_event(Some(AgentEvent::MessageEnd {
             message: cupel_agent::AgentMessage::user_text("next"),
         }))
         .await;
-        assert!(app.queued.is_empty(), "delivered, so no longer waiting");
         assert!(matches!(
             app.transcript.cells(),
             [Cell::Answer { text: answer }, Cell::User { text: prompt }]
@@ -5135,8 +5236,7 @@ events = true
         )));
         type_text(&mut app, "second line");
         assert_eq!(app.input.text(), "first line\nsecond line");
-        assert!(app.steering.is_empty());
-        assert!(app.queued.is_empty());
+        assert!(app.agent.pending_inputs().is_empty());
         assert!(app.pending_prompt.is_none());
         assert!(app.agent.take_steering().is_empty());
         assert!(app.agent.cancel_token().is_some_and(|t| !t.is_cancelled()));
@@ -5153,15 +5253,14 @@ events = true
             app.on_terminal_event(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)));
             assert_eq!(app.input.text(), "keep this draft");
             assert!(app.pending_prompt.is_none());
-            assert!(app.steering.is_empty());
-            assert!(app.queued.is_empty());
+            assert!(app.agent.pending_inputs().is_empty());
             assert!(app.agent.take_steering().is_empty());
         }
     }
 
     #[tokio::test]
     async fn ctrl_enter_while_running_steers_the_prompt() {
-        let mut app = test_app();
+        let (mut app, requests) = crate::streaming_tests::answering_app();
         app.start_run("build it");
         type_text(&mut app, "use the other file");
         app.on_terminal_event(Event::Key(KeyEvent::new(
@@ -5169,21 +5268,22 @@ events = true
             KeyModifiers::CONTROL,
         )));
         assert!(app.input.is_empty(), "the prompt left the input box");
-        assert_eq!(app.steering, ["use the other file"]);
-        assert!(app.queued.is_empty(), "steered, not queued");
+        assert_eq!(pending_text(&app), ["use the other file"]);
+        assert!(app.agent.take_follow_up().is_none(), "steered, not queued");
         // Ctrl+J remains an alternative steering binding.
         type_text(&mut app, "and keep the tests");
         app.on_terminal_event(Event::Key(KeyEvent::new(
             KeyCode::Char('j'),
             KeyModifiers::CONTROL,
         )));
-        assert_eq!(app.steering, ["use the other file", "and keep the tests"]);
+        assert_eq!(
+            pending_text(&app),
+            ["use the other file", "and keep the tests"]
+        );
         let screen = draw(&mut app, 80, 20);
-        assert!(screen.contains("Steer: use the other file"), "{screen}");
-        assert!(screen.contains("Steer: and keep the tests"), "{screen}");
+        assert!(screen.contains("Steer now: use the other file"), "{screen}");
+        assert!(screen.contains("Steer now: and keep the tests"), "{screen}");
 
-        // The empty registry fails every run at once. Both steered prompts
-        // reach the model together, as one block.
         while app.is_running() {
             let event = app.next_event().await;
             app.on_event(event).await;
@@ -5192,17 +5292,25 @@ events = true
             user_prompts(&app),
             ["build it", "use the other file", "and keep the tests"]
         );
-        assert!(app.steering.is_empty());
-        assert!(!draw(&mut app, 80, 20).contains("Steer:"));
+        assert!(app.agent.pending_inputs().is_empty());
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert!(!draw(&mut app, 80, 20).contains("Steer now:"));
     }
 
     #[tokio::test]
     async fn a_prompt_steered_after_the_last_look_starts_the_next_run() {
-        let mut app = test_app();
+        let (mut app, requests) = crate::streaming_tests::answering_app();
         app.start_run("build it");
         let mut steered = false;
+        let mut runs = 0;
         while app.is_running() {
             let event = app.next_event().await;
+            if matches!(
+                event,
+                crate::app::AppEvent::Agent(Some(AgentEvent::AgentEnd { .. }))
+            ) {
+                runs += 1;
+            }
             // The run is over but its end is not handled yet, the loop
             // will never look at the steering queue again.
             if !steered
@@ -5213,6 +5321,11 @@ events = true
             {
                 type_text(&mut app, "late");
                 app.on_terminal_event(Event::Key(KeyEvent::new(
+                    KeyCode::Char('n'),
+                    KeyModifiers::CONTROL,
+                )));
+                type_text(&mut app, "late");
+                app.on_terminal_event(Event::Key(KeyEvent::new(
                     KeyCode::Enter,
                     KeyModifiers::CONTROL,
                 )));
@@ -5221,14 +5334,16 @@ events = true
             app.on_event(event).await;
         }
         assert!(steered);
-        assert_eq!(user_prompts(&app), ["build it", "late"]);
-        assert!(app.steering.is_empty());
+        assert_eq!(runs, 2);
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        assert_eq!(user_prompts(&app), ["build it", "late", "late"]);
+        assert!(!has_notice(&app, "interrupted to steer"));
+        assert!(app.agent.pending_inputs().is_empty());
     }
 
     #[tokio::test]
     async fn a_reply_cut_short_by_steering_is_no_error() {
         let mut app = test_app();
-        app.steering.push("smaller steps".to_string());
         app.on_agent_event(Some(AgentEvent::MessageUpdate {
             event: cupel_core::types::AssistantMessageEvent::TextDelta {
                 content_index: 0,
@@ -5236,6 +5351,8 @@ events = true
             },
         }))
         .await;
+        app.on_agent_event(Some(AgentEvent::SteeringInterrupted))
+            .await;
         app.on_agent_event(Some(AgentEvent::MessageEnd {
             message: assistant_message("half a plan", cupel_core::types::StopReason::Aborted, 0),
         }))
@@ -5244,7 +5361,6 @@ events = true
             message: cupel_agent::AgentMessage::user_text("smaller steps"),
         }))
         .await;
-        assert!(app.steering.is_empty(), "delivered, so no longer waiting");
         // The partial prose stays plain prose, it is no final answer.
         assert!(matches!(
             app.transcript.cells(),
@@ -5268,10 +5384,15 @@ events = true
             KeyModifiers::CONTROL,
         )));
         submit_paste(&mut app, "queued");
+        type_text(&mut app, "next");
+        app.on_terminal_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('n'),
+            KeyModifiers::CONTROL,
+        )));
         type_text(&mut app, "draft");
         app.on_terminal_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
-        assert_eq!(app.input.text(), "steered\n\nqueued\n\ndraft");
-        assert!(app.steering.is_empty() && app.queued.is_empty());
+        assert_eq!(app.input.text(), "steered\n\nnext\n\nqueued\n\ndraft");
+        assert!(app.agent.pending_inputs().is_empty());
         // Taken back means never sent, the agent's copies are gone as well.
         assert!(app.agent.take_steering().is_empty());
         assert!(app.agent.take_follow_up().is_none());
@@ -8042,6 +8163,7 @@ events = true
         for (code, modifiers) in [
             (KeyCode::Enter, KeyModifiers::CONTROL),
             (KeyCode::Char('j'), KeyModifiers::CONTROL),
+            (KeyCode::Char('n'), KeyModifiers::CONTROL),
         ] {
             let mut app = test_app();
             let mut answer = open_question(&mut app);
@@ -8060,8 +8182,7 @@ events = true
             assert!(app.question.is_none());
             assert!(app.input.is_empty());
             assert!(app.pending_prompt.is_none());
-            assert!(app.steering.is_empty());
-            assert!(app.queued.is_empty());
+            assert!(app.agent.pending_inputs().is_empty());
         }
     }
 

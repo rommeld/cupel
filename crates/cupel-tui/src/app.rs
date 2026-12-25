@@ -79,8 +79,8 @@ pub struct App {
     pub recorder: SessionRecorder,
     pub pending_prompt: Option<String>,
     deferred_prompt_hooks: Vec<String>,
-    pub queued: Vec<String>,
-    pub steering: Vec<String>,
+    opening_prompt_shown: bool,
+    interrupted: bool,
     pub mouse_captured: bool,
     pub mouse_toggle_requested: bool,
     pub edit_draft_requested: bool,
@@ -194,12 +194,7 @@ impl core::fmt::Display for Activity {
     }
 }
 
-/// How a prompt sent while the agent works reaches it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Delivery {
-    Queue,
-    Steer,
-}
+pub use cupel_agent::agent::Delivery;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
@@ -428,8 +423,8 @@ impl App {
             session_candidates: SessionCandidates::default(),
             pending_prompt: None,
             deferred_prompt_hooks: Vec::new(),
-            queued: Vec::new(),
-            steering: Vec::new(),
+            opening_prompt_shown: false,
+            interrupted: false,
             mouse_captured: true,
             mouse_toggle_requested: false,
             edit_draft_requested: false,
@@ -1048,9 +1043,40 @@ impl App {
         self.cancel_mouse_drag();
     }
 
+    pub(crate) fn steer_next_key(&self) -> (&'static str, char) {
+        let configured = self
+            .meta
+            .settings
+            .extra
+            .get("steerNextKey")
+            .and_then(serde_json::Value::as_str);
+        let default = ("Ctrl+N", 'n');
+        [
+            default,
+            ("Ctrl+B", 'b'),
+            ("Ctrl+K", 'k'),
+            ("Ctrl+P", 'p'),
+            ("Ctrl+X", 'x'),
+        ]
+        .into_iter()
+        .find(|(label, _)| configured.is_some_and(|key| key.eq_ignore_ascii_case(label)))
+        .unwrap_or(default)
+    }
+
     fn on_key(&mut self, key: KeyEvent, double_esc: bool) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+
+        if key.modifiers == KeyModifiers::CONTROL
+            && key.code == KeyCode::Char(self.steer_next_key().1)
+        {
+            if self.question.is_some() {
+                self.answer_question();
+            } else {
+                self.submit(Delivery::SteerNext);
+            }
+            return;
+        }
 
         if key.code == KeyCode::Enter {
             // Alt+Enter is unbound. Handle prompt newlines before completion or
@@ -1153,11 +1179,8 @@ impl App {
             }
             (KeyCode::Esc, ..) if self.is_running() => self.abort_run(),
             (KeyCode::Esc, ..) if self.waiting_for_mcp() => {
-                if let Some(prompt) = self.pending_prompt.take() {
-                    self.steering.insert(0, prompt);
-                    self.restore_queued();
-                    self.refresh_autocomplete();
-                }
+                self.restore_queued();
+                self.refresh_autocomplete();
             }
             (KeyCode::Esc, ..) => {
                 self.selected_cell = None;
@@ -1892,8 +1915,8 @@ impl App {
     pub(crate) fn abort_run(&mut self) {
         self.last_answer = Status::Cancelled;
         self.question = None;
-        self.restore_queued();
         self.agent.abort();
+        self.restore_queued();
     }
 
     /// Hand every waiting prompt back to the input box, steered ones first (they were
@@ -1901,15 +1924,21 @@ impl App {
     /// Returns how many came back.
     fn restore_queued(&mut self) -> usize {
         self.deferred_prompt_hooks.clear();
-        // Both copies go, a prompt that is back in the input box must not also reach
-        // the model from the agent's queues.
-        self.agent.clear_steering();
-        self.agent.clear_follow_ups();
-        // take moves each list out and leaves an empty Vec behind.
-        let queued: Vec<String> = core::mem::take(&mut self.steering)
+        let queued: Vec<String> = self
+            .pending_prompt
+            .take()
             .into_iter()
-            .chain(core::mem::take(&mut self.queued))
+            .chain(
+                self.agent
+                    .withdraw_inputs()
+                    .into_iter()
+                    .filter_map(prompt_text),
+            )
             .collect();
+        self.restore_prompts(queued)
+    }
+
+    fn restore_prompts(&mut self, queued: Vec<String>) -> usize {
         let restored = queued.len();
         if restored > 0 {
             let typed = self.input.text().to_string();
@@ -1939,17 +1968,7 @@ impl App {
             &self.meta.cwd,
         ));
         if self.is_running() || self.pending_prompt.is_some() {
-            let message = AgentMessage::user_text(text);
-            match delivery {
-                Delivery::Queue => {
-                    self.agent.follow_up(message);
-                    self.queued.push(text.to_string());
-                }
-                Delivery::Steer => {
-                    self.agent.steer(message);
-                    self.steering.push(text.to_string());
-                }
-            }
+            self.agent.enqueue(AgentMessage::user_text(text), delivery);
             if self.pending_prompt.is_some() {
                 self.deferred_prompt_hooks.push(text.to_string());
             } else {
@@ -1996,7 +2015,7 @@ impl App {
             text: text.to_string(),
         });
         match self.agent.prompt_text(text) {
-            Ok(events) => self.begin_run(events),
+            Ok(events) => self.begin_run(events, true),
             Err(err) => {
                 self.last_answer = Status::Failed;
                 self.transcript.push(Cell::Error {
@@ -2007,7 +2026,9 @@ impl App {
     }
 
     /// A run started, keep its events, start its clock, and wait for the model.
-    fn begin_run(&mut self, events: AgentEventStream) {
+    fn begin_run(&mut self, events: AgentEventStream, opening_prompt_shown: bool) {
+        self.opening_prompt_shown = opening_prompt_shown;
+        self.interrupted = false;
         self.run_events = Some(events);
         self.run_started = Some(Instant::now());
         self.activity = Activity::Waiting;
@@ -2048,10 +2069,7 @@ impl App {
         if self.last_answer == Status::Cancelled {
             return;
         }
-        // Steering cut this reply short on purpose. No error. The run goes on with
-        // the steered prompt. Esc empties `steering` before it aborts, so an Esc never
-        // lands here.
-        if assistant.stop_reason == StopReason::Aborted && !self.steering.is_empty() {
+        if core::mem::take(&mut self.interrupted) {
             self.notice("interrupted to steer");
             return;
         }
@@ -2340,8 +2358,7 @@ impl App {
             || self.plugin_account.is_some()
             || self.pending_plugin.is_some()
             || self.pending_prompt.is_some()
-            || !self.queued.is_empty()
-            || !self.steering.is_empty()
+            || !self.agent.pending_inputs().is_empty()
     }
 
     /// Drop the rendered conversation and its hit-test state, not the session history.
@@ -2387,8 +2404,12 @@ impl App {
                     "prompt keys:".to_string(),
                     "  Enter        - send (queue while the agent is running)".to_string(),
                     "  Shift+Enter  - insert a newline".to_string(),
-                    "  Ctrl+Enter   - steer the running agent (or send when idle)".to_string(),
-                    "  Ctrl+J       - alternative steering binding".to_string(),
+                    "  Ctrl+Enter   - steer now: interrupt the reply, not running tools".to_string(),
+                    "  Ctrl+J       - steer now without modified Enter".to_string(),
+                    format!("  {}       - steer next: finish this reply and its tools first", self.steer_next_key().0),
+                    "               The current reply can still run commands before the next request.".to_string(),
+                    "  Alt+Up      - edit pending messages, steering first, then queued messages".to_string(),
+                    "  Esc         - abort and restore pending messages before your draft".to_string(),
                     "  Ctrl+G       - edit the draft in $VISUAL or $EDITOR without sending"
                         .to_string(),
                     "  Ctrl+F       - search the transcript; Enter next, Up previous, Esc close"
@@ -2955,7 +2976,7 @@ impl App {
             if self.last_answer != Status::Cancelled {
                 self.last_answer = Status::Failed;
             }
-            self.finish_run().await;
+            self.finish_run(true).await;
             return;
         };
 
@@ -3011,26 +3032,14 @@ impl App {
                 self.account_checkpoint(&message);
                 if let AgentMessage::Llm(Message::Assistant(assistant)) = &message {
                     self.account_assistant(assistant);
-                } else if let AgentMessage::Llm(Message::User(user)) = &message
-                    && let UserContentBody::Text(text) = &user.content
-                    && let Some(index) = self.queued.iter().position(|queued| queued == text)
+                } else if let Some(text) = prompt_text(message)
+                    && !core::mem::take(&mut self.opening_prompt_shown)
                 {
-                    // A queued prompt reached the model. The turn before it is complete,
-                    // so its last prose becomes its answer.
-                    self.queued.remove(index);
-                    self.transcript.promote_final_answer();
-                    self.transcript.push(Cell::User { text: text.clone() });
-                } else if let AgentMessage::Llm(Message::User(user)) = &message
-                    && let UserContentBody::Text(text) = &user.content
-                    && let Some(index) = self.steering.iter().position(|steered| steered == text)
-                {
-                    // A steered prompt reached the model. Unlike a queued one it
-                    // arrives mid task, so the prose before it is no final answer and
-                    // stays as it is.
-                    self.steering.remove(index);
-                    self.transcript.push(Cell::User { text: text.clone() });
+                    self.transcript.push(Cell::User { text });
                 }
             }
+            AgentEvent::FollowUpStart => self.transcript.promote_final_answer(),
+            AgentEvent::SteeringInterrupted => self.interrupted = true,
             AgentEvent::ToolExecutionStart {
                 tool_call_id,
                 tool_name,
@@ -3106,7 +3115,14 @@ impl App {
                     ),
                 });
             }
-            AgentEvent::AgentEnd { .. } => self.finish_run().await,
+            AgentEvent::AgentEnd { messages } => {
+                let blocked = matches!(
+                    messages.last(),
+                    Some(AgentMessage::Llm(Message::Assistant(reply)))
+                        if reply.error_kind == Some(ErrorKind::Config)
+                );
+                self.finish_run(blocked).await;
+            }
             AgentEvent::TurnStart => {
                 self.activity = Activity::Waiting;
                 self.thinking_cells.clear();
@@ -3115,7 +3131,7 @@ impl App {
         }
     }
 
-    async fn finish_run(&mut self) {
+    async fn finish_run(&mut self, blocked: bool) {
         if self.last_answer == Status::New {
             self.last_answer = Status::Failed;
         }
@@ -3140,24 +3156,25 @@ impl App {
         self.recorder.on_agent_end();
         // Joins the (already finished) run tasks so state flags settle.
         self.agent.wait_for_idle().await;
-        self.start_waiting();
-    }
-
-    fn start_waiting(&mut self) {
-        // A waiting prompt can outlive its run. Submitted after the loop's last look at
-        // the queues, or waiting behind a run that failed. Steered prompts go first,
-        // all together, as they would have in the run.
-        let steering = self.agent.take_steering();
-        let next = if steering.is_empty() {
-            self.agent.take_follow_up().map(|message| vec![message])
-        } else {
-            Some(steering)
-        };
-        if let Some(messages) = next {
+        if blocked || self.last_answer == Status::Cancelled {
+            self.restore_queued();
+            return;
+        }
+        if self.last_answer == Status::Failed {
+            let steering = self
+                .agent
+                .take_steering()
+                .into_iter()
+                .filter_map(prompt_text)
+                .collect();
+            self.restore_prompts(steering);
+        }
+        if !self.agent.pending_inputs().is_empty() {
             self.refresh_mcp_skill_prompt();
-            match self.agent.prompt(messages) {
-                Ok(events) => self.begin_run(events),
+            match self.agent.prompt_pending() {
+                Ok(events) => self.begin_run(events, false),
                 Err(err) => {
+                    self.restore_queued();
                     self.last_answer = Status::Failed;
                     self.transcript.push(Cell::Error {
                         text: err.to_string(),
@@ -3165,6 +3182,16 @@ impl App {
                 }
             }
         }
+    }
+}
+
+pub(crate) fn prompt_text(message: AgentMessage) -> Option<String> {
+    if let AgentMessage::Llm(Message::User(user)) = message
+        && let UserContentBody::Text(text) = user.content
+    {
+        Some(text)
+    } else {
+        None
     }
 }
 

@@ -19,7 +19,7 @@ use cupel_core::{
     types::{Message, Model, StopReason, ThinkingLevel},
 };
 
-use crate::agent_loop::{AgentEventSink, AgentEventStream, agent_event_channel, agent_loop};
+use crate::agent_loop::{AgentEventSink, AgentEventStream, agent_event_channel, run_with_input};
 use crate::types::{
     AgentContext, AgentEvent, AgentHooks, AgentLoopConfig, AgentMessage, AgentTool, NoHooks,
     RetryConfig, ToolExecutionMode,
@@ -84,11 +84,33 @@ pub enum AgentError {
     Busy,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    Queue,
+    Steer,
+    SteerNext,
+}
+
+#[derive(Default)]
+struct Pending {
+    revision: u64,
+    steering: Vec<(Delivery, AgentMessage)>,
+    follow_ups: VecDeque<AgentMessage>,
+}
+
+impl Pending {
+    fn take_steering(&mut self) -> Vec<AgentMessage> {
+        self.steering
+            .drain(..)
+            .map(|(_, message)| message)
+            .collect()
+    }
+}
+
 pub struct Agent {
     state: Arc<Mutex<AgentState>>,
     tools: Vec<Arc<dyn AgentTool>>,
-    follow_ups: Arc<Mutex<VecDeque<AgentMessage>>>,
-    steering: Arc<Mutex<Vec<AgentMessage>>>,
+    pending: Arc<Mutex<Pending>>,
     steering_signal: Arc<Notify>,
     hooks: Arc<dyn AgentHooks>,
     registry: Arc<Registry>,
@@ -118,8 +140,7 @@ impl Agent {
                 error_message: None,
             })),
             tools: options.tools,
-            follow_ups: Arc::new(Mutex::new(VecDeque::new())),
-            steering: Arc::new(Mutex::new(Vec::new())),
+            pending: Arc::default(),
             steering_signal: Arc::new(Notify::new()),
             hooks: options.hooks,
             registry: options.registry,
@@ -330,6 +351,7 @@ impl Agent {
     }
 
     pub fn reset(&self) {
+        drop(self.withdraw_inputs());
         {
             let mut state = self.state.lock().expect("agent state lock poisoned");
             state.messages.clear();
@@ -362,15 +384,18 @@ impl Agent {
         Ok(())
     }
 
+    fn edit_pending(&self) -> std::sync::MutexGuard<'_, Pending> {
+        let mut pending = self.pending.lock().expect("queue lock poisoned");
+        pending.revision += 1;
+        pending
+    }
+
     /// Queue a message to run once the agent would otherwise stop.
     /// Meant to be called while a run is active. The loop takes one
     /// queued message each time the model has finished, so every
     /// message gets its own complete answer.
     pub fn follow_up(&self, message: AgentMessage) {
-        self.follow_ups
-            .lock()
-            .expect("follow-up queue lock poisoned")
-            .push_back(message);
+        self.enqueue(message, Delivery::Queue);
     }
 
     /// Take the oldest queued follow up out of the queue. A run can end
@@ -379,19 +404,13 @@ impl Agent {
     /// starts the next run with this message.
     #[must_use]
     pub fn take_follow_up(&self) -> Option<AgentMessage> {
-        self.follow_ups
-            .lock()
-            .expect("follow-up queue lock poisoned")
-            .pop_front()
+        self.edit_pending().follow_ups.pop_front()
     }
 
     /// Drop every queued follow up. The user took the queued prompts back
     /// into the editor.
     pub fn clear_follow_ups(&self) {
-        self.follow_ups
-            .lock()
-            .expect("follow-up queue lock poisoned")
-            .clear();
+        self.edit_pending().follow_ups.clear();
     }
 
     /// Steer the active run. The message goes in before the model's next request, and
@@ -399,14 +418,44 @@ impl Agent {
     /// Tools that are already running finish first. Unlike a follow up, every waiting
     /// steering message is delivered at the same moment.
     pub fn steer(&self, message: AgentMessage) {
-        self.steering
-            .lock()
-            .expect("steering queue lock poisoned")
-            .push(message);
-        // notify_one stores a permit when nobody is waiting right now, so a message
-        // that arrives just before the next reply starts streaming still interrupts
-        // it.
-        self.steering_signal.notify_one();
+        self.enqueue(message, Delivery::Steer);
+    }
+
+    pub fn steer_next(&self, message: AgentMessage) {
+        self.enqueue(message, Delivery::SteerNext);
+    }
+
+    pub fn enqueue(&self, message: AgentMessage, delivery: Delivery) {
+        let mut pending = self.edit_pending();
+        match delivery {
+            Delivery::Queue => pending.follow_ups.push_back(message),
+            Delivery::Steer | Delivery::SteerNext => pending.steering.push((delivery, message)),
+        }
+        if delivery == Delivery::Steer {
+            self.steering_signal.notify_one();
+        }
+    }
+
+    #[must_use]
+    pub fn pending_inputs(&self) -> Vec<(Delivery, AgentMessage)> {
+        let pending = self.pending.lock().expect("queue lock poisoned");
+        let mut inputs = pending.steering.clone();
+        inputs.extend(
+            pending
+                .follow_ups
+                .iter()
+                .cloned()
+                .map(|message| (Delivery::Queue, message)),
+        );
+        inputs
+    }
+
+    #[must_use]
+    pub fn withdraw_inputs(&self) -> Vec<AgentMessage> {
+        let mut pending = self.edit_pending();
+        let mut inputs = pending.take_steering();
+        inputs.extend(pending.follow_ups.drain(..));
+        inputs
     }
 
     /// Take every waiting steering message out of the queue. Like follow ups, they can
@@ -414,16 +463,13 @@ impl Agent {
     /// the next run with them.
     #[must_use]
     pub fn take_steering(&self) -> Vec<AgentMessage> {
-        core::mem::take(&mut *self.steering.lock().expect("steering queue lock poisoned"))
+        self.edit_pending().take_steering()
     }
 
     /// Drop every waiting steering message. The user took the prompts back into the
     /// editor.
     pub fn clear_steering(&self) {
-        self.steering
-            .lock()
-            .expect("steering queue lock poisoned")
-            .clear();
+        self.edit_pending().steering.clear();
     }
 
     /// Cancellation token of the active run, if any (e.g. for a Ctrl C
@@ -457,6 +503,18 @@ impl Agent {
 
     /// Start a run with prepared prompt messages.
     pub fn prompt(&mut self, prompts: Vec<AgentMessage>) -> Result<AgentEventStream, AgentError> {
+        self.start(prompts, false)
+    }
+
+    pub fn prompt_pending(&mut self) -> Result<AgentEventStream, AgentError> {
+        self.start(Vec::new(), true)
+    }
+
+    fn start(
+        &mut self,
+        prompts: Vec<AgentMessage>,
+        idle: bool,
+    ) -> Result<AgentEventStream, AgentError> {
         if self
             .active
             .as_ref()
@@ -501,13 +559,12 @@ impl Agent {
             )
         };
 
-        // The run's hooks = user hooks + our queue draining.
-        let hooks: Arc<dyn AgentHooks> = Arc::new(RunHooks {
-            inner: Arc::clone(&self.hooks),
-            follow_ups: Arc::clone(&self.follow_ups),
-            steering: Arc::clone(&self.steering),
+        let input = RunInput {
+            hooks: Arc::clone(&self.hooks),
+            idle,
+            pending: Arc::clone(&self.pending),
             steering_signal: Arc::clone(&self.steering_signal),
-        });
+        };
         let registry = Arc::clone(&self.registry);
 
         {
@@ -519,11 +576,11 @@ impl Agent {
         // Task 1, the loop itself, emitting into the internal channel.
         let loop_cancel = cancel.clone();
         tokio::spawn(async move {
-            let _ = agent_loop(
+            let _ = run_with_input(
                 prompts,
                 context,
                 config,
-                hooks,
+                input,
                 registry,
                 loop_cancel,
                 internal_sink,
@@ -602,100 +659,102 @@ fn reports_context_size(message: &AgentMessage) -> bool {
     assistant.usage.context_size() > 0
 }
 
-/// Hook decorator that adds the Agent's queue draining on top of user hooks.
-struct RunHooks {
-    inner: Arc<dyn AgentHooks>,
-    follow_ups: Arc<Mutex<VecDeque<AgentMessage>>>,
-    steering: Arc<Mutex<Vec<AgentMessage>>>,
+pub(crate) struct RunInput {
+    hooks: Arc<dyn AgentHooks>,
+    idle: bool,
+    pending: Arc<Mutex<Pending>>,
     steering_signal: Arc<Notify>,
 }
 
-#[async_trait::async_trait]
-impl AgentHooks for RunHooks {
-    async fn on_user_messages(&self, messages: &[AgentMessage]) {
-        self.inner.on_user_messages(messages).await;
+pub(crate) struct Batch {
+    pub revision: u64,
+    pub follow_up: bool,
+    pub messages: Vec<AgentMessage>,
+}
+
+pub(crate) enum Reservation {
+    Steering(Vec<(Delivery, AgentMessage)>),
+    FollowUp(Box<AgentMessage>),
+}
+
+impl RunInput {
+    pub fn hooks(&self) -> &dyn AgentHooks {
+        self.hooks.as_ref()
     }
 
-    async fn model_request_problem(&self) -> Option<String> {
-        self.inner.model_request_problem().await
-    }
-    fn cancellation_token(&self) -> Option<CancellationToken> {
-        self.inner.cancellation_token()
-    }
-    async fn observe_usage(&self, usage: Option<&cupel_core::types::Usage>) {
-        self.inner.observe_usage(usage).await;
-    }
-    async fn request_messages(&self) -> Vec<AgentMessage> {
-        self.inner.request_messages().await
+    pub fn starts_idle(&self) -> bool {
+        self.idle
     }
 
-    fn refold_checkout(&self) -> Option<&str> {
-        self.inner.refold_checkout()
+    pub fn new(hooks: Arc<dyn AgentHooks>) -> Self {
+        Self {
+            hooks,
+            idle: false,
+            pending: Arc::default(),
+            steering_signal: Arc::default(),
+        }
     }
 
-    fn preserve_context_records(&self) -> bool {
-        self.inner.preserve_context_records()
+    pub fn snapshot(&self, idle: bool) -> Batch {
+        let pending = self.pending.lock().expect("queue lock poisoned");
+        let follow_up = idle && pending.steering.is_empty() && !pending.follow_ups.is_empty();
+        let messages = if follow_up {
+            pending.follow_ups.front().cloned().into_iter().collect()
+        } else {
+            pending.steering.iter().map(|(_, m)| m.clone()).collect()
+        };
+        Batch {
+            revision: pending.revision,
+            follow_up,
+            messages,
+        }
     }
 
-    async fn convert_to_llm(&self, messages: &[AgentMessage]) -> Vec<Message> {
-        self.inner.convert_to_llm(messages).await
-    }
-
-    async fn transform_context(&self, messages: Vec<AgentMessage>) -> Vec<AgentMessage> {
-        self.inner.transform_context(messages).await
-    }
-
-    async fn api_key(&self, provider: &str) -> Option<String> {
-        self.inner.api_key(provider).await
-    }
-
-    async fn before_tool_call(
+    pub fn dispatch<T, E>(
         &self,
-        assistant: &cupel_core::types::AssistantMessage,
-        tool_call: &cupel_core::types::ToolCall,
-    ) -> Option<crate::types::BeforeToolCallResult> {
-        self.inner.before_tool_call(assistant, tool_call).await
+        batch: &Batch,
+        start: impl FnOnce() -> Result<T, E>,
+    ) -> Result<Option<(T, Reservation)>, E> {
+        let mut pending = self.pending.lock().expect("queue lock poisoned");
+        if pending.revision != batch.revision {
+            return Ok(None);
+        }
+        let stream = start()?;
+        let reserved = if batch.follow_up {
+            Reservation::FollowUp(Box::new(
+                pending.follow_ups.pop_front().expect("unchanged follow-up"),
+            ))
+        } else {
+            Reservation::Steering(core::mem::take(&mut pending.steering))
+        };
+        Ok(Some((stream, reserved)))
     }
 
-    async fn should_stop_after_turn(
-        &self,
-        message: &cupel_core::types::AssistantMessage,
-        tool_results: &[cupel_core::types::ToolResultMessage],
-    ) -> bool {
-        self.inner
-            .should_stop_after_turn(message, tool_results)
-            .await
+    pub fn restore_unsent(&self, reserved: Reservation) {
+        let mut pending = self.pending.lock().expect("queue lock poisoned");
+        match reserved {
+            Reservation::FollowUp(message) => pending.follow_ups.push_front(*message),
+            Reservation::Steering(mut messages) => {
+                messages.append(&mut pending.steering);
+                pending.steering = messages;
+            }
+        }
     }
 
-    async fn follow_up_messages(&self) -> Vec<AgentMessage> {
-        let mut messages = self.inner.follow_up_messages().await;
-        messages.extend(
-            self.follow_ups
-                .lock()
-                .expect("follow-up queue lock poisoned")
-                .pop_front(),
-        );
-        messages
-    }
-
-    async fn steering_messages(&self) -> Vec<AgentMessage> {
-        let mut messages = self.inner.steering_messages().await;
-        messages.append(&mut self.steering.lock().expect("steering queue lock poisoned"));
-        messages
-    }
-
-    async fn steering_arrived(&self) {
+    pub async fn steering_arrived(&self) {
         let own = async {
             loop {
                 self.steering_signal.notified().await;
                 // A permit can be older than the queue's last drain. The message it
                 // announced went out at a turn boundary already. Only a waiting
                 // message is worth an interruption.
-                let waiting = !self
-                    .steering
+                let waiting = self
+                    .pending
                     .lock()
-                    .expect("steering queue lock poisoned")
-                    .is_empty();
+                    .expect("queue lock poisoned")
+                    .steering
+                    .iter()
+                    .any(|(mode, _)| *mode == Delivery::Steer);
                 if waiting {
                     return;
                 }
@@ -704,7 +763,7 @@ impl AgentHooks for RunHooks {
         // Whichever source has something first.
         tokio::select! {
             () = own => {}
-            () = self.inner.steering_arrived() => {}
+            () = self.hooks.steering_arrived() => {}
         }
     }
 }

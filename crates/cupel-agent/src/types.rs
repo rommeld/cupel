@@ -223,7 +223,7 @@ pub struct AgentLoopConfig {
 /// so implementors override only what they need.
 #[async_trait::async_trait]
 pub trait AgentHooks: Send + Sync {
-    /// User input has been consumed, before its first model request or tool call.
+    /// User input has been consumed, before any response or tool call is processed.
     /// Unlike frontend events, this boundary cannot lag behind tool execution.
     async fn on_user_messages(&self, _messages: &[AgentMessage]) {}
 
@@ -298,7 +298,7 @@ pub trait AgentHooks: Send + Sync {
         Vec::new()
     }
 
-    /// Resolves once steering messages are waiting. The loop races every model reply
+    /// Resolves for immediate steering only. The loop races every model reply
     /// against it and cuts the reply short when it resolves. The default never
     /// resolves, without steering, nothing interrupts.
     async fn steering_arrived(&self) {
@@ -331,6 +331,8 @@ pub enum AgentEvent {
         messages: Vec<AgentMessage>,
     },
     TurnStart,
+    SteeringInterrupted,
+    FollowUpStart,
     TurnEnd {
         message: Box<AgentMessage>,
         tool_results: Vec<ToolResultMessage>,

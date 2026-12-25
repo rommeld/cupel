@@ -195,7 +195,7 @@ def check(binary, root, scenario):
                     wait_for(lambda: visible(b"Connecting MCP servers"), "early submission wait", timeout=4)
                     pending.clear()
                     write(second + (b"\r" if dispatch else b"\x1b[13;5u"))
-                    prefix = b"Follow-up: " if dispatch else b"Steer: "
+                    prefix = b"Follow-up: " if dispatch else b"Steer now: "
                     wait_for(lambda: visible(prefix + second), "second submission queued", timeout=4)
                     if dispatch:
                         pending.clear()

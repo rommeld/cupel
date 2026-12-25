@@ -91,9 +91,8 @@ fn streaming_session(mut app: App) -> (Sessions, AgentEventSink) {
 #[tokio::test]
 async fn scroll_and_cancel_with_agent_events_still_queued() {
     let root = tempfile::tempdir().unwrap();
-    let mut app = test_app_with_home(root.path(), "streaming");
+    let app = test_app_with_home(root.path(), "streaming");
     let path = app.recorder.sessions_dir().unwrap().join("streaming.jsonl");
-    app.queued.push("queued prompt".into());
     app.agent
         .follow_up(AgentMessage::user_text("queued prompt"));
     let (mut sessions, sink) = streaming_session(app);
@@ -200,6 +199,191 @@ impl Provider for RetryProvider {
         }
         stream
     }
+}
+
+#[tokio::test]
+async fn unsent_steering_returns_to_the_editor_on_abort_or_dispatch_failure() {
+    use crate::app::Delivery;
+    use cupel_core::types::Api;
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct Gate {
+        lookup: Notify,
+        resume: Notify,
+    }
+    #[async_trait::async_trait]
+    impl cupel_agent::AgentHooks for Gate {
+        async fn api_key(&self, _: &str) -> Option<String> {
+            self.lookup.notify_one();
+            self.resume.notified().await;
+            None
+        }
+    }
+
+    for (api, expected_error) in [
+        (None, None),
+        (Some("unregistered"), Some("no API provider registered")),
+        (Some(Api::ANTHROPIC_MESSAGES), Some("no API key")),
+        (
+            Some(Api::OPENAI_CODEX_RESPONSES),
+            Some("needs a ChatGPT login"),
+        ),
+    ] {
+        let (mut app, requests) = answering_app();
+        let model = app.agent.state().model;
+        let abort = api.is_none();
+        if let Some(api) = api {
+            let mut failing = model.clone();
+            failing.api = api.into();
+            app.agent.set_model(failing);
+            if api == Api::OPENAI_CODEX_RESPONSES {
+                app.agent.set_api_key(Some("not-a-login-token".into()));
+            }
+        }
+        let gate = Arc::new(Gate::default());
+        app.agent
+            .set_hooks(Arc::clone(&gate) as Arc<dyn cupel_agent::AgentHooks>);
+        app.start_run("original");
+        app.send("later", Delivery::Queue);
+        app.send("clarify", Delivery::SteerNext);
+        app.send("also", Delivery::SteerNext);
+        app.on_terminal_event(Event::Paste("draft".into()));
+        gate.lookup.notified().await;
+        let waiting = crate::ui::tests::draw(&mut app, 80, 20);
+        assert!(waiting.contains("Steer next: clarify"), "{waiting}");
+        assert!(waiting.contains("Steer next: also"), "{waiting}");
+        assert!(waiting.contains("Follow-up: later"), "{waiting}");
+        if abort {
+            app.on_terminal_event(escape());
+        }
+        // Only gate this run. An unexpected follow-up must fail the assertion, not hang.
+        app.agent.set_hooks(Arc::new(cupel_agent::NoHooks));
+        gate.resume.notify_one();
+        while app.is_running() {
+            let event = app.next_event().await;
+            app.on_event(event).await;
+        }
+        assert_eq!(app.input.text(), "clarify\n\nalso\n\nlater\n\ndraft");
+        if let Some(expected_error) = expected_error {
+            assert!(
+                app.agent
+                    .state()
+                    .error_message
+                    .as_deref()
+                    .is_some_and(|e| e.contains(expected_error))
+            );
+        }
+        assert!(requests.lock().unwrap().is_empty());
+        assert!(app.agent.pending_inputs().is_empty());
+        assert_eq!(
+            app.last_answer,
+            if abort {
+                Status::Cancelled
+            } else {
+                Status::Failed
+            }
+        );
+        app.agent.set_model(model);
+        app.agent.set_api_key(None);
+        app.start_run("unrelated");
+        while app.is_running() {
+            let event = app.next_event().await;
+            app.on_event(event).await;
+        }
+        let sent = requests.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0]
+                .messages
+                .iter()
+                .cloned()
+                .map(AgentMessage::Llm)
+                .filter_map(crate::app::prompt_text)
+                .collect::<Vec<_>>(),
+            ["original", "unrelated"]
+        );
+    }
+}
+
+pub(crate) fn answering_app() -> (App, Arc<std::sync::Mutex<Vec<Context>>>) {
+    struct Recorder(Arc<std::sync::Mutex<Vec<Context>>>);
+    impl Provider for Recorder {
+        fn api(&self) -> &str {
+            "recorder"
+        }
+
+        fn stream(&self, _: &Model, context: Context, _: StreamOptions) -> AssistantMessageStream {
+            self.0.lock().unwrap().push(context);
+            let (stream, sink) = assistant_message_channel();
+            let AgentMessage::Llm(cupel_core::types::Message::Assistant(reply)) =
+                assistant_message("ok", StopReason::Stop, 0)
+            else {
+                panic!("expected reply")
+            };
+            assert!(sink.done(StopReason::Stop, reply));
+            stream
+        }
+    }
+    let app = test_app();
+    let mut model = app.agent.state().model;
+    let requests = Arc::default();
+    let provider = Recorder(Arc::clone(&requests));
+    model.api = provider.api().into();
+    let mut registry = Registry::new();
+    registry.register(Arc::new(
+        cupel_core::providers::anthropic::AnthropicProvider::new(),
+    ));
+    registry.register(Arc::new(
+        cupel_core::providers::openai_codex_responses::OpenAiCodexResponsesProvider::new(),
+    ));
+    registry.register(Arc::new(provider));
+    (
+        App::new(
+            Agent::new(AgentOptions::new(model, Arc::new(registry))),
+            app.meta,
+            app.recorder,
+        ),
+        requests,
+    )
+}
+
+#[tokio::test]
+async fn terminal_failure_starts_the_next_enter_queued_prompt_once() {
+    let mut app = test_app();
+    let provider = Arc::new(RetryProvider {
+        retry_error: None,
+        calls: AtomicUsize::new(0),
+    });
+    let mut model = app.agent.state().model;
+    model.api = provider.api().into();
+    let mut registry = Registry::new();
+    registry.register(Arc::<RetryProvider>::clone(&provider));
+    let mut options = AgentOptions::new(model, Arc::new(registry));
+    options.retry.max_retries = 0;
+    app.agent = Agent::new(options);
+    app.start_run("first");
+    app.on_terminal_event(Event::Paste("next".into()));
+    app.on_terminal_event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    while app.is_running() {
+        let event = app.next_event().await;
+        app.on_event(event).await;
+    }
+    assert_eq!(provider.calls.load(Ordering::Relaxed), 2);
+    assert_eq!(app.last_answer, Status::Done);
+    assert!(app.input.is_empty());
+    assert_eq!(
+        app.agent
+            .state()
+            .messages
+            .into_iter()
+            .filter_map(crate::app::prompt_text)
+            .collect::<Vec<_>>(),
+        ["first", "next"]
+    );
 }
 
 #[tokio::test]

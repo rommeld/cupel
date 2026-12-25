@@ -28,6 +28,25 @@ cargo install --locked --path crates/cupel-tui
 cargo install --locked --path crates/cupel-acp
 ```
 
+## Change a task while Cupel works
+
+Type a clarification such as `Also test empty input.` Choose when Cupel sends it:
+
+- **Ctrl+N** steers the next request. Cupel keeps the current reply and finishes its tool calls first.
+  The reply can still run commands before the clarification takes effect.
+- **Ctrl+Enter** or **Ctrl+J** steers now. Cupel can redirect sooner by interrupting a streaming reply.
+  Tools already running still finish.
+- **Enter** queues a follow-up for when the task ends, even if the reply fails.
+
+If a configuration error prevents sending a request, Cupel returns the unsent messages to the editor.
+Fix the configuration before you submit them again.
+
+Press **Alt+Up** to edit pending messages or **Esc** to abort and recover them.
+Cupel restores steering messages in submission order, then queued follow-ups, then your draft.
+
+To rebind **Steer next**, set `"steerNextKey": "Ctrl+P"` in `~/.cupel/settings.json` and restart Cupel.
+Choose **Ctrl+N**, **Ctrl+B**, **Ctrl+K**, **Ctrl+P**, or **Ctrl+X**. None requires modified Enter support.
+
 ## Export a headless run for Harbor
 
 On Linux, run these commands from your project. Set `MODEL_ID` to a model available in
