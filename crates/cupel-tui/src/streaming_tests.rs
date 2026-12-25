@@ -220,12 +220,17 @@ async fn unsent_steering_returns_to_the_editor_on_abort_or_dispatch_failure() {
         }
     }
 
-    for abort in [true, false] {
+    for api in [
+        None,
+        Some("unregistered"),
+        Some(cupel_core::types::Api::ANTHROPIC_MESSAGES),
+    ] {
         let (mut app, requests) = answering_app();
         let model = app.agent.state().model;
-        if !abort {
+        let abort = api.is_none();
+        if let Some(api) = api {
             let mut missing = model.clone();
-            missing.api = "unregistered".into();
+            missing.api = api.into();
             app.agent.set_model(missing);
         }
         let gate = Arc::new(Gate::default());
@@ -250,6 +255,15 @@ async fn unsent_steering_returns_to_the_editor_on_abort_or_dispatch_failure() {
             app.on_event(event).await;
         }
         assert_eq!(app.input.text(), "clarify\n\nalso\n\nlater\n\ndraft");
+        if api == Some(cupel_core::types::Api::ANTHROPIC_MESSAGES) {
+            assert!(
+                app.agent
+                    .state()
+                    .error_message
+                    .as_deref()
+                    .is_some_and(|e| e.contains("no API key"))
+            );
+        }
         assert!(requests.lock().unwrap().is_empty());
         assert!(app.agent.pending_inputs().is_empty());
         assert_eq!(
@@ -307,6 +321,9 @@ pub(crate) fn answering_app() -> (App, Arc<std::sync::Mutex<Vec<Context>>>) {
     let provider = Recorder(Arc::clone(&requests));
     model.api = provider.api().into();
     let mut registry = Registry::new();
+    registry.register(Arc::new(
+        cupel_core::providers::anthropic::AnthropicProvider::new(),
+    ));
     registry.register(Arc::new(provider));
     (
         App::new(
@@ -316,6 +333,44 @@ pub(crate) fn answering_app() -> (App, Arc<std::sync::Mutex<Vec<Context>>>) {
         ),
         requests,
     )
+}
+
+#[tokio::test]
+async fn terminal_failure_starts_the_next_enter_queued_prompt_once() {
+    let mut app = test_app();
+    let provider = Arc::new(RetryProvider {
+        retry_error: None,
+        calls: AtomicUsize::new(0),
+    });
+    let mut model = app.agent.state().model;
+    model.api = provider.api().into();
+    let mut registry = Registry::new();
+    registry.register(Arc::<RetryProvider>::clone(&provider));
+    let mut options = AgentOptions::new(model, Arc::new(registry));
+    options.retry.max_retries = 0;
+    app.agent = Agent::new(options);
+    app.start_run("first");
+    app.on_terminal_event(Event::Paste("next".into()));
+    app.on_terminal_event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    while app.is_running() {
+        let event = app.next_event().await;
+        app.on_event(event).await;
+    }
+    assert_eq!(provider.calls.load(Ordering::Relaxed), 2);
+    assert_eq!(app.last_answer, Status::Done);
+    assert!(app.input.is_empty());
+    assert_eq!(
+        app.agent
+            .state()
+            .messages
+            .into_iter()
+            .filter_map(crate::app::prompt_text)
+            .collect::<Vec<_>>(),
+        ["first", "next"]
+    );
 }
 
 #[tokio::test]

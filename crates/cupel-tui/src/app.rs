@@ -1935,6 +1935,10 @@ impl App {
                     .filter_map(prompt_text),
             )
             .collect();
+        self.restore_prompts(queued)
+    }
+
+    fn restore_prompts(&mut self, queued: Vec<String>) -> usize {
         let restored = queued.len();
         if restored > 0 {
             let typed = self.input.text().to_string();
@@ -2972,7 +2976,7 @@ impl App {
             if self.last_answer != Status::Cancelled {
                 self.last_answer = Status::Failed;
             }
-            self.finish_run().await;
+            self.finish_run(true).await;
             return;
         };
 
@@ -3111,7 +3115,14 @@ impl App {
                     ),
                 });
             }
-            AgentEvent::AgentEnd { .. } => self.finish_run().await,
+            AgentEvent::AgentEnd { messages } => {
+                let blocked = matches!(
+                    messages.last(),
+                    Some(AgentMessage::Llm(Message::Assistant(reply)))
+                        if reply.error_kind == Some(ErrorKind::Config)
+                );
+                self.finish_run(blocked).await;
+            }
             AgentEvent::TurnStart => {
                 self.activity = Activity::Waiting;
                 self.thinking_cells.clear();
@@ -3120,7 +3131,7 @@ impl App {
         }
     }
 
-    async fn finish_run(&mut self) {
+    async fn finish_run(&mut self, blocked: bool) {
         if self.last_answer == Status::New {
             self.last_answer = Status::Failed;
         }
@@ -3145,9 +3156,20 @@ impl App {
         self.recorder.on_agent_end();
         // Joins the (already finished) run tasks so state flags settle.
         self.agent.wait_for_idle().await;
-        if matches!(self.last_answer, Status::Failed | Status::Cancelled) {
+        if blocked || self.last_answer == Status::Cancelled {
             self.restore_queued();
-        } else if !self.agent.pending_inputs().is_empty() {
+            return;
+        }
+        if self.last_answer == Status::Failed {
+            let steering = self
+                .agent
+                .take_steering()
+                .into_iter()
+                .filter_map(prompt_text)
+                .collect();
+            self.restore_prompts(steering);
+        }
+        if !self.agent.pending_inputs().is_empty() {
             self.refresh_mcp_skill_prompt();
             match self.agent.prompt_pending() {
                 Ok(events) => self.begin_run(events, false),

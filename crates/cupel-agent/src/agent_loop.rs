@@ -251,7 +251,18 @@ async fn run_loop(
                             return;
                         }
                     }
-                    Ok(Some(stream)) => {
+                    Ok(Some((stream, reserved))) => break Ok((stream, tokens, pending, reserved)),
+                }
+            };
+            idle = false;
+            sink.emit(AgentEvent::TurnStart);
+            let (response, dispatched_tokens) = match dispatched {
+                Ok((stream, tokens, pending, reserved)) => {
+                    let acknowledge = async |unsent| {
+                        if unsent {
+                            input.restore_unsent(reserved);
+                            return;
+                        }
                         if follow_up || batch.follow_up {
                             sink.emit(AgentEvent::FollowUpStart);
                         }
@@ -261,17 +272,12 @@ async fn run_loop(
                         for message in pending {
                             record_message(&mut context, new_messages, sink, message);
                         }
-                        break Ok((stream, tokens));
-                    }
+                    };
+                    (
+                        stream_assistant_response(&input, sink, stream, &turn, acknowledge).await,
+                        Some(tokens),
+                    )
                 }
-            };
-            idle = false;
-            sink.emit(AgentEvent::TurnStart);
-            let (response, dispatched_tokens) = match dispatched {
-                Ok((stream, tokens)) => (
-                    stream_assistant_response(&input, sink, stream, &turn).await,
-                    Some(tokens),
-                ),
                 Err(error) => (Err(error), None),
             };
             let mut message = response.unwrap_or_else(|error| error_message(&config.model, &error));
@@ -810,6 +816,7 @@ async fn stream_assistant_response(
     sink: &AgentEventSink,
     mut stream: AssistantMessageStream,
     cancel: &CancellationToken,
+    acknowledge: impl AsyncFnOnce(bool),
 ) -> Result<AssistantMessage, InferenceError> {
     // One wait for the whole reply. pin! fixes the future in place, so each pass of
     // the loop below polls the same wait through `&mut` instead of starting a new one.
@@ -819,20 +826,33 @@ async fn stream_assistant_response(
         tokio::time::sleep(core::time::Duration::from_secs(1)).await;
     });
 
+    let mut acknowledge = Some(acknowledge);
     let message = loop {
-        tokio::select! {
+        let event = tokio::select! {
             biased;
-            () = &mut cancellation_deadline => return Err(InferenceError::Aborted),
-            () = &mut steering, if !cancel.is_cancelled() => cancel.cancel(),
-            event = stream.next() => {
-                match event.ok_or(MessageStreamError::ClosedBeforeTerminalEvent)? {
-                    AssistantMessageEvent::Start => {}
-                    AssistantMessageEvent::Done { message, .. }
-                    | AssistantMessageEvent::Error { error: message, .. } => break message,
-                    other if !cancel.is_cancelled() => sink.emit(AgentEvent::MessageUpdate { event: other }),
-                    _ => {}
-                }
+            () = &mut cancellation_deadline => Err(InferenceError::Aborted),
+            () = &mut steering, if !cancel.is_cancelled() => {
+                cancel.cancel();
+                continue;
             }
+            event = stream.next() => event.ok_or_else(|| InferenceError::from(MessageStreamError::ClosedBeforeTerminalEvent)),
+        };
+        if let Some(acknowledge) = acknowledge.take() {
+            let unsent = matches!(
+                &event,
+                Ok(AssistantMessageEvent::Error { error, .. })
+                    if error.error_kind == Some(ErrorKind::Config)
+            );
+            acknowledge(unsent).await;
+        }
+        match event? {
+            AssistantMessageEvent::Start => {}
+            AssistantMessageEvent::Done { message, .. }
+            | AssistantMessageEvent::Error { error: message, .. } => break message,
+            other if !cancel.is_cancelled() => {
+                sink.emit(AgentEvent::MessageUpdate { event: other });
+            }
+            _ => {}
         }
     };
     input.hooks().observe_usage(Some(&message.usage)).await;

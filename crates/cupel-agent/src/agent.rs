@@ -672,6 +672,11 @@ pub(crate) struct Batch {
     pub messages: Vec<AgentMessage>,
 }
 
+pub(crate) enum Reservation {
+    Steering(Vec<(Delivery, AgentMessage)>),
+    FollowUp(Box<AgentMessage>),
+}
+
 impl RunInput {
     pub fn hooks(&self) -> &dyn AgentHooks {
         self.hooks.as_ref()
@@ -709,18 +714,31 @@ impl RunInput {
         &self,
         batch: &Batch,
         start: impl FnOnce() -> Result<T, E>,
-    ) -> Result<Option<T>, E> {
+    ) -> Result<Option<(T, Reservation)>, E> {
         let mut pending = self.pending.lock().expect("queue lock poisoned");
         if pending.revision != batch.revision {
             return Ok(None);
         }
         let stream = start()?;
-        if batch.follow_up {
-            pending.follow_ups.pop_front();
+        let reserved = if batch.follow_up {
+            Reservation::FollowUp(Box::new(
+                pending.follow_ups.pop_front().expect("unchanged follow-up"),
+            ))
         } else {
-            pending.steering.clear();
+            Reservation::Steering(core::mem::take(&mut pending.steering))
+        };
+        Ok(Some((stream, reserved)))
+    }
+
+    pub fn restore_unsent(&self, reserved: Reservation) {
+        let mut pending = self.pending.lock().expect("queue lock poisoned");
+        match reserved {
+            Reservation::FollowUp(message) => pending.follow_ups.push_front(*message),
+            Reservation::Steering(mut messages) => {
+                messages.append(&mut pending.steering);
+                pending.steering = messages;
+            }
         }
-        Ok(Some(stream))
     }
 
     pub async fn steering_arrived(&self) {
