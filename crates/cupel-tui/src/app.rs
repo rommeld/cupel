@@ -1915,8 +1915,8 @@ impl App {
     pub(crate) fn abort_run(&mut self) {
         self.last_answer = Status::Cancelled;
         self.question = None;
-        self.restore_queued();
         self.agent.abort();
+        self.restore_queued();
     }
 
     /// Hand every waiting prompt back to the input box, steered ones first (they were
@@ -3145,24 +3145,14 @@ impl App {
         self.recorder.on_agent_end();
         // Joins the (already finished) run tasks so state flags settle.
         self.agent.wait_for_idle().await;
-        self.start_waiting();
-    }
-
-    fn start_waiting(&mut self) {
-        // A waiting prompt can outlive its run. Submitted after the loop's last look at
-        // the queues, or waiting behind a run that failed. Steered prompts go first,
-        // all together, as they would have in the run.
-        let steering = self.agent.take_steering();
-        let next = if steering.is_empty() {
-            self.agent.take_follow_up().map(|message| vec![message])
-        } else {
-            Some(steering)
-        };
-        if let Some(messages) = next {
+        if matches!(self.last_answer, Status::Failed | Status::Cancelled) {
+            self.restore_queued();
+        } else if !self.agent.pending_inputs().is_empty() {
             self.refresh_mcp_skill_prompt();
-            match self.agent.prompt(messages) {
+            match self.agent.prompt_pending() {
                 Ok(events) => self.begin_run(events, false),
                 Err(err) => {
+                    self.restore_queued();
                     self.last_answer = Status::Failed;
                     self.transcript.push(Cell::Error {
                         text: err.to_string(),

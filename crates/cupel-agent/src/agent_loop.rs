@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use cupel_core::{
     error::{InferenceError, MessageStreamError},
+    event_stream::AssistantMessageStream,
     provider::Registry,
     providers::error_message,
     types::{
@@ -22,6 +23,7 @@ use cupel_core::{
     },
 };
 
+use crate::agent::RunInput;
 use crate::compaction;
 use crate::refold;
 use crate::request::{self, RequestBudget};
@@ -67,13 +69,35 @@ pub fn agent_event_channel() -> (AgentEventStream, AgentEventSink) {
 /// Returns all new messages the run produced (prompts included).
 pub async fn agent_loop(
     prompts: Vec<AgentMessage>,
-    mut context: AgentContext,
+    context: AgentContext,
     config: AgentLoopConfig,
     hooks: Arc<dyn AgentHooks>,
     registry: Arc<Registry>,
     cancel: CancellationToken,
     sink: AgentEventSink,
 ) -> Vec<AgentMessage> {
+    run_with_input(
+        prompts,
+        context,
+        config,
+        RunInput::new(hooks),
+        registry,
+        cancel,
+        sink,
+    )
+    .await
+}
+
+pub(crate) async fn run_with_input(
+    prompts: Vec<AgentMessage>,
+    mut context: AgentContext,
+    config: AgentLoopConfig,
+    input: RunInput,
+    registry: Arc<Registry>,
+    cancel: CancellationToken,
+    sink: AgentEventSink,
+) -> Vec<AgentMessage> {
+    let hooks = input.hooks();
     let cancel = cancel.child_token();
     let _bridge = CancellationBridge(hooks.cancellation_token().map(|scoped| {
         let cancel = cancel.clone();
@@ -91,7 +115,9 @@ pub async fn agent_loop(
         }
     }
     let mut new_messages = Vec::new();
-    hooks.on_user_messages(&prompts).await;
+    if !prompts.is_empty() {
+        hooks.on_user_messages(&prompts).await;
+    }
 
     for prompt in prompts {
         record_message(&mut context, &mut new_messages, &sink, prompt);
@@ -101,7 +127,7 @@ pub async fn agent_loop(
         context,
         &mut new_messages,
         config,
-        hooks,
+        input,
         registry,
         cancel,
         &sink,
@@ -132,11 +158,12 @@ async fn run_loop(
     mut context: AgentContext,
     new_messages: &mut Vec<AgentMessage>,
     config: AgentLoopConfig,
-    hooks: Arc<dyn AgentHooks>,
+    input: RunInput,
     registry: Arc<Registry>,
     cancel: CancellationToken,
     sink: &AgentEventSink,
 ) {
+    let hooks = input.hooks();
     let budget = RequestBudget::new(&config);
     let checkout = hooks
         .refold_checkout()
@@ -155,7 +182,7 @@ async fn run_loop(
     let mut recovery_limit = None;
     // Same guard for stripping stale thinking blocks (see below).
     let mut thinking_stripped = false;
-    let mut pending_messages = Vec::new();
+    let mut idle = input.starts_idle();
 
     // Outer loop, restarts when follow up messages arrive after the agent
     // would otherwise stop.
@@ -163,56 +190,88 @@ async fn run_loop(
         // Inner loop, one iteration = one "turn" (assistant response plus
         // its tool executions).
         loop {
-            // Inject queued messages before the next assistant response.
-            if pending_messages.is_empty() {
-                pending_messages = hooks.steering_messages().await;
+            let mut messages = hooks.steering_messages().await;
+            let allow_follow_up = idle && messages.is_empty();
+            let mut batch = input.snapshot(allow_follow_up);
+            let mut follow_up = false;
+            if allow_follow_up && (batch.messages.is_empty() || batch.follow_up) {
+                messages = hooks.follow_up_messages().await;
+                follow_up = !messages.is_empty();
+                batch = input.snapshot(allow_follow_up);
             }
-            if !pending_messages.is_empty() {
-                hooks.on_user_messages(&pending_messages).await;
+            if idle && messages.is_empty() && batch.messages.is_empty() {
+                return;
             }
-            for message in pending_messages.drain(..) {
-                record_message(&mut context, new_messages, sink, message);
-            }
-
             let request_messages = hooks.request_messages().await;
             let retry_limit = recovery_limit.take();
-            let scopes = RequestScope {
-                config: &config,
-                hooks: hooks.as_ref(),
-                registry: &registry,
-                cancel: &cancel,
-                sink,
-                extra: &request_messages,
-                budget: &budget,
-                checkout,
-            };
             let scheduled = turns_since_rebuild >= refold::CHUNK_TURNS;
-            let request = scopes
-                .prepare(&mut context, &mut closed_prefix, retry_limit, scheduled)
-                .await;
             if scheduled {
                 turns_since_rebuild = 0;
             }
-            sink.emit(AgentEvent::TurnStart);
-
-            // This reply's own token. A child token is cancelled with its parent (Esc
-            // still stops everything) but can also be cancelled alone. Steering does
-            // that, and the run goes on.
             let turn = cancel.child_token();
-            let (response, dispatched_tokens) = match request {
-                Ok(request) => {
-                    let tokens = request::estimate(&request);
-                    (
-                        stream_assistant_response(
-                            &scopes,
-                            request,
-                            &turn,
-                            budget.output_room(tokens),
-                        )
-                        .await,
-                        Some(tokens),
+            let credentials = tokio::sync::OnceCell::new();
+            let dispatched = loop {
+                let mut pending = messages.clone();
+                pending.append(&mut batch.messages);
+                let scope = RequestScope {
+                    config: &config,
+                    hooks,
+                    registry: &registry,
+                    cancel: &turn,
+                    sink,
+                    extra: &request_messages,
+                    pending: &pending,
+                    budget: &budget,
+                    checkout,
+                };
+                let (request, options, tokens) = match scope
+                    .prepare_dispatch(
+                        &mut context,
+                        &mut closed_prefix,
+                        retry_limit,
+                        scheduled,
+                        &credentials,
                     )
+                    .await
+                {
+                    Ok(prepared) => prepared,
+                    Err(error) => break Err(error),
+                };
+                let started = input.dispatch(&batch, || {
+                    if turn.is_cancelled() {
+                        return Err(InferenceError::Aborted);
+                    }
+                    registry.stream(&config.model, request, options)
+                });
+                match started {
+                    Err(error) => break Err(error),
+                    Ok(None) => {
+                        batch = input.snapshot(allow_follow_up);
+                        if idle && messages.is_empty() && batch.messages.is_empty() {
+                            return;
+                        }
+                    }
+                    Ok(Some(stream)) => {
+                        if follow_up || batch.follow_up {
+                            sink.emit(AgentEvent::FollowUpStart);
+                        }
+                        if !pending.is_empty() {
+                            hooks.on_user_messages(&pending).await;
+                        }
+                        for message in pending {
+                            record_message(&mut context, new_messages, sink, message);
+                        }
+                        break Ok((stream, tokens));
+                    }
                 }
+            };
+            idle = false;
+            sink.emit(AgentEvent::TurnStart);
+            let (response, dispatched_tokens) = match dispatched {
+                Ok((stream, tokens)) => (
+                    stream_assistant_response(&input, sink, stream, &turn).await,
+                    Some(tokens),
+                ),
                 Err(error) => (Err(error), None),
             };
             let mut message = response.unwrap_or_else(|error| error_message(&config.model, &error));
@@ -235,7 +294,7 @@ async fn run_loop(
                     &context,
                     &message,
                     config.tool_execution,
-                    hooks.as_ref(),
+                    hooks,
                     &cancel,
                     sink,
                 )
@@ -377,25 +436,11 @@ async fn run_loop(
             }
 
             if !batch.continue_turns {
-                pending_messages = hooks.steering_messages().await;
-                if pending_messages.is_empty() {
-                    break;
-                }
+                break;
             }
         }
 
-        // The agent would stop here, follow up messages restart it.
-        pending_messages = match hooks.idle_input().await {
-            crate::types::IdleInput::Steering(messages) if messages.is_empty() => break,
-            crate::types::IdleInput::Steering(messages) => messages,
-            crate::types::IdleInput::FollowUp(messages) => {
-                if messages.is_empty() {
-                    break;
-                }
-                sink.emit(AgentEvent::FollowUpStart);
-                messages
-            }
-        };
+        idle = true;
     }
 }
 
@@ -406,23 +451,55 @@ struct RequestScope<'a> {
     cancel: &'a CancellationToken,
     sink: &'a AgentEventSink,
     extra: &'a [AgentMessage],
+    pending: &'a [AgentMessage],
     budget: &'a RequestBudget,
     checkout: Option<&'a str>,
 }
 
 impl RequestScope<'_> {
+    async fn prepare_dispatch(
+        &self,
+        context: &mut AgentContext,
+        prefix: &mut Option<refold::Prefix>,
+        retry_limit: Option<u64>,
+        scheduled: bool,
+        credentials: &tokio::sync::OnceCell<Option<String>>,
+    ) -> Result<(Context, StreamOptions, u64), InferenceError> {
+        let request = self
+            .prepare(context, prefix, retry_limit, scheduled)
+            .await?;
+        if let Some(problem) = self.hooks.model_request_problem().await {
+            return Err(InferenceError::Config(problem));
+        }
+        let api_key = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => return Err(InferenceError::Aborted),
+            key = credentials.get_or_init(|| self.hooks.api_key(self.config.model.provider.as_str())) => key.clone().or_else(|| self.config.api_key.clone()),
+        };
+        let tokens = request::estimate(&request);
+        let options = stream_options(
+            self.config,
+            api_key,
+            self.cancel,
+            self.budget.output_room(tokens),
+        );
+        Ok((request, options, tokens))
+    }
+
     async fn render_for_budget(
         &self,
         context: &AgentContext,
         prefix: Option<&refold::Prefix>,
         sufficient: impl FnOnce(u64) -> bool,
     ) -> (Context, u64) {
-        let request = request::render(context, self.hooks, self.extra, prefix, true).await;
+        let request =
+            request::render(context, self.hooks, self.pending, self.extra, prefix, true).await;
         let tokens = request::estimate(&request);
         if !sufficient(tokens) && prefix.is_some_and(|prefix| !prefix.turn_labels.is_empty()) {
             // T labels invite future folds but are not needed to interpret this
             // request. Keep the paired O labels and preview references intact.
-            let unlabelled = request::render(context, self.hooks, self.extra, prefix, false).await;
+            let unlabelled =
+                request::render(context, self.hooks, self.pending, self.extra, prefix, false).await;
             let unlabelled_tokens = request::estimate(&unlabelled);
             if unlabelled_tokens < tokens {
                 return (unlabelled, unlabelled_tokens);
@@ -554,7 +631,15 @@ impl RequestScope<'_> {
             .messages
             .retain(|message| refold::checkpoint_text(message).is_none());
         Some(request::estimate(
-            &request::render(&protected, self.hooks, self.extra, None, false).await,
+            &request::render(
+                &protected,
+                self.hooks,
+                self.pending,
+                self.extra,
+                None,
+                false,
+            )
+            .await,
         ))
     }
 
@@ -694,33 +779,13 @@ fn strip_thinking_blocks(context: &mut AgentContext) -> bool {
         })
 }
 
-async fn stream_assistant_response(
-    scope: &RequestScope<'_>,
-    llm_context: Context,
+fn stream_options(
+    config: &AgentLoopConfig,
+    api_key: Option<String>,
     cancel: &CancellationToken,
     output_room: Option<u64>,
-) -> Result<AssistantMessage, InferenceError> {
-    let RequestScope {
-        config,
-        hooks,
-        registry,
-        sink,
-        ..
-    } = *scope;
-
-    // A checkpoint may have changed the session's inference allowance.
-    if let Some(problem) = hooks.model_request_problem().await {
-        return Err(InferenceError::Config(problem));
-    }
-
-    // Resolve the API key fresh for every call (expiring OAuth tokens).
-    let api_key = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Err(InferenceError::Aborted),
-        key = hooks.api_key(config.model.provider.as_str()) => key.or_else(|| config.api_key.clone()),
-    };
-
-    let options = StreamOptions {
+) -> StreamOptions {
+    StreamOptions {
         temperature: config.temperature,
         max_tokens: output_room.map_or(config.max_tokens, |room| {
             Some(
@@ -737,12 +802,18 @@ async fn stream_assistant_response(
         session_id: config.session_id.clone(),
         reasoning: config.thinking_level,
         ..StreamOptions::default()
-    };
+    }
+}
 
-    let mut stream = registry.stream(&config.model, llm_context, options)?;
+async fn stream_assistant_response(
+    input: &RunInput,
+    sink: &AgentEventSink,
+    mut stream: AssistantMessageStream,
+    cancel: &CancellationToken,
+) -> Result<AssistantMessage, InferenceError> {
     // One wait for the whole reply. pin! fixes the future in place, so each pass of
     // the loop below polls the same wait through `&mut` instead of starting a new one.
-    let mut steering = core::pin::pin!(hooks.steering_arrived());
+    let mut steering = core::pin::pin!(input.steering_arrived());
     let mut cancellation_deadline = core::pin::pin!(async {
         cancel.cancelled().await;
         tokio::time::sleep(core::time::Duration::from_secs(1)).await;
@@ -764,7 +835,7 @@ async fn stream_assistant_response(
             }
         }
     };
-    hooks.observe_usage(Some(&message.usage)).await;
+    input.hooks().observe_usage(Some(&message.usage)).await;
     Ok(message)
 }
 

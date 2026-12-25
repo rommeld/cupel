@@ -1243,7 +1243,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn draw(app: &mut App, width: u16, height: u16) -> String {
+    pub(crate) fn draw(app: &mut App, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
             .draw(|frame| render(frame, app, frame.area(), &CUPEL))
@@ -5060,7 +5060,7 @@ events = true
 
     #[tokio::test]
     async fn enter_while_running_queues_the_prompt() {
-        let mut app = test_app();
+        let (mut app, requests) = crate::streaming_tests::answering_app();
         app.start_run("build it");
         submit_paste(&mut app, "no, the other file");
         assert!(app.input.is_empty(), "the prompt left the input box");
@@ -5069,13 +5069,12 @@ events = true
         assert!(screen.contains("Follow-up: no, the other file"), "{screen}");
         assert!(screen.contains("alt+up to edit all queued messages"));
 
-        // The empty registry fails every run at once. The queued prompt
-        // outlives the failed run and starts the next one.
         while app.is_running() {
             let event = app.next_event().await;
             app.on_event(event).await;
         }
         assert_eq!(user_prompts(&app), ["build it", "no, the other file"]);
+        assert_eq!(requests.lock().unwrap().len(), 2);
         assert!(app.agent.pending_inputs().is_empty());
         assert!(!draw(&mut app, 80, 20).contains("Follow-up:"));
     }
@@ -5261,7 +5260,7 @@ events = true
 
     #[tokio::test]
     async fn ctrl_enter_while_running_steers_the_prompt() {
-        let mut app = test_app();
+        let (mut app, requests) = crate::streaming_tests::answering_app();
         app.start_run("build it");
         type_text(&mut app, "use the other file");
         app.on_terminal_event(Event::Key(KeyEvent::new(
@@ -5285,8 +5284,6 @@ events = true
         assert!(screen.contains("Steer now: use the other file"), "{screen}");
         assert!(screen.contains("Steer now: and keep the tests"), "{screen}");
 
-        // The empty registry fails every run at once. Both steered prompts
-        // reach the model together, as one block.
         while app.is_running() {
             let event = app.next_event().await;
             app.on_event(event).await;
@@ -5296,12 +5293,13 @@ events = true
             ["build it", "use the other file", "and keep the tests"]
         );
         assert!(app.agent.pending_inputs().is_empty());
+        assert_eq!(requests.lock().unwrap().len(), 1);
         assert!(!draw(&mut app, 80, 20).contains("Steer now:"));
     }
 
     #[tokio::test]
     async fn a_prompt_steered_after_the_last_look_starts_the_next_run() {
-        let mut app = test_app();
+        let (mut app, requests) = crate::streaming_tests::answering_app();
         app.start_run("build it");
         let mut steered = false;
         let mut runs = 0;
@@ -5337,6 +5335,7 @@ events = true
         }
         assert!(steered);
         assert_eq!(runs, 2);
+        assert_eq!(requests.lock().unwrap().len(), 2);
         assert_eq!(user_prompts(&app), ["build it", "late", "late"]);
         assert!(!has_notice(&app, "interrupted to steer"));
         assert!(app.agent.pending_inputs().is_empty());

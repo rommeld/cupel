@@ -202,6 +202,123 @@ impl Provider for RetryProvider {
 }
 
 #[tokio::test]
+async fn unsent_steering_returns_to_the_editor_on_abort_or_dispatch_failure() {
+    use crate::app::Delivery;
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct Gate {
+        lookup: Notify,
+        resume: Notify,
+    }
+    #[async_trait::async_trait]
+    impl cupel_agent::AgentHooks for Gate {
+        async fn api_key(&self, _: &str) -> Option<String> {
+            self.lookup.notify_one();
+            self.resume.notified().await;
+            None
+        }
+    }
+
+    for abort in [true, false] {
+        let (mut app, requests) = answering_app();
+        let model = app.agent.state().model;
+        if !abort {
+            let mut missing = model.clone();
+            missing.api = "unregistered".into();
+            app.agent.set_model(missing);
+        }
+        let gate = Arc::new(Gate::default());
+        app.agent
+            .set_hooks(Arc::clone(&gate) as Arc<dyn cupel_agent::AgentHooks>);
+        app.start_run("original");
+        app.send("later", Delivery::Queue);
+        app.send("clarify", Delivery::SteerNext);
+        app.send("also", Delivery::SteerNext);
+        app.on_terminal_event(Event::Paste("draft".into()));
+        gate.lookup.notified().await;
+        let waiting = crate::ui::tests::draw(&mut app, 80, 20);
+        assert!(waiting.contains("Steer next: clarify"), "{waiting}");
+        assert!(waiting.contains("Steer next: also"), "{waiting}");
+        assert!(waiting.contains("Follow-up: later"), "{waiting}");
+        if abort {
+            app.on_terminal_event(escape());
+        }
+        gate.resume.notify_one();
+        while app.is_running() {
+            let event = app.next_event().await;
+            app.on_event(event).await;
+        }
+        assert_eq!(app.input.text(), "clarify\n\nalso\n\nlater\n\ndraft");
+        assert!(requests.lock().unwrap().is_empty());
+        assert!(app.agent.pending_inputs().is_empty());
+        assert_eq!(
+            app.last_answer,
+            if abort {
+                Status::Cancelled
+            } else {
+                Status::Failed
+            }
+        );
+        app.agent.set_hooks(Arc::new(cupel_agent::NoHooks));
+        app.agent.set_model(model);
+        app.start_run("unrelated");
+        while app.is_running() {
+            let event = app.next_event().await;
+            app.on_event(event).await;
+        }
+        let sent = requests.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0]
+                .messages
+                .iter()
+                .cloned()
+                .map(AgentMessage::Llm)
+                .filter_map(crate::app::prompt_text)
+                .collect::<Vec<_>>(),
+            ["original", "unrelated"]
+        );
+    }
+}
+
+pub(crate) fn answering_app() -> (App, Arc<std::sync::Mutex<Vec<Context>>>) {
+    struct Recorder(Arc<std::sync::Mutex<Vec<Context>>>);
+    impl Provider for Recorder {
+        fn api(&self) -> &str {
+            "recorder"
+        }
+
+        fn stream(&self, _: &Model, context: Context, _: StreamOptions) -> AssistantMessageStream {
+            self.0.lock().unwrap().push(context);
+            let (stream, sink) = assistant_message_channel();
+            let AgentMessage::Llm(cupel_core::types::Message::Assistant(reply)) =
+                assistant_message("ok", StopReason::Stop, 0)
+            else {
+                panic!("expected reply")
+            };
+            assert!(sink.done(StopReason::Stop, reply));
+            stream
+        }
+    }
+    let app = test_app();
+    let mut model = app.agent.state().model;
+    let requests = Arc::default();
+    let provider = Recorder(Arc::clone(&requests));
+    model.api = provider.api().into();
+    let mut registry = Registry::new();
+    registry.register(Arc::new(provider));
+    (
+        App::new(
+            Agent::new(AgentOptions::new(model, Arc::new(registry))),
+            app.meta,
+            app.recorder,
+        ),
+        requests,
+    )
+}
+
+#[tokio::test]
 async fn transport_errors_only_reach_the_transcript_if_retries_fail() {
     const FAILURE_NOTICE: &str = "Connection to the provider failed. Please try again.";
     fn errors(app: &App) -> Vec<&str> {

@@ -443,6 +443,55 @@ async fn steer_next_extends_a_final_reply_or_joins_a_retry_once() {
 }
 
 #[tokio::test]
+async fn steering_during_credential_lookup_reaches_the_tool_result_request() {
+    #[derive(Default)]
+    struct Credentials {
+        calls: std::sync::atomic::AtomicUsize,
+        checking: Notify,
+        resume: Notify,
+    }
+    #[async_trait::async_trait]
+    impl cupel_agent::AgentHooks for Credentials {
+        async fn api_key(&self, _: &str) -> Option<String> {
+            if self
+                .calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                == 1
+            {
+                self.checking.notify_one();
+                self.resume.notified().await;
+            }
+            None
+        }
+    }
+    let (mut agent, contexts, tool) = agent_with(vec![Reply::Tool, Reply::Stop, Reply::Stop]);
+    let gate = Arc::new(Credentials::default());
+    agent.set_hooks(Arc::clone(&gate) as Arc<dyn cupel_agent::AgentHooks>);
+    let events = agent.prompt_text("build it").unwrap();
+    tool.notify_one();
+    gate.checking.notified().await;
+    agent.steer_next(AgentMessage::user_text("clarify"));
+    gate.resume.notify_one();
+    let events = events.collect::<Vec<_>>().await;
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::SteeringInterrupted))
+    );
+    let sent = contexts.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(
+        sent[1].messages.iter().map(describe).collect::<Vec<_>>(),
+        [
+            "user:build it",
+            "assistant:ToolUse",
+            r#"tool:[Text(TextContent { text: "finished", text_signature: None })]"#,
+            "user:clarify",
+        ]
+    );
+}
+
+#[tokio::test]
 async fn steering_wins_at_the_final_follow_up_check() {
     #[derive(Default)]
     struct FinalCheck {

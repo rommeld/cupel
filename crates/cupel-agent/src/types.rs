@@ -223,7 +223,7 @@ pub struct AgentLoopConfig {
 /// so implementors override only what they need.
 #[async_trait::async_trait]
 pub trait AgentHooks: Send + Sync {
-    /// User input has been consumed, before its first model request or tool call.
+    /// User input has been consumed, before any response or tool call is processed.
     /// Unlike frontend events, this boundary cannot lag behind tool execution.
     async fn on_user_messages(&self, _messages: &[AgentMessage]) {}
 
@@ -309,15 +309,6 @@ pub trait AgentHooks: Send + Sync {
     async fn follow_up_messages(&self) -> Vec<AgentMessage> {
         Vec::new()
     }
-
-    async fn idle_input(&self) -> IdleInput {
-        IdleInput::FollowUp(self.follow_up_messages().await)
-    }
-}
-
-pub enum IdleInput {
-    Steering(Vec<AgentMessage>),
-    FollowUp(Vec<AgentMessage>),
 }
 
 /// The no hooks default.
