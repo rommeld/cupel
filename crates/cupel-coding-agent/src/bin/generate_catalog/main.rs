@@ -229,6 +229,11 @@ fn build_models(
             let source = entry.model(provider.models_dev_id, row.id)?;
             models.push(to_model(provider, row, &source)?);
         }
+        if provider.cupel_id == Provider::OPENROUTER {
+            for (row, source) in curation::pinned_openrouter_models() {
+                models.push(to_model(provider, &row, &source)?);
+            }
+        }
     }
     Ok(models)
 }
@@ -667,6 +672,7 @@ mod tests {
         assert_eq!(
             models.len(),
             PROVIDERS.iter().map(|p| p.models.len()).sum::<usize>()
+                + curation::pinned_openrouter_models().len()
                 + OPENAI_CODEX_MODELS.len()
                 + ULTRAFAST_BASES.len()
                 + PERSISTENT_BASES.len()
