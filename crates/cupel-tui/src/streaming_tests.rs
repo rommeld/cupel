@@ -91,9 +91,8 @@ fn streaming_session(mut app: App) -> (Sessions, AgentEventSink) {
 #[tokio::test]
 async fn scroll_and_cancel_with_agent_events_still_queued() {
     let root = tempfile::tempdir().unwrap();
-    let mut app = test_app_with_home(root.path(), "streaming");
+    let app = test_app_with_home(root.path(), "streaming");
     let path = app.recorder.sessions_dir().unwrap().join("streaming.jsonl");
-    app.queued.push("queued prompt".into());
     app.agent
         .follow_up(AgentMessage::user_text("queued prompt"));
     let (mut sessions, sink) = streaming_session(app);

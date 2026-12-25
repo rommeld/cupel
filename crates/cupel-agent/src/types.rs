@@ -298,7 +298,7 @@ pub trait AgentHooks: Send + Sync {
         Vec::new()
     }
 
-    /// Resolves once steering messages are waiting. The loop races every model reply
+    /// Resolves for immediate steering only. The loop races every model reply
     /// against it and cuts the reply short when it resolves. The default never
     /// resolves, without steering, nothing interrupts.
     async fn steering_arrived(&self) {
@@ -309,6 +309,15 @@ pub trait AgentHooks: Send + Sync {
     async fn follow_up_messages(&self) -> Vec<AgentMessage> {
         Vec::new()
     }
+
+    async fn idle_input(&self) -> IdleInput {
+        IdleInput::FollowUp(self.follow_up_messages().await)
+    }
+}
+
+pub enum IdleInput {
+    Steering(Vec<AgentMessage>),
+    FollowUp(Vec<AgentMessage>),
 }
 
 /// The no hooks default.
@@ -331,6 +340,8 @@ pub enum AgentEvent {
         messages: Vec<AgentMessage>,
     },
     TurnStart,
+    SteeringInterrupted,
+    FollowUpStart,
     TurnEnd {
         message: Box<AgentMessage>,
         tool_results: Vec<ToolResultMessage>,

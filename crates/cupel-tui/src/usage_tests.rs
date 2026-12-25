@@ -214,7 +214,8 @@ async fn usage_is_modal_and_escape_does_not_abort_the_running_agent() {
     let mut app = test_app();
     let (events, _sink) = cupel_agent::agent_loop::agent_event_channel();
     app.run_events = Some(events);
-    app.queued.push("keep queued".to_string());
+    app.agent
+        .follow_up(cupel_agent::AgentMessage::user_text("keep queued"));
     open(&mut app);
     app.on_terminal_event(Event::Paste("must not enter the editor".to_string()));
     app.on_terminal_event(key(KeyCode::Char('z')));
@@ -225,7 +226,14 @@ async fn usage_is_modal_and_escape_does_not_abort_the_running_agent() {
     app.on_terminal_event(key(KeyCode::Esc));
     assert!(app.usage_popup.is_none());
     assert!(app.is_running());
-    assert_eq!(app.queued, ["keep queued"], "Esc must not call abort_run");
+    assert_eq!(
+        app.agent
+            .take_follow_up()
+            .and_then(crate::app::prompt_text)
+            .as_deref(),
+        Some("keep queued"),
+        "Esc must not call abort_run"
+    );
 }
 
 #[tokio::test]

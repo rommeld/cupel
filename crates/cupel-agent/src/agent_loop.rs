@@ -155,9 +155,7 @@ async fn run_loop(
     let mut recovery_limit = None;
     // Same guard for stripping stale thinking blocks (see below).
     let mut thinking_stripped = false;
-    // The user may have queued steering input while the previous run wound
-    // down, check before the first request.
-    let mut pending_messages = hooks.steering_messages().await;
+    let mut pending_messages = Vec::new();
 
     // Outer loop, restarts when follow up messages arrive after the agent
     // would otherwise stop.
@@ -166,6 +164,9 @@ async fn run_loop(
         // its tool executions).
         loop {
             // Inject queued messages before the next assistant response.
+            if pending_messages.is_empty() {
+                pending_messages = hooks.steering_messages().await;
+            }
             if !pending_messages.is_empty() {
                 hooks.on_user_messages(&pending_messages).await;
             }
@@ -220,6 +221,10 @@ async fn run_loop(
                 message.error_kind = Some(ErrorKind::Aborted);
                 message.error_message = Some(InferenceError::Aborted.to_string());
             }
+            let interrupted = turn.is_cancelled() && !cancel.is_cancelled();
+            if interrupted {
+                sink.emit(AgentEvent::SteeringInterrupted);
+            }
             let reply = AgentMessage::Llm(Message::Assistant(message.clone()));
             record_message(&mut context, new_messages, sink, reply.clone());
             let failed = matches!(message.stop_reason, StopReason::Error | StopReason::Aborted);
@@ -257,9 +262,8 @@ async fn run_loop(
             // but never goes over the wire again (aborted turns are skipped when
             // messages are converted for the provider). Its tool calls were never
             // executed. The next request carries the steering messages instead.
-            if message.stop_reason == StopReason::Aborted && turn.is_cancelled() {
+            if interrupted {
                 tracing::info!("reply interrupted by steering");
-                pending_messages = hooks.steering_messages().await;
                 // Request again even if the user took the message back in the
                 // meantime, the interrupted reply still needs an answer.
                 continue;
@@ -372,18 +376,26 @@ async fn run_loop(
                 break;
             }
 
-            pending_messages = hooks.steering_messages().await;
-            if !batch.continue_turns && pending_messages.is_empty() {
-                break;
+            if !batch.continue_turns {
+                pending_messages = hooks.steering_messages().await;
+                if pending_messages.is_empty() {
+                    break;
+                }
             }
         }
 
         // The agent would stop here, follow up messages restart it.
-        let follow_ups = hooks.follow_up_messages().await;
-        if follow_ups.is_empty() {
-            break;
-        }
-        pending_messages = follow_ups;
+        pending_messages = match hooks.idle_input().await {
+            crate::types::IdleInput::Steering(messages) if messages.is_empty() => break,
+            crate::types::IdleInput::Steering(messages) => messages,
+            crate::types::IdleInput::FollowUp(messages) => {
+                if messages.is_empty() {
+                    break;
+                }
+                sink.emit(AgentEvent::FollowUpStart);
+                messages
+            }
+        };
     }
 }
 
