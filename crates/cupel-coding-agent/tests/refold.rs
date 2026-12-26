@@ -517,6 +517,18 @@ mod tests {
         let descriptive_prompt = descriptive.system_prompt.as_deref().unwrap();
         assert!(stock_prompt.contains("Parallelize only independent work"));
         assert!(!descriptive_prompt.contains("Parallelize only independent work"));
+        for safeguard in [
+            "For review or advice, inspect and explain without editing.",
+            "Search hits and partial reads are not complete evidence.",
+            "For edits based on inspected source, pass expectedObservations.",
+            "reread and retarget rather than weakening the patch.",
+        ] {
+            assert!(stock_prompt.contains(safeguard));
+            assert!(
+                descriptive_prompt.contains(safeguard),
+                "missing {safeguard}"
+            );
+        }
         assert_eq!(
             stock_prompt.split_once("<project_context>").unwrap().1,
             descriptive_prompt

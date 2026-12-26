@@ -76,10 +76,13 @@ impl Ingredients {
     }
 
     pub fn benchmark_bash_only(&mut self, cwd: &Path) -> Result<(), &'static str> {
-        if !self.workspace_execution.is_protected() || self.hooks.worker.is_none() {
-            return Err("the Bash-only benchmark requires a bound protected workspace worker");
-        }
-        self.tools.retain(|tool| tool.name() == "bash");
+        let worker = self
+            .hooks
+            .worker
+            .as_ref()
+            .filter(|_| self.workspace_execution.is_protected())
+            .ok_or("the Bash-only benchmark requires a bound protected workspace worker")?;
+        self.tools = vec![worker.foreground_bash(cwd)];
         self.base_system_prompt = system_prompt::build(cwd, &["bash"], &self.context_files, true);
         Ok(())
     }

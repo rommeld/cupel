@@ -150,8 +150,7 @@ pub async fn run(
     trajectory_path: Option<&Path>,
 ) -> Result<(), String> {
     let mut events = None;
-    let mut trajectory =
-        trajectory_path.map(|_| Trajectory::new(recorder.session_id(), recorder.model_id()));
+    let mut trajectory = trajectory_path.map(|path| Trajectory::new(&agent, meta, &recorder, path));
     let mut status = PlainStatus::new(meta, recorder.session_id());
     status.set(State::Idle);
     let result = run_session(

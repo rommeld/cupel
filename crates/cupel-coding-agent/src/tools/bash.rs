@@ -229,23 +229,41 @@ pub struct BashTool {
     cwd: PathBuf,
     description: String,
     jobs: Option<Arc<Jobs>>,
+    foreground_only: bool,
 }
 
 impl BashTool {
     #[must_use]
     pub fn new(cwd: impl Into<PathBuf>) -> Self {
+        Self::configured(cwd.into(), false)
+    }
+
+    pub(crate) fn foreground_only(cwd: &Path) -> Self {
+        Self::configured(cwd.to_path_buf(), true)
+    }
+
+    fn configured(cwd: PathBuf, foreground_only: bool) -> Self {
+        let mut description = format!(
+            "Execute a bash command in the current working directory. Foreground output is \
+             truncated to the last {DEFAULT_MAX_LINES} lines or {}KB (whichever is hit first). \
+             If truncated, full foreground output is saved to a temp file.",
+            DEFAULT_MAX_BYTES / 1024
+        );
+        if foreground_only {
+            description
+                .push_str(" Commands run in the foreground until exit, timeout, or cancellation.");
+        } else {
+            description.push_str(
+                " On Unix, set yield_after_ms to wait briefly and get a job ID if the command \
+                 is still running. Use jobs wait when you need the result. Published jobs \
+                 capture a 64 KiB combined stdout/stderr tail.",
+            );
+        }
         Self {
-            cwd: cwd.into(),
-            description: format!(
-                "Execute a bash command in the current working directory. Foreground output is \
-                 truncated to the last {DEFAULT_MAX_LINES} lines or {}KB (whichever is hit first). \
-                 If truncated, full foreground output is saved to a temp file. On Unix, set \
-                 yield_after_ms to wait briefly and get a job ID if the command is still running. \
-                 Use jobs wait when you need the result. Published jobs capture a 64 KiB combined \
-                 stdout/stderr tail.",
-                DEFAULT_MAX_BYTES / 1024
-            ),
+            cwd,
+            description,
             jobs: None,
+            foreground_only,
         }
     }
 
@@ -322,7 +340,7 @@ impl AgentTool for BashTool {
     }
 
     fn parameters(&self) -> Value {
-        json!({
+        let mut schema = json!({
             "type": "object",
             "additionalProperties": false,
             "properties": {
@@ -347,7 +365,17 @@ impl AgentTool for BashTool {
                 }
             },
             "required": ["command"]
-        })
+        });
+        if self.foreground_only
+            && let Some(properties) = schema["properties"].as_object_mut()
+        {
+            properties.remove("background");
+            properties.remove("yield_after_ms");
+            properties["timeout"]["description"] = json!(
+                "Time limit in seconds. Accepts fractional seconds. Omit for no command deadline."
+            );
+        }
+        schema
     }
 
     /// `$ <command>` indicates that the command ran and is
@@ -381,6 +409,11 @@ impl AgentTool for BashTool {
         cancel: CancellationToken,
         on_update: Option<ToolUpdateFn>,
     ) -> Result<AgentToolResult, ToolError> {
+        if self.foreground_only
+            && (args.get("background").is_some() || args.get("yield_after_ms").is_some())
+        {
+            return Err("This Bash tool supports foreground commands only".into());
+        }
         let args: BashArgs = serde_json::from_value(args)?;
         let timeout = args.timeout.map(parse_timeout).transpose()?;
         if args.background && args.yield_after_ms.is_some() {
@@ -766,6 +799,37 @@ mod tests {
             return Err("expected text".to_string());
         };
         Ok(text.text.clone())
+    }
+
+    #[tokio::test]
+    async fn foreground_only_bash_rejects_managed_arguments_before_spawn() {
+        let cwd = tempfile::tempdir().unwrap();
+        let tool = BashTool::foreground_only(cwd.path()).with_jobs(Arc::default());
+        let schema = tool.parameters();
+        assert!(schema["properties"].get("background").is_none());
+        assert!(schema["properties"].get("yield_after_ms").is_none());
+        assert!(!tool.description().contains("jobs wait"));
+        for args in [
+            json!({"command":"touch forbidden", "background":true}),
+            json!({"command":"touch forbidden", "yield_after_ms":0}),
+        ] {
+            let error = tool
+                .execute("managed", args, CancellationToken::new(), None)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("foreground commands only"));
+            assert!(!cwd.path().join("forbidden").exists());
+        }
+        let result = tool
+            .execute(
+                "blocking",
+                json!({"command":"printf done", "timeout":2}),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.content, AgentToolResult::text("done").content);
     }
 
     #[test]

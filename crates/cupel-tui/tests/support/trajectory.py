@@ -70,7 +70,18 @@ def endpoint(scenario):
             if turn == 3 and scenario == "error":
                 status, content_type, body = 400, "text/plain", TOKEN.encode()
             else:
-                status, content_type, body = 200, "text/event-stream", RESPONSES[turn]
+                reply = turn if scenario != "managed" else min(turn, 3)
+                body = RESPONSES[reply]
+                if scenario == "managed" and turn == 2:
+                    body = stream("I'll start the check.", [
+                        ("call_bash", "bash", {"command": "cat greeting.txt", "background": True}),
+                    ])
+                elif scenario == "managed" and turn == 3:
+                    job_id = re.search(r"Started managed job (J[0-9a-f]+)", request["messages"][-1]["content"])[1]
+                    body = stream("I'll wait for the check.", [
+                        ("call_wait", "jobs", {"action": "wait", "id": job_id}),
+                    ])
+                status, content_type = 200, "text/event-stream"
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
@@ -96,8 +107,11 @@ def check_trajectory(artifact, session, scenario):
     assert document["session_id"] == session[0]["sessionId"]
     assert document["agent"]["name"] == "cupel" and document["agent"]["version"]
     assert document["agent"]["model_name"] == "trajectory-fixture"
-    user, read, patch, bash, final = document["steps"]
-    assert [s["step_id"] for s in document["steps"]] == [1, 2, 3, 4, 5]
+    config = document["extra"]["configuration"]
+    assert config["fresh"] and not config["direct_openai_responses"] and not config["protected"]
+    assert not config["bash_foreground_only"] and {"bash", "jobs"} <= set(config["tools"])
+    user, read, patch, bash, *following, final = document["steps"]
+    assert [s["step_id"] for s in document["steps"]] == list(range(1, 6 + len(following)))
     assert user["source"] == "user" and user["message"] == TASK
     for step in (read, patch, bash, final):
         assert step["source"] == "agent"
@@ -119,8 +133,19 @@ def check_trajectory(artifact, session, scenario):
         (result,) = step["observation"]["results"]
         assert call["tool_call_id"] == result["source_call_id"] == call_id
         assert call["function_name"] == name and not result["extra"]["is_error"]
-    assert bash["observation"]["results"][0]["content"].strip() == "after"
-    if scenario == "normal":
+    shell = bash["observation"]["results"][0]
+    if scenario == "managed":
+        (wait,) = following
+        (result,) = wait["observation"]["results"]
+        job_id = shell["extra"]["job"]["id"]
+        assert wait["tool_calls"][0]["arguments"]["id"] == job_id
+        assert result["extra"] == {"is_error": False, "job": {
+            "id": job_id, "state": "exited", "exit_code": 0, "complete_capture": True,
+        }}, result
+        assert result["content"].split("\n\n", 1)[1].strip() == "after"
+    else:
+        assert not following and shell["content"].strip() == "after"
+    if scenario in {"normal", "managed"}:
         assert final["message"] == "Verified the update."
     else:
         assert final["extra"]["stop_reason"] == {"error": "error", "interrupt": "aborted"}[scenario]
@@ -162,16 +187,19 @@ def check_run(binary, scenario, *, export=True, collision=False):
             finally:
                 if child.poll() is None:
                     child.kill()
-        expected = {"normal": int(collision), "error": 1, "interrupt": 143}[scenario]
+        expected = {"normal": int(collision), "managed": 0, "error": 1, "interrupt": 143}[scenario]
         assert child.returncode == expected, (child.returncode, stdout, stderr)
-        assert len(requests) == 4
+        assert len(requests) == (5 if scenario == "managed" else 4)
         assert (project / "greeting.txt").read_text() == "after\n"
         (transcript,) = (home / "sessions").rglob("*.jsonl")
         session = [json.loads(line) for line in transcript.read_text().splitlines()]
-        assert [m["role"] for m in session[1:] if "role" in m] == [
+        roles = [
             "user", "assistant", "toolResult", "toolResult", "assistant", "toolResult",
-            "assistant", "toolResult", "assistant",
+            "assistant", "toolResult",
         ]
+        if scenario == "managed":
+            roles.extend(["assistant", "toolResult"])
+        assert [m["role"] for m in session[1:] if "role" in m] == [*roles, "assistant"]
         if scenario == "error":
             assert TOKEN in stderr, stderr
         if collision:
@@ -188,6 +216,7 @@ def check_run(binary, scenario, *, export=True, collision=False):
 if __name__ == "__main__":
     cupel = Path(sys.argv[1]).resolve()
     assert check_run(cupel, "normal") == check_run(cupel, "normal", export=False)
+    check_run(cupel, "managed")
     check_run(cupel, "error")
     check_run(cupel, "interrupt")
     check_run(cupel, "interrupt", collision=True)

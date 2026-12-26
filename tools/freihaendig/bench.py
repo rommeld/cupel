@@ -19,6 +19,8 @@ TASKS = {
     "investigation": ("long", "Find the warehouse with the largest net shipment total. Join ledger/*.csv to warehouses.csv by code. Count ship as positive and return as negative. Ignore rows marked void. Report the warehouse name.", "Grove"),
 }
 TOOLS = {"read", "grep", "apply_patch", "explore", "bash", "jobs", "restore_history", "mcp", "ask_user"}
+FULL_TOOLS = {"read", "grep", "apply_patch", "bash", "jobs", "restore_history"}
+THINKING = "medium"
 REPETITIONS = 4
 SEED = 177180
 
@@ -37,7 +39,7 @@ def plan(revision, environment):
             trials.append(dict(id=f"trial-{len(trials):03}", pair=pair, repetition=repetition,
                                model=model, task=task, length=TASKS[task][0], variant=variant, meter=meter))
     return dict(revision=revision, environment_sha256=environment, fixture_sha256=sha256(
-        Path(__file__).read_bytes()).hexdigest(), thinking="medium", timeout_seconds=240,
+        Path(__file__).read_bytes()).hexdigest(), thinking=THINKING, timeout_seconds=240,
         spend_limit_usd=60, repetitions=REPETITIONS, seed=SEED, trials=trials)
 
 
@@ -82,6 +84,77 @@ def verify(task, answer, artifact):
         return False
 
 
+def task_prompt(task):
+    return TASKS[task][1] + " End with one line: ANSWER: <result>."
+
+
+def provenance_error(trial, trajectory, tool_calls):
+    if not trajectory:
+        return "missing trajectory"
+    agent = trajectory.get("agent", {})
+    if (trajectory.get("schema_version") != "ATIF-v1.7" or agent.get("name") != "cupel"
+            or not trajectory.get("session_id")):
+        return "missing Cupel trajectory identity"
+    if agent.get("model_name") != trial["model"]:
+        return "configured model differs from plan"
+    config = trajectory.get("extra", {}).get("configuration", {})
+    bash_only = trial["variant"] == "bash"
+    for field, expected in (
+            ("trial_id", trial["id"]), ("protected", True), ("fresh", True),
+            ("direct_openai_responses", True), ("thinking", THINKING),
+            ("descriptive_prompt", trial["variant"] != "stock"), ("resource_meter", trial["meter"]),
+            ("bash_foreground_only", bash_only)):
+        actual = config.get(field)
+        if type(actual) is not type(expected) or actual != expected:
+            return f"trajectory configuration mismatch: {field}"
+    users = [step["message"] for step in trajectory.get("steps", []) if step["source"] == "user"]
+    if users and users != [task_prompt(trial["task"])]:
+        return "user prompt differs from plan"
+    tools = set(config.get("tools", []))
+    if bash_only:
+        if tools != {"bash"} or any(call["function_name"] != "bash" for call in tool_calls):
+            return "unexpected tool in a Bash-only trial"
+        if any(set(call.get("arguments", {})) - {"command", "timeout"} for call in tool_calls):
+            return "unexpected Bash arguments in a foreground-only trial"
+    elif not FULL_TOOLS <= tools <= TOOLS - {"ask_user"}:
+        return "unexpected full-tool inventory"
+    if not re.fullmatch(r"[0-9a-f]{64}", config.get("tool_schema_sha256", "")):
+        return "missing tool schema fingerprint"
+    return None
+
+
+def inventory_completed(steps):
+    jobs = set()
+    expected = TASKS["long-command"][2]
+    for step in steps:
+        calls = {call.get("tool_call_id"): call for call in step.get("tool_calls", [])}
+        for result in step.get("observation", {}).get("results", []):
+            call = calls.get(result.get("source_call_id"))
+            extra = result.get("extra", {})
+            if not call or not result.get("source_call_id") or extra.get("is_error") is not False:
+                continue
+            args = call.get("arguments", {})
+            name = call["function_name"]
+            job = extra.get("job") or {}
+            job_id = job.get("id")
+            content = result.get("content", "").strip()
+            if name == "bash" and re.fullmatch(r"\s*(?:exec[ \t]+)?python3[ \t]+(?:\./)?inventory\.py\s*", args.get("command", "")):
+                if job_id:
+                    jobs.add(job_id)
+                elif not args.get("background") and content == expected:
+                    return True
+                else:
+                    continue
+            elif (name != "jobs" or args.get("action") not in {"wait", "output"}
+                  or not job_id or job_id not in jobs or args.get("id") != job_id):
+                continue
+            if (job.get("state") == "exited" and type(job.get("exit_code")) is int
+                    and job["exit_code"] == 0 and job.get("complete_capture") is True
+                    and content.partition("\n\n")[2].strip() == expected):
+                return True
+    return False
+
+
 def summarize_trial(trial, outcome, trajectory, artifact):
     steps = [step for step in (trajectory or {}).get("steps", []) if step["source"] == "agent"]
     extra = (trajectory or {}).get("extra", {})
@@ -110,16 +183,19 @@ def summarize_trial(trial, outcome, trajectory, artifact):
         raise ValueError("elapsed_seconds must be null or a nonnegative finite number")
     last = steps[-1] if steps else {}
     unavailable = outcome.get("unavailable", False) is True
-    finished = not unavailable and outcome.get("exit_code") == 0 and bool(last) and not last.get("extra", {}).get("stop_reason")
+    error = provenance_error(trial, trajectory, tool_calls) if outcome and (trajectory or not unavailable) else None
+    has_prompt = any(step["source"] == "user" for step in (trajectory or {}).get("steps", []))
+    if outcome.get("exit_code") == 0 and not unavailable and not has_prompt:
+        error = error or "missing trial prompt"
+    finished = not error and not unavailable and outcome.get("exit_code") == 0 and bool(last) and not last.get("extra", {}).get("stop_reason")
     verified = finished and verify(trial["task"], last["message"], artifact)
     if verified and trial["task"] == "long-command":
-        verified = any(not row.get("extra", {}).get("is_error", False)
-                       and TASKS["long-command"][2] in row.get("content", "") for row in observations)
+        verified = inventory_completed(steps)
     requests = extra.get("requests", [])
     wire = outcome.get("wire_request_bytes", [])
     if any(type(size) is not int or size <= 0 for size in wire):
         raise ValueError("wire_request_bytes must be an array of positive byte counts")
-    return dict(trial, attempted=bool(outcome), unavailable=unavailable, verified=verified,
+    return dict(trial, attempted=bool(outcome), unavailable=unavailable, verified=verified, provenance_error=error,
                 verifier_failed=finished and not verified, failed_tools=failed_tools,
                 polls=polls, tools=dict(tool_counts), turns=len(steps), elapsed_seconds=elapsed,
                 spend_usd=spend, estimated_usd=sum(row["cost"]["total"] for row in observed_usage) if observed_usage else None,
@@ -145,30 +221,39 @@ def interval(values):
 
 def compare(pairs, control, candidate):
     usable = [(pair[control], pair[candidate]) for pair in pairs]
-    eligible = [(a, b) for a, b in usable if not a["unavailable"] and not b["unavailable"]]
-    report = dict(pairs=len(eligible), unavailable_pairs=len(usable) - len(eligible))
-    if not eligible or any(not row["attempted"] for pair in eligible for row in pair):
-        return dict(report, complete=False)
+    invalid = [(a, b) for a, b in usable if a.get("provenance_error") or b.get("provenance_error")]
+    unavailable = [(a, b) for a, b in usable if a["unavailable"] or b["unavailable"]]
+    eligible = [(a, b) for a, b in usable if not any(row["unavailable"] or row.get("provenance_error") for row in (a, b))]
+    report = dict(pairs=len(eligible), invalid_pairs=len(invalid), unavailable_pairs=len(unavailable))
+    if not eligible or invalid or any(not row["attempted"] for pair in eligible for row in pair):
+        return dict(report, complete=False, cost_complete=False, savings_ci=None)
     stock, treatment = zip(*eligible)
     changes = [int(b["verified"]) - int(a["verified"]) for a, b in eligible]
     rng = random.Random(SEED)
     sampled = [rng.choices(range(len(eligible)), k=len(eligible)) for _ in range(2000)]
     deltas = sorted(sum(changes[i] for i in sample) / len(sample) for sample in sampled)
+    missing_spend = sum(row["spend_usd"] is None for pair in eligible for row in pair)
+    stock_cost, treatment_cost = ratio(stock), ratio(treatment)
+    cost_complete = missing_spend == 0 and stock_cost is not None and stock_cost > 0 and treatment_cost is not None
     savings = []
-    for sample in sampled:
-        left, right = (ratio([group[i] for i in sample]) for group in (stock, treatment))
-        if left is not None and left > 0 and right is not None:
-            savings.append(1 - right / left)
-    report.update(complete=True, control_cost_per_success=ratio(stock), candidate_cost_per_success=ratio(treatment),
+    if cost_complete:
+        for sample in sampled:
+            left, right = (ratio([group[i] for i in sample]) for group in (stock, treatment))
+            if left is not None and left > 0 and right is not None:
+                savings.append(1 - right / left)
+    report.update(complete=cost_complete, cost_complete=cost_complete, missing_spend=missing_spend,
+                  control_cost_per_success=stock_cost, candidate_cost_per_success=treatment_cost,
                   control_successes=sum(row["verified"] for row in stock), candidate_successes=sum(row["verified"] for row in treatment),
                   success_difference=sum(changes) / len(eligible), success_difference_ci=interval(deltas),
-                  savings_ci=interval(sorted(savings)), undefined_cost_samples=len(sampled) - len(savings))
+                  savings_ci=interval(sorted(savings)), undefined_cost_samples=len(sampled) - len(savings) if cost_complete else None)
     return report
 
 
 def score(schedule, folder):
     rows = []
     groups = defaultdict(lambda: defaultdict(dict))
+    sessions = Counter()
+    fingerprints = defaultdict(set)
     for trial in schedule["trials"]:
         root = folder / trial["id"]
         outcome = json.loads((root / "outcome.json").read_text()) if (root / "outcome.json").exists() else {}
@@ -176,8 +261,22 @@ def score(schedule, folder):
         trajectory = json.loads(path.read_text()) if path.exists() else None
         row = summarize_trial(trial, outcome, trajectory, root / "tariffs.json")
         rows.append(row)
+        if row["attempted"] and not row["unavailable"] and not row["provenance_error"]:
+            session = trajectory["session_id"]
+            sessions[session] += 1
+            fingerprints[trial["variant"] == "bash"].add(trajectory["extra"]["configuration"]["tool_schema_sha256"])
+            row["_session"] = session
         for group in ("all", trial["model"] + ":" + trial["length"]):
             groups[group][trial["pair"]][trial["variant"], trial["meter"]] = row
+    for row in rows:
+        session = row.pop("_session", None)
+        if session is not None:
+            if sessions[session] != 1:
+                row["provenance_error"] = "trajectory session reused by another trial"
+            elif len(fingerprints[row["variant"] == "bash"]) != 1:
+                row["provenance_error"] = "tool schemas changed across comparable trials"
+            if row["provenance_error"]:
+                row["verified"] = row["verifier_failed"] = False
     lines = []
     baseline = None
     best_cost = math.inf
@@ -194,13 +293,13 @@ def score(schedule, folder):
                         and savings and savings[0] >= 0.10 and comparison["success_difference_ci"][0] >= -0.05
                         and cost is not None and cost < best_cost):
                     best_cost, baseline = cost, candidate
-    complete = all(row["attempted"] and (row["unavailable"] or row["spend_usd"] is not None) for row in rows)
+    complete = all(row["attempted"] and not row["provenance_error"] and (row["unavailable"] or row["spend_usd"] is not None) for row in rows)
     stock_cost = ratio([row for row in rows if row["variant"] == "stock" and not row["meter"] and not row["unavailable"]])
     if complete and stock_cost is not None:
         selected = baseline or ("stock", False)
         reason = "Met both paired decision thresholds." if baseline else "No variant met both paired decision thresholds."
     else:
-        selected, reason = None, "Missing attempts, billed spend, or verified stock successes."
+        selected, reason = None, "Missing attempts, valid provenance, billed spend, or verified stock successes."
     return dict(rows=rows, comparisons=lines, baseline=selected, baseline_reason=reason)
 
 
@@ -218,7 +317,7 @@ def main():
     make = sub.add_parser("fixture", help="create a clean task workspace")
     make.add_argument("directory", type=Path)
     prompt = sub.add_parser("prompt", help="print a task prompt for protected/start --benchmark-batch",
-                            description="Use the row's model with --thinking medium and --trajectory. "
+                            description="Use the row's model with --thinking medium and --trajectory /var/lib/cupel-control/<trial-id>.json. "
                                         "Set experiments.descriptivePrompt in control settings.json for "
                                         "descriptive and Bash rows. Set experiments.resourceMeter from the row. "
                                         "Pass --benchmark-bash-only for Bash rows.")
@@ -234,7 +333,7 @@ def main():
     if args.action == "fixture":
         fixture(args.directory)
     elif args.action == "prompt":
-        print(TASKS[args.task][1] + " End with one line: ANSWER: <result>.")
+        print(task_prompt(args.task))
     elif args.action == "plan":
         print(json.dumps(plan(args.revision, args.environment_sha256), indent=2))
     else:

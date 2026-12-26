@@ -26,6 +26,10 @@ pub(crate) enum Request {
         id: String,
         args: Value,
     },
+    ForegroundBash {
+        id: String,
+        args: Value,
+    },
     Hook {
         name: String,
         payload: String,
@@ -118,6 +122,15 @@ impl Client {
         Arc::new(RemoteTool {
             client: Arc::clone(self),
             schema,
+            foreground_bash: false,
+        })
+    }
+
+    pub(crate) fn foreground_bash(self: &Arc<Self>, cwd: &std::path::Path) -> Arc<dyn AgentTool> {
+        Arc::new(RemoteTool {
+            client: Arc::clone(self),
+            schema: Arc::new(crate::tools::bash::BashTool::foreground_only(cwd)),
+            foreground_bash: true,
         })
     }
 }
@@ -125,6 +138,7 @@ impl Client {
 struct RemoteTool {
     client: Arc<Client>,
     schema: Arc<dyn AgentTool>,
+    foreground_bash: bool,
 }
 
 #[async_trait::async_trait]
@@ -148,10 +162,15 @@ impl AgentTool for RemoteTool {
         cancel: CancellationToken,
         _: Option<ToolUpdateFn>,
     ) -> Result<AgentToolResult, ToolError> {
-        let call = Request::Tool {
-            name: self.name().into(),
-            id: tool_call_id.into(),
-            args,
+        let id = tool_call_id.into();
+        let call = if self.foreground_bash {
+            Request::ForegroundBash { id, args }
+        } else {
+            Request::Tool {
+                name: self.name().into(),
+                id,
+                args,
+            }
         };
         tokio::select! {
             biased;
@@ -172,6 +191,13 @@ struct Worker {
 impl Worker {
     async fn handle(&mut self, request: Request) -> Result<Value, ToolError> {
         match request {
+            Request::ForegroundBash { id, args } => {
+                let result = crate::tools::bash::BashTool::foreground_only(&self.cwd)
+                    .with_jobs(Arc::clone(&self.jobs))
+                    .execute(&id, args, CancellationToken::new(), None)
+                    .await?;
+                Ok(serde_json::to_value(result)?)
+            }
             Request::Tool { name, id, args } => {
                 let tools = crate::bootstrap::workspace_tools(
                     &self.cwd,
