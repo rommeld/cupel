@@ -207,7 +207,7 @@ mod tests {
         ];
         std::fs::write(
             root.join("home/settings.json"),
-            r#"{"model":{"default":{"provider":"anthropic","model":"claude-haiku-5-5",
+            r#"{"experiments":{"resourceMeter":true},"model":{"default":{"provider":"anthropic","model":"claude-haiku-5-5",
                 "thinkingLevel":"low","prompt":"LEGACY PRESET INSTRUCTIONS"}}}"#,
         )
         .unwrap();
@@ -225,8 +225,10 @@ mod tests {
                 .contains("INITIAL PROJECT INSTRUCTIONS")
         );
         assert!(!initial.to_string().contains("LEGACY PRESET INSTRUCTIONS"));
+        assert!(!initial.to_string().contains("Cupel resources"));
 
         std::fs::write(&guide, "UPDATED PROJECT INSTRUCTIONS").unwrap();
+        let trajectory = root.join("trajectory.json");
         run_cupel(
             &root,
             &[
@@ -235,6 +237,8 @@ mod tests {
                 "claude-sonnet-5",
                 "--thinking",
                 "high",
+                "--trajectory",
+                trajectory.to_str().unwrap(),
             ],
             &vars,
             "second request\n",
@@ -248,6 +252,21 @@ mod tests {
         assert!(!prompt.contains("INITIAL PROJECT INSTRUCTIONS"));
         assert!(!resumed.to_string().contains("LEGACY PRESET INSTRUCTIONS"));
         assert!(resumed["messages"].to_string().contains("first request"));
+        assert!(
+            resumed["messages"]
+                .to_string()
+                .contains("[Cupel resources] turn 1")
+        );
+        let trajectory = std::fs::read_to_string(trajectory).unwrap();
+        assert!(!trajectory.contains("Cupel resources"));
+        let trajectory: Value = serde_json::from_str(&trajectory).unwrap();
+        let requests = trajectory["extra"]["requests"].as_array().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0]["tail_tokens"].as_u64().unwrap() > 0);
+        assert!(
+            requests[0]["request_bytes"].as_u64().unwrap()
+                > requests[0]["fixed_prefix_bytes"].as_u64().unwrap()
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

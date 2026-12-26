@@ -150,8 +150,10 @@ pub async fn run(
     trajectory_path: Option<&Path>,
 ) -> Result<(), String> {
     let mut events = None;
-    let mut trajectory =
-        trajectory_path.map(|_| Trajectory::new(recorder.session_id(), recorder.model_id()));
+    let benchmark = trajectory::BenchmarkEnvironment::for_session(&recorder, trajectory_path)?;
+    let mut trajectory = trajectory_path
+        .map(|path| Trajectory::new(&agent, meta, &recorder, path, benchmark))
+        .transpose()?;
     let mut status = PlainStatus::new(meta, recorder.session_id());
     status.set(State::Idle);
     let result = run_session(
@@ -525,6 +527,7 @@ async fn run_session(
                 AgentEvent::MessageEnd { .. }
                 | AgentEvent::SteeringInterrupted
                 | AgentEvent::FollowUpStart
+                | AgentEvent::RequestMetrics { .. }
                 | AgentEvent::TurnStart
                 | AgentEvent::ToolExecutionStart { .. }
                 | AgentEvent::ToolExecutionUpdate { .. }

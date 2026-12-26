@@ -96,6 +96,7 @@ struct CliArgs {
     plain: bool,
     resume: Option<ResumeTarget>,
     trajectory: Option<std::path::PathBuf>,
+    benchmark_bash_only: bool,
 }
 
 /// Parameterized on the iterator (instead of reading `args`
@@ -107,6 +108,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<CliArgs, String> {
         plain: false,
         resume: None,
         trajectory: None,
+        benchmark_bash_only: false,
     };
     let mut iter = args.peekable();
     while let Some(arg) = iter.next() {
@@ -119,6 +121,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<CliArgs, String> {
                 parsed.thinking = value.parse()?;
             }
             "--plain" => parsed.plain = true,
+            "--benchmark-bash-only" => parsed.benchmark_bash_only = true,
             "--trajectory" => {
                 let path = iter
                     .next_if(|next| !next.is_empty() && !next.starts_with('-'))
@@ -254,6 +257,14 @@ async fn run() -> Result<Option<cupel_tui::sessions::Restart>, AppError> {
         ));
     }
     let use_plain = use_plain_mode(&args, stdin_is_terminal, std::io::stdout().is_terminal());
+    if args.benchmark_bash_only
+        && (!protected || args.trajectory.is_none() || args.resume.is_some())
+    {
+        return Err(AppError::Arguments(
+            "--benchmark-bash-only requires protected mode, --trajectory, and a fresh session"
+                .into(),
+        ));
+    }
     if let Some(log_path) = init_tracing(!use_plain) {
         // Announced before the TUI takes the screen, visible in scrollback.
         eprintln!("logging to {}", log_path.display());
@@ -412,6 +423,14 @@ async fn run() -> Result<Option<cupel_tui::sessions::Restart>, AppError> {
         &model.id,
     );
     ingredients.bind_session(&recorder, &cwd);
+    if args.benchmark_bash_only {
+        ingredients
+            .benchmark_bash_only(&cwd)
+            .map_err(|error| AppError::Session(error.into()))?;
+    }
+    if args.trajectory.is_some() {
+        ingredients.hooks.enable_request_metrics();
+    }
     let preset = ingredients.settings.presets.get(DEFAULT_PRESET);
 
     let mut options = AgentOptions::new(model.clone(), registry);

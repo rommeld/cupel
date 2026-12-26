@@ -3127,7 +3127,9 @@ impl App {
                 self.activity = Activity::Waiting;
                 self.thinking_cells.clear();
             }
-            AgentEvent::TurnEnd { .. } | AgentEvent::ThinkingBlocksRemoved { .. } => {}
+            AgentEvent::TurnEnd { .. }
+            | AgentEvent::RequestMetrics { .. }
+            | AgentEvent::ThinkingBlocksRemoved { .. } => {}
         }
     }
 

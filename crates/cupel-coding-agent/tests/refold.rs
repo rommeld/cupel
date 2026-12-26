@@ -141,7 +141,6 @@ mod tests {
             reply.usage.output = 23;
             reply.usage.cache_read = 17;
             reply.usage.cache_write = 3;
-            reply.usage.cost.total = 0.001;
             replay.requests.push(context);
             let (stream, sink) = assistant_message_channel();
             let _ = sink.done(reply.stop_reason, reply);
@@ -191,6 +190,15 @@ mod tests {
         script: &Arc<impl Provider + 'static>,
         history: Vec<AgentMessage>,
     ) -> (Agent, SessionRecorder) {
+        build_agent(project, script, history, false).await
+    }
+
+    async fn build_agent(
+        project: &Project,
+        script: &Arc<impl Provider + 'static>,
+        history: Vec<AgentMessage>,
+        use_bootstrap_prompt: bool,
+    ) -> (Agent, SessionRecorder) {
         let mut registry = Registry::new();
         registry.register(Clone::clone(script) as Arc<dyn Provider>);
         let cwd = project.0.join("worktree");
@@ -203,10 +211,26 @@ mod tests {
         let recorder = SessionRecorder::new(Some(home), &cwd, "refold-trace", &model.id);
         ingredients.bind_session(&recorder, &cwd);
         let mut options = AgentOptions::new(model, Arc::new(registry));
+        if use_bootstrap_prompt {
+            options.system_prompt = ingredients.system_prompt();
+        }
         options.tools = ingredients.tools;
         options.hooks = Arc::new(ingredients.hooks);
         options.messages = history;
         (Agent::new(options), recorder)
+    }
+
+    fn experiments(project: &Project, descriptive: bool, meter: bool) {
+        let home = project.0.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join("settings.json"),
+            json!({
+                "experiments": {"descriptivePrompt": descriptive, "resourceMeter": meter}
+            })
+            .to_string(),
+        )
+        .unwrap();
     }
 
     async fn run(agent: &mut Agent, recorder: &mut SessionRecorder, prompt: &str) -> UsageByModel {
@@ -367,6 +391,7 @@ mod tests {
     #[tokio::test]
     async fn checkpoints_resume_with_exact_coverage_and_usage() {
         let project = Project::new();
+        experiments(&project, false, true);
         let cwd = project.0.join("worktree");
         let provider = Arc::new(Checkpoints::default());
         let (mut agent, mut recorder) = build(&project, &provider, Vec::new()).await;
@@ -455,6 +480,12 @@ mod tests {
         assert_eq!(live.totals().cache_read, 7 * 17);
         assert_eq!(live.totals().cache_write, 7 * 3);
         assert_eq!(live.totals().output, 4 * 4 + 12 + 13 + 819);
+        let requests = provider.turns.lock().unwrap();
+        let sent = |index: usize| serde_json::to_string(&requests[index].messages).unwrap();
+        assert!(!sent(0).contains("Cupel resources"));
+        assert!(sent(1).contains("cumulative in 800 cached 34 write 6 out 16"));
+        assert!(sent(2).contains("cumulative in 1200 cached 51 write 9 out 20"));
+        assert!(sent(3).contains("cumulative in 2000 cached 85 write 15 out 37"));
         let reopened = usage::load_history(Some(&project.0.join("home")), None);
         assert!(reopened.warnings.is_empty());
         assert_eq!(
@@ -464,8 +495,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn descriptive_prompt_preserves_the_rest_of_the_request() {
+        let project = Project::new();
+        let cwd = project.0.join("worktree");
+        std::fs::write(cwd.join("AGENTS.md"), "No edits outside this fixture.\n").unwrap();
+        let provider = Arc::new(Checkpoints::default());
+        let (mut agent, mut recorder) = build_agent(&project, &provider, Vec::new(), true).await;
+        run(&mut agent, &mut recorder, ASSIGNMENT).await;
+        drop(agent);
+        let saved = recorder.transcript().unwrap().to_path_buf();
+        drop(recorder);
+        std::fs::remove_file(saved).unwrap();
+        experiments(&project, true, false);
+        let (mut agent, mut recorder) = build_agent(&project, &provider, Vec::new(), true).await;
+        run(&mut agent, &mut recorder, ASSIGNMENT).await;
+        let requests = provider.turns.lock().unwrap();
+        let [stock, descriptive] = requests.as_slice() else {
+            panic!("expected one request per variant")
+        };
+        let stock_prompt = stock.system_prompt.as_deref().unwrap();
+        let descriptive_prompt = descriptive.system_prompt.as_deref().unwrap();
+        assert!(stock_prompt.contains("Parallelize only independent work"));
+        assert!(!descriptive_prompt.contains("Parallelize only independent work"));
+        for safeguard in [
+            "For review or advice, inspect and explain without editing.",
+            "Search hits and partial reads are not complete evidence.",
+            "For edits based on inspected source, pass expectedObservations.",
+            "reread and retarget rather than weakening the patch.",
+        ] {
+            assert!(stock_prompt.contains(safeguard));
+            assert!(
+                descriptive_prompt.contains(safeguard),
+                "missing {safeguard}"
+            );
+        }
+        assert_eq!(
+            stock_prompt.split_once("<project_context>").unwrap().1,
+            descriptive_prompt
+                .split_once("<project_context>")
+                .unwrap()
+                .1
+        );
+        assert_eq!(stock.tools, descriptive.tools);
+        let normalize = |request: &Context| {
+            let mut messages = request.messages.clone();
+            for message in &mut messages {
+                if let Message::User(user) = message {
+                    user.timestamp = 0;
+                }
+            }
+            messages
+        };
+        assert_eq!(normalize(stock), normalize(descriptive));
+    }
+
+    #[tokio::test]
     async fn repeated_previews_and_folded_turns_are_reversible_after_resume() {
         let project = Project::new();
+        experiments(&project, false, true);
         let path = project.0.join("worktree/file.txt");
         let row = format!("needle {}\n", "a".repeat(200));
         std::fs::write(&path, format!("{}tail-before\n", row.repeat(12))).unwrap();
@@ -476,18 +563,63 @@ mod tests {
         .unwrap();
         let script = Arc::new(Script::default());
         let (mut agent, mut recorder) = build(&project, &script, Vec::new()).await;
+        let mut model = agent.state().model;
+        model.provider = "unpriced-fixture".into();
+        model.cost = cupel_core::types::ModelCost {
+            input: 0.0,
+            output: 0.0,
+            cached_read: 0.0,
+            cached_write: 0.0,
+            tiers: None,
+        };
+        agent.set_model(model.clone());
         run(&mut agent, &mut recorder, ASSIGNMENT).await;
         let saved = recorder.transcript().unwrap().to_path_buf();
         let (_, history) = session::load_transcript(&saved).unwrap();
         drop(agent);
         drop(recorder);
         let (mut agent, mut recorder) = build(&project, &script, history.clone()).await;
+        agent.set_model(model);
         run(&mut agent, &mut recorder, "Continue the open assignment.").await;
         let (_, appended) = session::load_transcript(&saved).unwrap();
         assert_eq!(&appended[..history.len()], history.as_slice());
 
-        let requests = std::mem::take(&mut script.0.lock().unwrap().requests);
+        let mut requests = std::mem::take(&mut script.0.lock().unwrap().requests);
         assert_eq!(requests.len(), 22);
+        let following_batch = &requests[10];
+        let sent = serde_json::to_string(&following_batch.messages).unwrap();
+        assert_eq!(sent.matches("Cupel resources").count(), 1);
+        assert!(sent.contains("cached 170 write 30 out 230"));
+        assert!(sent.contains("| unpriced |"));
+        let Some(Message::ToolResult(last)) = following_batch.messages.last() else {
+            panic!("expected the tool batch at the tail")
+        };
+        assert_eq!(last.content.len(), 2);
+        assert!(
+            !serde_json::to_string(&appended)
+                .unwrap()
+                .contains("Cupel resources")
+        );
+        for request in &mut requests[1..] {
+            if let Some(Message::ToolResult(last)) = request.messages.last_mut() {
+                assert!(
+                    matches!(last.content.pop(), Some(ToolResultContent::Text(t)) if t.text.starts_with("[Cupel resources]"))
+                );
+            } else if let Some(Message::User(user)) = request.messages.last_mut()
+                && let cupel_core::types::UserContentBody::Blocks(blocks) = &mut user.content
+            {
+                let [
+                    cupel_core::types::UserContent::Text(text),
+                    cupel_core::types::UserContent::Text(meter),
+                ] = blocks.as_mut_slice()
+                else {
+                    panic!("expected user text and meter")
+                };
+                assert!(meter.text.starts_with("[Cupel resources]"));
+                user.content =
+                    cupel_core::types::UserContentBody::Text(std::mem::take(&mut text.text));
+            }
+        }
         let raw_trace = Context {
             messages: history
                 .into_iter()

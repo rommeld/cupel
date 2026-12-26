@@ -234,6 +234,18 @@ pub trait AgentHooks: Send + Sync {
         None
     }
     async fn observe_usage(&self, _usage: Option<&cupel_core::types::Usage>) {}
+
+    fn observe_final_message(&self, _message: &AgentMessage) {}
+
+    /// Ephemeral data added after the visible assignment and tool outputs.
+    fn request_tail(&self, _model: &Model, _tokens: u64) -> Option<String> {
+        None
+    }
+
+    fn request_metrics(&self) -> bool {
+        false
+    }
+
     /// Transient, budgeted background data, placed before the latest user assignment
     /// and its tool exchanges, never persisted or compacted into private history.
     async fn request_messages(&self) -> Vec<AgentMessage> {
@@ -329,6 +341,12 @@ pub enum CompactionReason {
 pub enum AgentEvent {
     AgentEnd {
         messages: Vec<AgentMessage>,
+    },
+    RequestMetrics {
+        context_tokens: u64,
+        fixed_prefix_bytes: usize,
+        request_bytes: usize,
+        tail_tokens: u64,
     },
     TurnStart,
     SteeringInterrupted,

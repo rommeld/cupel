@@ -7,6 +7,15 @@ use crate::skills::Skill;
 
 #[must_use]
 pub fn build_system_prompt(cwd: &Path, tools: &[&str], context_files: &[ContextFile]) -> String {
+    build(cwd, tools, context_files, false)
+}
+
+pub(crate) fn build(
+    cwd: &Path,
+    tools: &[&str],
+    context_files: &[ContextFile],
+    descriptive: bool,
+) -> String {
     let tools_list = if tools.is_empty() {
         "(none)".to_string()
     } else {
@@ -17,26 +26,44 @@ pub fn build_system_prompt(cwd: &Path, tools: &[&str], context_files: &[ContextF
             .join("\n")
     };
 
-    let mut guidelines = vec![
+    let mut prompt =
+        format!("You are a coding assistant in cupel.\n\nAvailable tools:\n{tools_list}");
+    if descriptive {
+        prompt.push_str("\n\nTool schemas describe their inputs and behavior. Tool availability and execution are subject to runtime permissions.");
+    }
+    prompt.push_str("\n\nGuidelines:\n");
+    prompt.push_str(&guidelines(tools, descriptive));
+    append_environment(&mut prompt, cwd, context_files);
+    prompt
+}
+
+fn guidelines(tools: &[&str], descriptive: bool) -> String {
+    let mut guidelines = vec![if descriptive {
+        "For review or advice, inspect and explain without editing."
+    } else {
         "For review or advice, inspect and explain without editing. For implementation, make \
-        the smallest change that meets the goal.",
-    ];
-    if tools.contains(&"read") {
+        the smallest change that meets the goal."
+    }];
+    if !descriptive && tools.contains(&"read") {
         guidelines.push("Use read directly when you know the file path.");
     }
-    if tools.contains(&"grep") {
+    if !descriptive && tools.contains(&"grep") {
         guidelines.push("Use grep when the location or relevant callers are unknown.");
     }
     guidelines.push(
         "Search hits and partial reads are not complete evidence. Read applicable project \
         instructions in full.",
     );
-    guidelines.push(
-        "Before a nontrivial edit, identify what should change, what must stay true, and what \
-        check would catch a mistake.",
-    );
+    if !descriptive {
+        guidelines.push(
+            "Before a nontrivial edit, identify what should change, what must stay true, and what \
+            check would catch a mistake.",
+        );
+    }
     if tools.contains(&"apply_patch") {
-        guidelines.push("Use apply_patch for file changes.");
+        if !descriptive {
+            guidelines.push("Use apply_patch for file changes.");
+        }
         if tools.contains(&"read") {
             guidelines.push(
                 "For edits based on inspected source, pass expectedObservations. After a stale \
@@ -44,50 +71,50 @@ pub fn build_system_prompt(cwd: &Path, tools: &[&str], context_files: &[ContextF
             );
         }
     }
-    guidelines.push("Parallelize only independent work.");
-    if tools.contains(&"bash") {
+    if !descriptive {
+        guidelines.push("Parallelize only independent work.");
+    }
+    if !descriptive && tools.contains(&"bash") {
         guidelines.push(
             "Preserve check exit statuses. Confirm the intended tests ran against the final \
             change; zero tests is not a pass.",
         );
     }
     if tools.contains(&"jobs") {
-        guidelines.push(
+        guidelines.push(if descriptive {
+            "A job ID confirms spawn, not readiness or success. Shell side effects cannot be undone."
+        } else {
             "On Unix, use bash yield_after_ms to wait briefly or background: true to return \
             immediately, not shell &. Use jobs wait without wait_ms for completion instead of \
             polling. A job ID confirms spawn, not readiness or success. Tests started before an \
-            edit don't validate it. Shell side effects cannot be undone.",
-        );
+            edit don't validate it. Shell side effects cannot be undone."
+        });
+    } else if descriptive && tools.contains(&"bash") {
+        guidelines.push("Shell side effects cannot be undone.");
     }
-    if tools.contains(&"ask_user") {
+    if !descriptive && tools.contains(&"ask_user") {
         guidelines.push(
             "Use ask_user for consequential choices the request and repository don't resolve; \
             recommend an option.",
         );
     }
-    guidelines.push(
-        "Lead with the result. Cite relevant paths, explain non-obvious decisions, and \
-        distinguish what you observed from what remains unverified.",
-    );
-    let guidelines = guidelines
+    if !descriptive {
+        guidelines.push(
+            "Lead with the result. Cite relevant paths, explain non-obvious decisions, and \
+            distinguish what you observed from what remains unverified.",
+        );
+    }
+    guidelines
         .iter()
         .map(|g| format!("- {g}"))
         .collect::<Vec<_>>()
-        .join("\n");
+        .join("\n")
+}
 
+fn append_environment(prompt: &mut String, cwd: &Path, context_files: &[ContextFile]) {
     // Forward slashes even on Windows, models handle them more reliably.
     let prompt_cwd = cwd.display().to_string().replace('\\', "/");
     let date = current_date();
-
-    let mut prompt = format!(
-        "You are a coding assistant in cupel.
-
-Available tools:
-{tools_list}
-
-Guidelines:
-{guidelines}"
-    );
 
     if !context_files.is_empty() {
         prompt.push_str(
@@ -108,7 +135,6 @@ Guidelines:
     prompt.push_str(&format!(
         "\n\nCurrent date: {date}\nCurrent working directory: {prompt_cwd}"
     ));
-    prompt
 }
 
 /// Append only skill metadata. Each origin has its own on-demand reader.

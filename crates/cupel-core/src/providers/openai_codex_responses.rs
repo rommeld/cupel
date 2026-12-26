@@ -106,6 +106,11 @@ async fn run(
     let body = build_request_body(model, context, options);
     // TRACE only, request bodies contain the user's code and prompts.
     tracing::trace!(body = %body, "request body");
+    if tracing::enabled!(target: "cupel_core::request_size", tracing::Level::DEBUG)
+        && let Ok(bytes) = serde_json::to_vec(&body)
+    {
+        tracing::debug!(target: "cupel_core::request_size", wire_request_bytes = bytes.len(), "Codex request size");
+    }
 
     let mut req = http.post(&resolve_codex_url(&model.base_url))?;
     for (name, value) in codex_headers(&api_key, &account_id, options.session_id.as_deref()) {
@@ -583,9 +588,11 @@ mod tests {
         assert_eq!(body["model"], json!("gpt-6-sol"));
         // Catalog rows carry codex/ namespaced ids plus the real name.
         model.id = "codex/gpt-6-sol".to_string();
+        assert!(!crate::providers::openai_responses::wire_model_matches_catalog(&model));
         model.compat = Some(json!({"requestModel": "gpt-6-sol"}));
         let body = build_request_body(&model, &context_with_prompt(), &StreamOptions::default());
         assert_eq!(body["model"], json!("gpt-6-sol"));
+        assert!(crate::providers::openai_responses::wire_model_matches_catalog(&model));
     }
 
     #[test]

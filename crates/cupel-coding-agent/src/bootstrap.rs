@@ -75,6 +75,18 @@ impl Ingredients {
         system_prompt::with_skill_catalog(&self.base_system_prompt, &self.skills)
     }
 
+    pub fn benchmark_bash_only(&mut self, cwd: &Path) -> Result<(), &'static str> {
+        let worker = self
+            .hooks
+            .worker
+            .as_ref()
+            .filter(|_| self.workspace_execution.is_protected())
+            .ok_or("the Bash-only benchmark requires a bound protected workspace worker")?;
+        self.tools = vec![worker.foreground_bash(cwd)];
+        self.base_system_prompt = system_prompt::build(cwd, &["bash"], &self.context_files, true);
+        Ok(())
+    }
+
     /// Startup and reload bind tools to the recorder's journal and live source
     /// observations. Unbound tools remain useful for standalone callers/tests.
     pub fn bind_session(&mut self, recorder: &crate::session::SessionRecorder, cwd: &Path) {
@@ -95,6 +107,9 @@ impl Ingredients {
             }
         }
         self.hooks.worker = recorder.worker().cloned();
+        if let Some(meter) = &mut self.hooks.meter {
+            meter.resume(recorder.transcript());
+        }
         self.hooks.undo = Some(undo);
         self.hooks.skill_policy = Some(recorder.remote_skill_policy());
         self.tools
@@ -283,11 +298,14 @@ pub async fn prepare(
     let (guard, guard_warnings) = BashGuard::from_config(home, cwd);
     warnings.extend(guard_warnings);
     let settings = Settings::layered(home_settings, project_settings);
-    let hooks = SessionHooks::new(
+    let mut hooks = SessionHooks::new(
         guard,
         LoopKiller::new(settings.loop_killer_max_repeats()),
         home.map(Path::to_path_buf),
     );
+    if settings.experiment("resourceMeter") {
+        hooks.meter = Some(crate::usage::ResourceMeter::new(&models));
+    }
 
     let mut tools = coding_tools_with_reader(
         cwd,
@@ -318,7 +336,12 @@ pub async fn prepare(
     let tool_names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
 
     let ingredients = Ingredients {
-        base_system_prompt: system_prompt::build_system_prompt(cwd, &tool_names, &context_files),
+        base_system_prompt: system_prompt::build(
+            cwd,
+            &tool_names,
+            &context_files,
+            settings.experiment("descriptivePrompt"),
+        ),
         skills,
         context_files,
         tools,
@@ -382,6 +405,8 @@ pub struct SessionHooks {
     worker: Option<Arc<crate::workspace_worker::Client>>,
     skill_policy: Option<Arc<SkillPolicy>>,
     refold_checkout: Option<String>,
+    meter: Option<crate::usage::ResourceMeter>,
+    request_metrics: bool,
 }
 
 impl SessionHooks {
@@ -396,12 +421,32 @@ impl SessionHooks {
             worker: None,
             skill_policy: None,
             refold_checkout: None,
+            meter: None,
+            request_metrics: false,
         }
+    }
+
+    pub fn enable_request_metrics(&mut self) {
+        self.request_metrics = true;
     }
 }
 
 #[async_trait]
 impl AgentHooks for SessionHooks {
+    fn request_metrics(&self) -> bool {
+        self.request_metrics
+    }
+
+    fn observe_final_message(&self, message: &cupel_agent::AgentMessage) {
+        if let Some(meter) = &self.meter {
+            meter.record(message);
+        }
+    }
+
+    fn request_tail(&self, model: &Model, tokens: u64) -> Option<String> {
+        self.meter.as_ref()?.reading(model, tokens)
+    }
+
     fn refold_checkout(&self) -> Option<&str> {
         self.refold_checkout.as_deref()
     }
