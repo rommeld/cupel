@@ -109,6 +109,7 @@ def check_trajectory(artifact, session, scenario):
     assert document["agent"]["model_name"] == "trajectory-fixture"
     config = document["extra"]["configuration"]
     assert config["fresh"] and not config["direct_openai_responses"] and not config["protected"]
+    assert "wire_model_matches_catalog" not in config and "benchmark_environment" not in config
     assert not config["bash_foreground_only"] and {"bash", "jobs"} <= set(config["tools"])
     user, read, patch, bash, *following, final = document["steps"]
     assert [s["step_id"] for s in document["steps"]] == list(range(1, 6 + len(following)))

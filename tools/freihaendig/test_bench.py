@@ -13,6 +13,8 @@ def trajectory_for(trial, *steps):
         "agent": {"name": "cupel", "model_name": trial["model"]},
         "extra": {"configuration": dict(
             trial_id=trial["id"], protected=True, fresh=True, direct_openai_responses=True,
+            wire_model_matches_catalog=True,
+            benchmark_environment={"revision": "a" * 40, "sha256": "b" * 64},
             thinking="medium", descriptive_prompt=trial["variant"] != "stock",
             resource_meter=trial["meter"], bash_foreground_only=bash_only,
             tools=["bash"] if bash_only else sorted(bench.FULL_TOOLS),
@@ -42,7 +44,8 @@ class BenchmarkTest(unittest.TestCase):
         self.assertEqual(comparison["success_difference_ci"], [0, 0])
 
     def test_long_command_requires_the_fixture_and_a_successful_completion(self):
-        trial = next(row for row in bench.plan("a" * 40, "b" * 64)["trials"]
+        schedule = bench.plan("a" * 40, "b" * 64)
+        trial = next(row for row in schedule["trials"]
                      if row["task"] == "long-command" and row["variant"] == "stock")
         output = "2499950000"
         command = {"command": "python3 inventory.py"}
@@ -52,6 +55,10 @@ class BenchmarkTest(unittest.TestCase):
         for label, expected, steps in [
             ("echo", False, [tool_step("bash", {"command": f"echo {output}"}, output)]),
             ("foreground", True, [tool_step("bash", command, output)]),
+            ("quoted path", True, [tool_step("bash", {"command": 'python3 "inventory.py"'}, output)]),
+            ("unbuffered", True, [tool_step("bash", {"command": "python3 -u inventory.py"}, output)]),
+            ("chained echo", False, [tool_step("bash", {"command": f"python3 inventory.py; echo {output}"}, output)]),
+            ("inline Python", False, [tool_step("bash", {"command": f"python3 -c 'print({output})' inventory.py"}, output)]),
             ("inline yield", True, [tool_step("bash", dict(command, yield_after_ms=6000), output)]),
             ("managed", True, [started, tool_step("jobs", wait, "{}\n\n" + output, job=job)]),
             ("spawn only", False, [started]),
@@ -60,7 +67,24 @@ class BenchmarkTest(unittest.TestCase):
         ]:
             with self.subTest(label):
                 trace = trajectory_for(trial, *steps, {"source": "agent", "message": f"ANSWER: {output}"})
-                self.assertEqual(bench.summarize_trial(trial, {"exit_code": 0}, trace, None)["verified"], expected)
+                self.assertEqual(bench.summarize_trial(schedule, trial, {"exit_code": 0}, trace, None)["verified"], expected)
+
+    def test_scoring_requires_the_planned_wire_model_and_environment(self):
+        schedule = bench.plan("a" * 40, "b" * 64)
+        trial = next(row for row in schedule["trials"] if row["task"] == "known-file")
+        for field, altered in [
+            ("wire_model_matches_catalog", False),
+            ("benchmark_environment", None),
+            ("benchmark_environment", {"revision": "e" * 40, "sha256": "b" * 64}),
+            ("benchmark_environment", {"revision": "a" * 40, "sha256": "e" * 64}),
+        ]:
+            with self.subTest(field=field, altered=altered):
+                trace = trajectory_for(trial, {"source": "agent", "message": "ANSWER: easton-24"})
+                self.assertTrue(bench.summarize_trial(schedule, trial, {"exit_code": 0}, trace, None)["verified"])
+                trace["extra"]["configuration"][field] = altered
+                row = bench.summarize_trial(schedule, trial, {"exit_code": 0}, trace, None)
+                self.assertTrue(row["provenance_error"])
+                self.assertFalse(row["verified"])
 
     def test_scoring_rejects_wrong_model_tool_and_treatment(self):
         schedule = bench.plan("a" * 40, "b" * 64)
@@ -75,13 +99,42 @@ class BenchmarkTest(unittest.TestCase):
                 elif trial["variant"] == "descriptive":
                     trace["extra"]["configuration"]["resource_meter"] = not trial["meter"]
                 else:
-                    trace["steps"].insert(1, tool_step("read", {}, "easton-24"))
+                    trace["extra"]["configuration"]["tools"].append("read")
                 (destination / "trajectory.json").write_text(json.dumps(trace))
                 (destination / "outcome.json").write_text('{"exit_code":0,"spend_usd":0.01}')
             report = bench.score(schedule, root)
             self.assertTrue(all(row["provenance_error"] and not row["verified"] for row in report["rows"]))
             self.assertTrue(all(not comparison["complete"] for comparison in report["comparisons"]))
             self.assertIsNone(report["baseline"])
+
+    def test_scoring_keeps_recovered_bash_errors_in_the_comparison(self):
+        schedule = bench.plan("a" * 40, "b" * 64)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rejected_trial = None
+            for trial in schedule["trials"]:
+                destination = root / trial["id"]
+                destination.mkdir()
+                cheapest = trial["variant"] == "bash" and not trial["meter"]
+                steps = []
+                if cheapest and rejected_trial is None:
+                    rejected_trial = trial["id"]
+                    steps.extend((tool_step("bash", {"command": "pwd", "yield_after_ms": 0}, "rejected", failed=True),
+                                  tool_step("read", {"path": "release.txt"}, "not found", failed=True)))
+                expected = bench.TASKS[trial["task"]][2]
+                if trial["task"] == "long-command":
+                    steps.append(tool_step("bash", {"command": "python3 inventory.py"}, expected))
+                if trial["task"] == "tested-edit":
+                    (destination / "tariffs.json").write_text('{"north":3,"south":9}')
+                trace = trajectory_for(trial, *steps, {"source": "agent", "message": f"ANSWER: {expected}"})
+                (destination / "trajectory.json").write_text(json.dumps(trace))
+                (destination / "outcome.json").write_text(json.dumps(dict(exit_code=0, spend_usd=0.1 if cheapest else 0.2)))
+            report = bench.score(schedule, root)
+            self.assertEqual(report["baseline"], ("bash", False))
+            row = next(row for row in report["rows"] if row["id"] == rejected_trial)
+            self.assertTrue(row["verified"])
+            self.assertEqual(row["failed_tools"], 2)
+            self.assertEqual(row["spend_usd"], 0.1)
 
     def test_scoring_keeps_failed_attempts_and_missing_spend(self):
         schedule = bench.plan("a" * 40, "b" * 64)

@@ -791,6 +791,11 @@ pub(crate) fn openai_compat(model: &Model) -> OpenAiCompat {
     compat(model)
 }
 
+#[must_use]
+pub fn wire_model_matches_catalog(model: &Model) -> bool {
+    parse_compat::<OpenAiCompat>(model).0.wire_model(model) == model.id
+}
+
 /// Problems in the knobs this dialect reads, the Codex provider shares them.
 pub(crate) fn compat_problems(model: &Model) -> Vec<String> {
     parse_compat::<OpenAiCompat>(model).1
@@ -1568,6 +1573,7 @@ mod tests {
             let id = format!("{base}-ultrafast");
             let model = models.iter().find(|m| m.id == id).expect("ultrafast row");
             let body = build_request_body(model, &context(), &with_reasoning(None));
+            assert!(!wire_model_matches_catalog(model));
             assert_eq!(body["model"], json!(base));
             assert_eq!(body["service_tier"], json!("ultrafast"));
             assert!(body.get("temperature").is_none(), "{body}");
@@ -1575,9 +1581,15 @@ mod tests {
 
         // Rows without the knobs, the id goes out as is, and no tier
         // field, so the account's default tier applies.
-        let body = build_request_body(&astra_model(), &context(), &with_reasoning(None));
+        let mut model = astra_model();
+        let body = build_request_body(&model, &context(), &with_reasoning(None));
+        assert!(wire_model_matches_catalog(&model));
         assert_eq!(body["model"], json!("gpt-6-astra"));
         assert!(body.get("service_tier").is_none(), "{body}");
+        model.compat = Some(json!({"requestModel": "private-gateway-route"}));
+        let body = build_request_body(&model, &context(), &with_reasoning(None));
+        assert_eq!(body["model"], "private-gateway-route");
+        assert!(!wire_model_matches_catalog(&model));
     }
 
     #[test]

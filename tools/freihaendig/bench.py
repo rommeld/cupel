@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 import random
 import re
+import shlex
 
 
 MODELS = ("gpt-6.2-sol", "gpt-6-luna")
@@ -88,7 +89,7 @@ def task_prompt(task):
     return TASKS[task][1] + " End with one line: ANSWER: <result>."
 
 
-def provenance_error(trial, trajectory, tool_calls):
+def provenance_error(schedule, trial, trajectory):
     if not trajectory:
         return "missing trajectory"
     agent = trajectory.get("agent", {})
@@ -98,10 +99,13 @@ def provenance_error(trial, trajectory, tool_calls):
     if agent.get("model_name") != trial["model"]:
         return "configured model differs from plan"
     config = trajectory.get("extra", {}).get("configuration", {})
+    environment = config.get("benchmark_environment") or {}
+    if environment.get("revision") != schedule["revision"] or environment.get("sha256") != schedule["environment_sha256"]:
+        return "protected benchmark environment differs from plan"
     bash_only = trial["variant"] == "bash"
     for field, expected in (
             ("trial_id", trial["id"]), ("protected", True), ("fresh", True),
-            ("direct_openai_responses", True), ("thinking", THINKING),
+            ("direct_openai_responses", True), ("wire_model_matches_catalog", True), ("thinking", schedule["thinking"]),
             ("descriptive_prompt", trial["variant"] != "stock"), ("resource_meter", trial["meter"]),
             ("bash_foreground_only", bash_only)):
         actual = config.get(field)
@@ -111,16 +115,32 @@ def provenance_error(trial, trajectory, tool_calls):
     if users and users != [task_prompt(trial["task"])]:
         return "user prompt differs from plan"
     tools = set(config.get("tools", []))
-    if bash_only:
-        if tools != {"bash"} or any(call["function_name"] != "bash" for call in tool_calls):
-            return "unexpected tool in a Bash-only trial"
-        if any(set(call.get("arguments", {})) - {"command", "timeout"} for call in tool_calls):
-            return "unexpected Bash arguments in a foreground-only trial"
-    elif not FULL_TOOLS <= tools <= TOOLS - {"ask_user"}:
+    if bash_only and tools != {"bash"}:
+        return "unexpected configured tool in a Bash-only trial"
+    if not bash_only and not FULL_TOOLS <= tools <= TOOLS - {"ask_user"}:
         return "unexpected full-tool inventory"
     if not re.fullmatch(r"[0-9a-f]{64}", config.get("tool_schema_sha256", "")):
         return "missing tool schema fingerprint"
     return None
+
+
+def runs_inventory_script(command):
+    if not isinstance(command, str) or not re.fullmatch(r"[a-zA-Z0-9_./'\" \t+\\-]+", command):
+        return False
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return False
+    if words[:1] == ["exec"]:
+        words = words[1:]
+    if len(words) < 2 or words[0] not in {"python3", "/usr/bin/python3", "/usr/local/bin/python3"}:
+        return False
+    flags = words[1:-1]
+    if flags[-1:] == ["--"]:
+        flags = flags[:-1]
+    return all(re.fullmatch(r"-[uBIOEsSP]+", flag) for flag in flags) and words[-1] in {
+        "inventory.py", "./inventory.py", "/usr/lib/cupel-protected/project/inventory.py",
+    }
 
 
 def inventory_completed(steps):
@@ -138,7 +158,7 @@ def inventory_completed(steps):
             job = extra.get("job") or {}
             job_id = job.get("id")
             content = result.get("content", "").strip()
-            if name == "bash" and re.fullmatch(r"\s*(?:exec[ \t]+)?python3[ \t]+(?:\./)?inventory\.py\s*", args.get("command", "")):
+            if name == "bash" and runs_inventory_script(args.get("command")):
                 if job_id:
                     jobs.add(job_id)
                 elif not args.get("background") and content == expected:
@@ -155,7 +175,7 @@ def inventory_completed(steps):
     return False
 
 
-def summarize_trial(trial, outcome, trajectory, artifact):
+def summarize_trial(schedule, trial, outcome, trajectory, artifact):
     steps = [step for step in (trajectory or {}).get("steps", []) if step["source"] == "agent"]
     extra = (trajectory or {}).get("extra", {})
     tool_calls = [call for step in steps for call in step.get("tool_calls", [])]
@@ -183,7 +203,7 @@ def summarize_trial(trial, outcome, trajectory, artifact):
         raise ValueError("elapsed_seconds must be null or a nonnegative finite number")
     last = steps[-1] if steps else {}
     unavailable = outcome.get("unavailable", False) is True
-    error = provenance_error(trial, trajectory, tool_calls) if outcome and (trajectory or not unavailable) else None
+    error = provenance_error(schedule, trial, trajectory) if outcome and (trajectory or not unavailable) else None
     has_prompt = any(step["source"] == "user" for step in (trajectory or {}).get("steps", []))
     if outcome.get("exit_code") == 0 and not unavailable and not has_prompt:
         error = error or "missing trial prompt"
@@ -259,7 +279,7 @@ def score(schedule, folder):
         outcome = json.loads((root / "outcome.json").read_text()) if (root / "outcome.json").exists() else {}
         path = root / "trajectory.json"
         trajectory = json.loads(path.read_text()) if path.exists() else None
-        row = summarize_trial(trial, outcome, trajectory, root / "tariffs.json")
+        row = summarize_trial(schedule, trial, outcome, trajectory, root / "tariffs.json")
         rows.append(row)
         if row["attempted"] and not row["unavailable"] and not row["provenance_error"]:
             session = trajectory["session_id"]
@@ -313,11 +333,13 @@ def main():
     sub = parser.add_subparsers(dest="action", required=True)
     setup = sub.add_parser("plan", help="freeze the paired trial order before inference")
     setup.add_argument("revision")
-    setup.add_argument("environment_sha256", help="hash of the pinned VM, binaries, tools, and model version manifest")
+    setup.add_argument("environment_sha256", help="SHA-256 of /usr/lib/cupel-protected/benchmark-environment.json")
     make = sub.add_parser("fixture", help="create a clean task workspace")
     make.add_argument("directory", type=Path)
     prompt = sub.add_parser("prompt", help="print a task prompt for protected/start --benchmark-batch",
-                            description="Use the row's model with --thinking medium and --trajectory /var/lib/cupel-control/<trial-id>.json. "
+                            description="Install a root-owned benchmark-environment.json in /usr/lib/cupel-protected. "
+                                        "Include revision, cupel_sha256, and the pinned VM and tool inventory. "
+                                        "Use the row's model with --thinking medium and --trajectory /var/lib/cupel-control/<trial-id>.json. "
                                         "Set experiments.descriptivePrompt in control settings.json for "
                                         "descriptive and Bash rows. Set experiments.resourceMeter from the row. "
                                         "Pass --benchmark-bash-only for Bash rows.")

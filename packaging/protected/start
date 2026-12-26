@@ -4,6 +4,7 @@ if [ "${1:-}" = --benchmark-batch ]; then
     shift
     ! test -t 0 || { echo 'benchmark requires piped stdin' >&2; exit 1; }
     set -- --pipe -p RuntimeMaxSec=240 -p TimeoutStopSec=10 \
+        --setenv=CUPEL_BENCHMARK_BATCH=1 \
         --setenv=RUST_LOG=cupel_core::request_size=debug \
         /usr/lib/cupel-protected/bin/cupel protected --plain "$@"
 else
