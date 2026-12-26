@@ -22,6 +22,8 @@
 !/tools/tool-call-baseline/
 !/tools/tool-call-baseline/measure.py
 !/tools/tool-call-baseline/test_measure.py
+!/tools/freihaendig/
+!/tools/freihaendig/*.py
 
 !.gitignore
 

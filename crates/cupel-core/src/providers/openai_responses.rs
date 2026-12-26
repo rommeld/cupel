@@ -188,6 +188,11 @@ async fn run(
         req = req.timeout(core::time::Duration::from_millis(timeout));
     }
 
+    if tracing::enabled!(target: "cupel_core::request_size", tracing::Level::DEBUG)
+        && let Ok(bytes) = serde_json::to_vec(&body)
+    {
+        tracing::debug!(target: "cupel_core::request_size", wire_request_bytes = bytes.len(), "Responses request size");
+    }
     let response = send_request(req.json(&body), options).await?;
 
     process_response_stream(response, model, options, sink).await

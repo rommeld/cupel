@@ -1,7 +1,10 @@
 //! Build once, validate, and dispatch that same provider context.
 
 use cupel_core::options_util;
-use cupel_core::types::{Context, Message, Tool};
+use cupel_core::types::{
+    Context, Message, Model, TextContent, Tool, ToolResultContent, UserContent, UserContentBody,
+    UserMessage,
+};
 
 use crate::compaction;
 use crate::refold;
@@ -85,6 +88,40 @@ pub(crate) fn estimate(context: &Context) -> u64 {
         .saturating_add(frames.saturating_mul(4))
 }
 
+pub(crate) fn measure_and_append_tail(
+    request: &mut Context,
+    hooks: &dyn AgentHooks,
+    model: &Model,
+) -> (u64, u64) {
+    let before = estimate(request);
+    let Some(text) = hooks.request_tail(model, before) else {
+        return (before, 0);
+    };
+    let block = TextContent::plain(text);
+    let last = request.messages.iter_mut().rfind(|message| {
+        !matches!(message, Message::Assistant(a) if matches!(a.stop_reason, cupel_core::types::StopReason::Error | cupel_core::types::StopReason::Aborted))
+    });
+    match last {
+        Some(Message::ToolResult(result)) => result.content.push(ToolResultContent::Text(block)),
+        Some(Message::User(user)) => {
+            if let UserContentBody::Text(text) = &mut user.content {
+                user.content = UserContentBody::Blocks(vec![UserContent::Text(
+                    TextContent::plain(std::mem::take(text)),
+                )]);
+            }
+            if let UserContentBody::Blocks(blocks) = &mut user.content {
+                blocks.push(UserContent::Text(block));
+            }
+        }
+        _ => request.messages.push(Message::User(UserMessage {
+            content: UserContentBody::Text(block.text),
+            timestamp: 0,
+        })),
+    }
+    let after = estimate(request);
+    (after, after.saturating_sub(before))
+}
+
 pub(crate) async fn render(
     context: &AgentContext,
     hooks: &dyn AgentHooks,
@@ -166,11 +203,16 @@ pub(crate) async fn render(
     }
     Context {
         system_prompt: if checkout.is_some() {
-            Some(format!(
-                "{}\n\n{}",
-                context.system_prompt,
+            let instructions = if context
+                .tools
+                .iter()
+                .any(|tool| tool.name() == refold::RESTORE_TOOL)
+            {
                 refold::INSTRUCTIONS
-            ))
+            } else {
+                refold::WITHOUT_RESTORE
+            };
+            Some(format!("{}\n\n{instructions}", context.system_prompt))
         } else {
             (!context.system_prompt.is_empty()).then(|| context.system_prompt.clone())
         },

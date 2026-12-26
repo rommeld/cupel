@@ -224,7 +224,7 @@ async fn run_loop(
                     budget: &budget,
                     checkout,
                 };
-                let (request, options, tokens) = match scope
+                let (request, options, tokens, tail_tokens) = match scope
                     .prepare_dispatch(
                         &mut context,
                         &mut closed_prefix,
@@ -241,7 +241,24 @@ async fn run_loop(
                     if turn.is_cancelled() {
                         return Err(InferenceError::Aborted);
                     }
-                    registry.stream(&config.model, request, options)
+                    let measured = hooks.request_metrics().then(|| {
+                        let prefix = serde_json::to_vec(&(&request.system_prompt, &request.tools));
+                        let full = serde_json::to_vec(&request);
+                        (
+                            prefix.map_or(0, |bytes| bytes.len()),
+                            full.map_or(0, |bytes| bytes.len()),
+                        )
+                    });
+                    let stream = registry.stream(&config.model, request, options)?;
+                    if let Some((fixed_prefix_bytes, request_bytes)) = measured {
+                        sink.emit(AgentEvent::RequestMetrics {
+                            context_tokens: tokens,
+                            fixed_prefix_bytes,
+                            request_bytes,
+                            tail_tokens,
+                        });
+                    }
+                    Ok(stream)
                 });
                 match started {
                     Err(error) => break Err(error),
@@ -291,6 +308,7 @@ async fn run_loop(
                 sink.emit(AgentEvent::SteeringInterrupted);
             }
             let reply = AgentMessage::Llm(Message::Assistant(message.clone()));
+            hooks.observe_final_message(&reply);
             record_message(&mut context, new_messages, sink, reply.clone());
             let failed = matches!(message.stop_reason, StopReason::Error | StopReason::Aborted);
             let batch = if failed {
@@ -470,8 +488,8 @@ impl RequestScope<'_> {
         retry_limit: Option<u64>,
         scheduled: bool,
         credentials: &tokio::sync::OnceCell<Option<String>>,
-    ) -> Result<(Context, StreamOptions, u64), InferenceError> {
-        let request = self
+    ) -> Result<(Context, StreamOptions, u64, u64), InferenceError> {
+        let (request, tokens, tail_tokens) = self
             .prepare(context, prefix, retry_limit, scheduled)
             .await?;
         if let Some(problem) = self.hooks.model_request_problem().await {
@@ -482,14 +500,13 @@ impl RequestScope<'_> {
             () = self.cancel.cancelled() => return Err(InferenceError::Aborted),
             key = credentials.get_or_init(|| self.hooks.api_key(self.config.model.provider.as_str())) => key.clone().or_else(|| self.config.api_key.clone()),
         };
-        let tokens = request::estimate(&request);
         let options = stream_options(
             self.config,
             api_key,
             self.cancel,
             self.budget.output_room(tokens),
         );
-        Ok((request, options, tokens))
+        Ok((request, options, tokens, tail_tokens))
     }
 
     async fn render_for_budget(
@@ -497,21 +514,23 @@ impl RequestScope<'_> {
         context: &AgentContext,
         prefix: Option<&refold::Prefix>,
         sufficient: impl FnOnce(u64) -> bool,
-    ) -> (Context, u64) {
-        let request =
+    ) -> (Context, u64, u64) {
+        let mut request =
             request::render(context, self.hooks, self.pending, self.extra, prefix, true).await;
-        let tokens = request::estimate(&request);
+        let (tokens, tail_tokens) =
+            request::measure_and_append_tail(&mut request, self.hooks, &self.config.model);
         if !sufficient(tokens) && prefix.is_some_and(|prefix| !prefix.turn_labels.is_empty()) {
             // T labels invite future folds but are not needed to interpret this
             // request. Keep the paired O labels and preview references intact.
-            let unlabelled =
+            let mut unlabelled =
                 request::render(context, self.hooks, self.pending, self.extra, prefix, false).await;
-            let unlabelled_tokens = request::estimate(&unlabelled);
+            let (unlabelled_tokens, tail) =
+                request::measure_and_append_tail(&mut unlabelled, self.hooks, &self.config.model);
             if unlabelled_tokens < tokens {
-                return (unlabelled, unlabelled_tokens);
+                return (unlabelled, unlabelled_tokens, tail);
             }
         }
-        (request, tokens)
+        (request, tokens, tail_tokens)
     }
 
     fn prefix(&self, context: &AgentContext) -> Option<refold::Prefix> {
@@ -525,7 +544,7 @@ impl RequestScope<'_> {
         prefix: &mut Option<refold::Prefix>,
         retry_limit: Option<u64>,
         scheduled: bool,
-    ) -> Result<Context, InferenceError> {
+    ) -> Result<(Context, u64, u64), InferenceError> {
         if self.cancel.is_cancelled() {
             return Err(InferenceError::Aborted);
         }
@@ -534,7 +553,7 @@ impl RequestScope<'_> {
         if scheduled {
             *prefix = self.prefix(context);
         }
-        let (mut request, mut tokens) = self
+        let (mut request, mut tokens, mut tail_tokens) = self
             .render_for_budget(context, prefix.as_ref(), acceptable)
             .await;
         let forced = !acceptable(tokens);
@@ -545,7 +564,7 @@ impl RequestScope<'_> {
         {
             if !scheduled {
                 *prefix = self.prefix(context);
-                (request, tokens) = self
+                (request, tokens, tail_tokens) = self
                     .render_for_budget(context, prefix.as_ref(), target)
                     .await;
             }
@@ -559,7 +578,7 @@ impl RequestScope<'_> {
                     ..context.clone()
                 };
                 let candidate_prefix = self.prefix(&candidate);
-                let (folded, folded_tokens) = self
+                let (folded, folded_tokens, folded_tail) = self
                     .render_for_budget(&candidate, candidate_prefix.as_ref(), target)
                     .await;
                 if folded_tokens < tokens {
@@ -567,11 +586,12 @@ impl RequestScope<'_> {
                     *prefix = candidate_prefix;
                     request = folded;
                     tokens = folded_tokens;
+                    tail_tokens = folded_tail;
                 }
             }
         }
         if target(tokens) || (!rebuilt && acceptable(tokens)) {
-            return Ok(request);
+            return Ok((request, tokens, tail_tokens));
         }
         let protected = self.protected_tokens(context, &request, tokens).await;
         if self.config.compaction.enabled
@@ -582,14 +602,13 @@ impl RequestScope<'_> {
             const MAX_CHECKPOINTS: usize = 4;
             for attempt in 1..=MAX_CHECKPOINTS {
                 let last = attempt == MAX_CHECKPOINTS;
-                let Some((compacted, succeeded)) = self
+                let Some((compacted, after, tail, succeeded)) = self
                     .checkpoint(context, prefix, tokens, retry_limit, last)
                     .await
                 else {
                     break;
                 };
-                tokens = request::estimate(&compacted);
-                request = compacted;
+                (request, tokens, tail_tokens) = (compacted, after, tail);
                 if acceptable(tokens) || !succeeded || self.cancel.is_cancelled() {
                     break;
                 }
@@ -599,7 +618,7 @@ impl RequestScope<'_> {
             return Err(InferenceError::Aborted);
         }
         if acceptable(tokens) {
-            Ok(request)
+            Ok((request, tokens, tail_tokens))
         } else if retry_limit.is_some() {
             Err(InferenceError::Config(format!(
                 "provider rejected the context and no smaller fitting request is available; {}",
@@ -656,7 +675,7 @@ impl RequestScope<'_> {
         before: u64,
         retry_limit: Option<u64>,
         last_attempt: bool,
-    ) -> Option<(Context, bool)> {
+    ) -> Option<(Context, u64, u64, bool)> {
         if let Some(checkout) = self.checkout {
             if refold::eligible(
                 &context.messages,
@@ -709,8 +728,21 @@ impl RequestScope<'_> {
             .await
             .map(|outcome| (outcome, None))
         };
+        let usage = match &outcome {
+            Ok((outcome, _)) => outcome.usage.as_ref(),
+            Err(error) => error.usage(),
+        };
+        let model = &self.config.model;
+        let usage_record = usage.map(|usage| AgentMessage::metadata(
+            compaction::USAGE_RECORD_KIND,
+            serde_json::json!({"provider": model.provider.as_str(), "model": model.id, "usage": usage}),
+            now_ms(),
+        ));
+        if let Some(record) = &usage_record {
+            self.hooks.observe_final_message(record);
+        }
         let candidate_prefix = self.prefix(&candidate);
-        let (request, after) = self
+        let (request, after, tail) = self
             .render_for_budget(&candidate, candidate_prefix.as_ref(), |tokens| {
                 self.budget.fits(tokens)
                     && tokens < before
@@ -722,19 +754,19 @@ impl RequestScope<'_> {
             && after < before
             && (self.checkout.is_none() || outcome.is_ok());
         let succeeded = outcome.is_ok();
-        let (error, summary, usage, record) = match outcome {
+        let usage = usage.cloned();
+        let (error, summary, record) = match outcome {
             Ok((outcome, record)) if reduced => {
                 let fits = self.budget.fits(after) && retry_limit.is_none_or(|limit| after < limit);
                 let error = (last_attempt && !fits).then(|| format!("partial reduction ({before} to {after} estimated tokens); the request still does not fit"));
-                (error, outcome.summary, outcome.usage, record)
+                (error, outcome.summary, record)
             }
-            Ok((outcome, _)) => (
+            Ok(_) => (
                 Some("checkpoint did not reduce the rendered request".into()),
                 None,
-                outcome.usage,
                 None,
             ),
-            Err(error) => (Some(error.to_string()), None, error.usage().cloned(), None),
+            Err(error) => (Some(error.to_string()), None, None),
         };
         if reduced {
             *context = candidate;
@@ -745,22 +777,16 @@ impl RequestScope<'_> {
             tokens_after: if reduced { after } else { before },
             error,
             summary,
-            usage: usage.clone(),
+            usage,
             messages: context.messages.clone(),
         });
         // All frontends persist MessageEnd. Record reported usage whether or
         // not coverage advanced, then record coverage only if installed.
-        let model = &self.config.model;
-        let usage_record = usage.map(|usage| AgentMessage::metadata(
-            compaction::USAGE_RECORD_KIND,
-            serde_json::json!({"provider": model.provider.as_str(), "model": model.id, "usage": usage}),
-            now_ms(),
-        ));
         for message in usage_record.into_iter().chain(record) {
             context.messages.push(message.clone());
             self.sink.emit(AgentEvent::MessageEnd { message });
         }
-        reduced.then_some((request, succeeded))
+        reduced.then_some((request, after, tail, succeeded))
     }
 }
 

@@ -8,7 +8,7 @@ use std::{
 
 use cupel_agent::AgentMessage;
 use cupel_agent::compaction::USAGE_RECORD_KIND;
-use cupel_core::types::{AssistantMessage, Message, Usage};
+use cupel_core::types::{AssistantMessage, Message, Model, Usage};
 use serde::Deserialize;
 
 use crate::session::{TRANSCRIPT_VERSION, TranscriptHeader};
@@ -118,6 +118,97 @@ impl UsageByModel {
                 sum
             })
     }
+}
+
+pub(crate) struct ResourceMeter {
+    state: std::sync::Mutex<(u64, UsageByModel)>,
+    catalog: Vec<ModelKey>,
+    started: std::time::Instant,
+}
+
+impl ResourceMeter {
+    pub(crate) fn new(models: &[Model]) -> Self {
+        Self {
+            state: std::sync::Mutex::default(),
+            catalog: models
+                .iter()
+                .filter(|m| has_listed_price(m))
+                .map(|m| ModelKey {
+                    provider: m.provider.as_str().into(),
+                    model: m.id.clone(),
+                })
+                .collect(),
+            started: std::time::Instant::now(),
+        }
+    }
+
+    pub(crate) fn resume(&mut self, path: Option<&Path>) {
+        *self.state.get_mut().expect("resource meter lock poisoned") = (0, UsageByModel::default());
+        if let Some((_, history)) = path.and_then(|path| crate::session::load_transcript(path).ok())
+        {
+            for message in &history {
+                self.record(message);
+            }
+        }
+    }
+
+    pub(crate) fn record(&self, message: &AgentMessage) {
+        let mut state = self.state.lock().expect("resource meter lock poisoned");
+        if let AgentMessage::Llm(Message::Assistant(reply)) = message {
+            state.0 += 1;
+            state.1.record(reply);
+        } else {
+            state.1.record_checkpoint(message);
+        }
+    }
+
+    pub(crate) fn reading(&self, model: &Model, tokens: u64) -> Option<String> {
+        let state = self.state.lock().expect("resource meter lock poisoned");
+        let (turn, usage) = &*state;
+        if *turn == 0 {
+            return None;
+        }
+        let totals = usage.totals();
+        let complete_price = usage.models.iter().all(|(key, totals)| {
+            totals.cost > 0.0
+                || self.catalog.contains(key)
+                || (key.provider == model.provider.as_str()
+                    && key.model == model.id
+                    && has_listed_price(model))
+        });
+        let price = if complete_price {
+            format!("est ${:.4}", totals.cost)
+        } else if totals.cost > 0.0 {
+            format!("est ${:.4} + unpriced", totals.cost)
+        } else {
+            "unpriced".into()
+        };
+        let window = if model.context_window == 0 {
+            "?".into()
+        } else {
+            model.context_window.to_string()
+        };
+        Some(format!(
+            "[Cupel resources] turn {turn} | ctx ~{tokens}/{window} before meter | cumulative in {} cached {} write {} out {} | {price} | {}s this launch",
+            totals.input,
+            totals.cache_read,
+            totals.cache_write,
+            totals.output,
+            self.started.elapsed().as_secs(),
+        ))
+    }
+}
+
+pub(crate) fn has_listed_price(model: &Model) -> bool {
+    let c = &model.cost;
+    [c.input, c.output, c.cached_read, c.cached_write]
+        .into_iter()
+        .any(|rate| rate > 0.0)
+        || c.tiers.iter().flatten().any(|tier| {
+            [tier.input, tier.output, tier.cached_read, tier.cached_write]
+                .into_iter()
+                .any(|rate| rate > 0.0)
+        })
 }
 
 /// Partial results are usable, but their warnings must remain visible.

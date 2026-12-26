@@ -4,6 +4,20 @@ mod tests {
     use std::process::{Command, Stdio};
 
     #[test]
+    fn bash_only_benchmark_refuses_an_unprotected_launch() {
+        let root = tempfile::tempdir().unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_cupel"))
+            .args(["--benchmark-bash-only", "--trajectory", "trial.json"])
+            .current_dir(root.path())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("requires protected mode"));
+        assert!(!root.path().join("trial.json").exists());
+    }
+
+    #[test]
     fn failed_plain_request_exits_nonzero_and_reports_on_stderr() {
         let root = std::env::temp_dir().join(format!(
             "cupel-plain-exit-{}-{}",

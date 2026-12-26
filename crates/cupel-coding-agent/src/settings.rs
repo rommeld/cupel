@@ -124,6 +124,11 @@ impl Settings {
         self.providers.get(provider).map(String::as_str)
     }
 
+    pub(crate) fn experiment(&self, name: &str) -> bool {
+        self.extra.get("experiments").and_then(|v| v.get(name))
+            == Some(&serde_json::Value::Bool(true))
+    }
+
     pub(crate) fn project_mcp_defaults(&self) -> Result<Option<BTreeSet<String>>, &'static str> {
         self.extra
             .get("mcp")

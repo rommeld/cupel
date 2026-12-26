@@ -25,6 +25,7 @@ pub const RESTORE_TOOL: &str = "restore_history";
 pub const SEARCH_IDENTITY: &str = "refoldSearch";
 
 pub(crate) const INSTRUCTIONS: &str = "Cupel may show archived turns (T IDs) and exact preview references (O IDs). Use restore_history to retrieve recorded content, never to refresh an edit revision. Optionally suggest folding completed turns by placing `[[refold T<id> T<id> | one-line progress note]]` on its own line of assistant text. Use only displayed T IDs. Cupel decides what can be folded.";
+pub(crate) const WITHOUT_RESTORE: &str = "Cupel may show archived turns (T IDs) and exact preview references (O IDs). This tool set cannot retrieve archived content. Optionally suggest folding completed turns by placing `[[refold T<id> T<id> | one-line progress note]]` on its own line of assistant text. Use only displayed T IDs. Cupel decides what can be folded.";
 
 fn record_id(prefix: char, record: &impl serde::Serialize) -> Option<String> {
     let bytes = serde_json::to_vec(record).ok()?;

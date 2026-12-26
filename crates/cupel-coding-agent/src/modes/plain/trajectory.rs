@@ -14,6 +14,15 @@ pub(super) struct Trajectory {
     session_id: String,
     agent: Value,
     steps: Vec<Step>,
+    extra: BenchmarkMetrics,
+}
+
+#[derive(Default, Serialize)]
+struct BenchmarkMetrics {
+    requests: Vec<Value>,
+    checkpoints: Vec<Option<Usage>>,
+    failed_checkpoints: usize,
+    retries: usize,
 }
 
 #[derive(Serialize)]
@@ -56,11 +65,25 @@ impl Trajectory {
             session_id: session_id.into(),
             agent: json!({"name": "cupel", "version": env!("CARGO_PKG_VERSION"), "model_name": model}),
             steps: Vec::new(),
+            extra: BenchmarkMetrics::default(),
         }
     }
 
     pub(super) fn record(&mut self, event: &AgentEvent) {
         match event {
+            AgentEvent::RequestMetrics {
+                context_tokens,
+                fixed_prefix_bytes,
+                request_bytes,
+                tail_tokens,
+            } => {
+                self.extra.requests.push(json!({"context_tokens": context_tokens, "fixed_prefix_bytes": fixed_prefix_bytes, "request_bytes": request_bytes, "tail_tokens": tail_tokens}));
+            }
+            AgentEvent::CompactionEnd { error, usage, .. } => {
+                self.extra.failed_checkpoints += usize::from(error.is_some());
+                self.extra.checkpoints.push(usage.clone());
+            }
+            AgentEvent::AutoRetry { .. } => self.extra.retries += 1,
             AgentEvent::MessageEnd {
                 message: AgentMessage::Llm(message),
             } => self.record_message(message),
@@ -141,13 +164,16 @@ impl Trajectory {
                     }
                     StopReason::Stop | StopReason::ToolUse => None,
                 };
+                let mut extra = extra.unwrap_or_else(|| json!({}));
+                extra["reported_usage"] = json!(assistant.usage);
+                extra["response_model"] = json!(assistant.response_model);
                 (
                     "agent",
                     text,
                     assistant.timestamp,
                     calls,
                     token_metrics(&assistant.usage),
-                    extra,
+                    Some(extra),
                 )
             }
             Message::ToolResult(_) => return,

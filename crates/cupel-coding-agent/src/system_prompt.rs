@@ -7,6 +7,15 @@ use crate::skills::Skill;
 
 #[must_use]
 pub fn build_system_prompt(cwd: &Path, tools: &[&str], context_files: &[ContextFile]) -> String {
+    build(cwd, tools, context_files, false)
+}
+
+pub(crate) fn build(
+    cwd: &Path,
+    tools: &[&str],
+    context_files: &[ContextFile],
+    descriptive: bool,
+) -> String {
     let tools_list = if tools.is_empty() {
         "(none)".to_string()
     } else {
@@ -17,6 +26,19 @@ pub fn build_system_prompt(cwd: &Path, tools: &[&str], context_files: &[ContextF
             .join("\n")
     };
 
+    let mut prompt =
+        format!("You are a coding assistant in cupel.\n\nAvailable tools:\n{tools_list}");
+    if descriptive {
+        prompt.push_str("\n\nTool schemas describe their inputs and behavior. Tool availability and execution are subject to runtime permissions.");
+    } else {
+        prompt.push_str("\n\nGuidelines:\n");
+        prompt.push_str(&workflow_guidelines(tools));
+    }
+    append_environment(&mut prompt, cwd, context_files);
+    prompt
+}
+
+fn workflow_guidelines(tools: &[&str]) -> String {
     let mut guidelines = vec![
         "For review or advice, inspect and explain without editing. For implementation, make \
         the smallest change that meets the goal.",
@@ -69,25 +91,17 @@ pub fn build_system_prompt(cwd: &Path, tools: &[&str], context_files: &[ContextF
         "Lead with the result. Cite relevant paths, explain non-obvious decisions, and \
         distinguish what you observed from what remains unverified.",
     );
-    let guidelines = guidelines
+    guidelines
         .iter()
         .map(|g| format!("- {g}"))
         .collect::<Vec<_>>()
-        .join("\n");
+        .join("\n")
+}
 
+fn append_environment(prompt: &mut String, cwd: &Path, context_files: &[ContextFile]) {
     // Forward slashes even on Windows, models handle them more reliably.
     let prompt_cwd = cwd.display().to_string().replace('\\', "/");
     let date = current_date();
-
-    let mut prompt = format!(
-        "You are a coding assistant in cupel.
-
-Available tools:
-{tools_list}
-
-Guidelines:
-{guidelines}"
-    );
 
     if !context_files.is_empty() {
         prompt.push_str(
@@ -108,7 +122,6 @@ Guidelines:
     prompt.push_str(&format!(
         "\n\nCurrent date: {date}\nCurrent working directory: {prompt_cwd}"
     ));
-    prompt
 }
 
 /// Append only skill metadata. Each origin has its own on-demand reader.
