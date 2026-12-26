@@ -43,6 +43,23 @@ class BenchmarkTest(unittest.TestCase):
         self.assertIsNone(comparison["savings_ci"])
         self.assertEqual(comparison["success_difference_ci"], [0, 0])
 
+    def test_codex_uses_reported_tokens_without_billed_spend(self):
+        schedule = bench.plan("a" * 40, "b" * 64, "codex")
+        trial = next(row for row in schedule["trials"] if row["task"] == "known-file")
+        trace = trajectory_for(trial, {"source": "agent", "message": "ANSWER: easton-24", "extra": {
+            "reported_usage": {"totalTokens": 150, "cost": {"total": 0.01}},
+        }})
+        trace["extra"].update(requests=[dict(context_tokens=1, fixed_prefix_bytes=1, request_bytes=1, tail_tokens=0)])
+        row = lambda: bench.summarize_trial(schedule, trial, {"exit_code": 0}, trace, None)
+        self.assertIn("direct_codex_responses", row()["provenance_error"])
+        trace["extra"]["configuration"]["direct_codex_responses"] = True
+        good = row()
+        self.assertTrue(good["verified"])
+        self.assertIsNone(good["spend_usd"])
+        self.assertEqual(bench.ratio([good, dict(good, verified=False)], schedule["decision_metric"]), 300)
+        trace["extra"]["requests"] *= 2
+        self.assertIsNone(row()["reported_tokens"])
+
     def test_long_command_requires_the_fixture_and_a_successful_completion(self):
         schedule = bench.plan("a" * 40, "b" * 64)
         trial = next(row for row in schedule["trials"]

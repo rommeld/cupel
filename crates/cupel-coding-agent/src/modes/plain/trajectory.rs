@@ -38,6 +38,8 @@ struct Configuration {
     fresh: bool,
     direct_openai_responses: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    direct_codex_responses: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     wire_model_matches_catalog: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     benchmark_environment: Option<BenchmarkEnvironment>,
@@ -73,6 +75,9 @@ impl Configuration {
         let direct_openai_responses = model.provider.as_str() == "openai"
             && model.api.as_str() == "openai-responses"
             && model.base_url.trim_end_matches('/') == "https://api.openai.com/v1";
+        let direct_codex_responses = model.provider.as_str() == "openai-codex"
+            && model.api.as_str() == "openai-codex-responses"
+            && model.base_url.trim_end_matches('/') == "https://chatgpt.com/backend-api";
         let bash_foreground_only = tools.iter().any(|(name, _, schema)| {
             name == "bash"
                 && schema["properties"].get("background").is_none()
@@ -85,8 +90,11 @@ impl Configuration {
                 .with_messages(<[AgentMessage]>::is_empty)
                 .unwrap_or(false),
             direct_openai_responses,
+            direct_codex_responses: benchmark_environment
+                .as_ref()
+                .map(|_| direct_codex_responses),
             wire_model_matches_catalog: benchmark_environment.as_ref().map(|_| {
-                direct_openai_responses
+                (direct_openai_responses || direct_codex_responses)
                     && cupel_core::providers::openai_responses::wire_model_matches_catalog(model)
             }),
             benchmark_environment,
@@ -256,7 +264,7 @@ impl Trajectory {
         let configuration = Configuration::capture(agent, &model, meta, recorder, path, benchmark);
         if configuration.wire_model_matches_catalog == Some(false) {
             return Err(
-                "benchmark requires direct OpenAI Responses with the catalog model on the wire"
+                "benchmark requires a direct Responses endpoint with the planned model on the wire"
                     .into(),
             );
         }

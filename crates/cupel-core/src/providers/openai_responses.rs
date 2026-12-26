@@ -793,7 +793,12 @@ pub(crate) fn openai_compat(model: &Model) -> OpenAiCompat {
 
 #[must_use]
 pub fn wire_model_matches_catalog(model: &Model) -> bool {
-    parse_compat::<OpenAiCompat>(model).0.wire_model(model) == model.id
+    let expected = if model.api.as_str() == Api::OPENAI_CODEX_RESPONSES {
+        model.id.strip_prefix("codex/").unwrap_or(&model.id)
+    } else {
+        &model.id
+    };
+    parse_compat::<OpenAiCompat>(model).0.wire_model(model) == expected
 }
 
 /// Problems in the knobs this dialect reads, the Codex provider shares them.

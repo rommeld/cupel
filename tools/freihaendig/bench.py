@@ -26,11 +26,12 @@ REPETITIONS = 4
 SEED = 177180
 
 
-def plan(revision, environment):
+def plan(revision, environment, provider="openai"):
     if not re.fullmatch(r"[0-9a-f]{40}", revision) or not re.fullmatch(r"[0-9a-f]{64}", environment):
         raise ValueError("pin a full commit SHA and SHA-256 environment manifest")
     rng = random.Random(SEED)
-    pairs = list(itertools.product(MODELS, TASKS, range(REPETITIONS)))
+    models = tuple(f"codex/{model}" for model in MODELS) if provider == "codex" else MODELS
+    pairs = list(itertools.product(models, TASKS, range(REPETITIONS)))
     rng.shuffle(pairs)
     trials = []
     for pair, (model, task, repetition) in enumerate(pairs):
@@ -39,9 +40,11 @@ def plan(revision, environment):
         for variant, meter in order:
             trials.append(dict(id=f"trial-{len(trials):03}", pair=pair, repetition=repetition,
                                model=model, task=task, length=TASKS[task][0], variant=variant, meter=meter))
-    return dict(revision=revision, environment_sha256=environment, fixture_sha256=sha256(
+    return dict(revision=revision, environment_sha256=environment, provider=provider, fixture_sha256=sha256(
         Path(__file__).read_bytes()).hexdigest(), thinking=THINKING, timeout_seconds=240,
-        spend_limit_usd=60, repetitions=REPETITIONS, seed=SEED, trials=trials)
+        spend_limit_usd=None if provider == "codex" else 60,
+        decision_metric="reported_tokens" if provider == "codex" else "spend_usd",
+        repetitions=REPETITIONS, seed=SEED, trials=trials)
 
 
 def fixture(root):
@@ -103,9 +106,10 @@ def provenance_error(schedule, trial, trajectory):
     if environment.get("revision") != schedule["revision"] or environment.get("sha256") != schedule["environment_sha256"]:
         return "protected benchmark environment differs from plan"
     bash_only = trial["variant"] == "bash"
+    route = "direct_codex_responses" if schedule["provider"] == "codex" else "direct_openai_responses"
     for field, expected in (
             ("trial_id", trial["id"]), ("protected", True), ("fresh", True),
-            ("direct_openai_responses", True), ("wire_model_matches_catalog", True), ("thinking", schedule["thinking"]),
+            (route, True), ("wire_model_matches_catalog", True), ("thinking", schedule["thinking"]),
             ("descriptive_prompt", trial["variant"] != "stock"), ("resource_meter", trial["meter"]),
             ("bash_foreground_only", bash_only)):
         actual = config.get(field)
@@ -212,6 +216,8 @@ def summarize_trial(schedule, trial, outcome, trajectory, artifact):
     if verified and trial["task"] == "long-command":
         verified = inventory_completed(steps)
     requests = extra.get("requests", [])
+    expected_usage = len(requests) + len(extra.get("checkpoints", []))
+    reported_tokens = sum(row["totalTokens"] for row in observed_usage) if expected_usage and len(observed_usage) == expected_usage else None
     wire = outcome.get("wire_request_bytes", [])
     if any(type(size) is not int or size <= 0 for size in wire):
         raise ValueError("wire_request_bytes must be an array of positive byte counts")
@@ -219,6 +225,7 @@ def summarize_trial(schedule, trial, outcome, trajectory, artifact):
                 verifier_failed=finished and not verified, failed_tools=failed_tools,
                 polls=polls, tools=dict(tool_counts), turns=len(steps), elapsed_seconds=elapsed,
                 spend_usd=spend, estimated_usd=sum(row["cost"]["total"] for row in observed_usage) if observed_usage else None,
+                reported_tokens=reported_tokens,
                 wire_request_bytes=sum(wire) if wire else None,
                 retries=extra.get("retries"), failed_checkpoints=extra.get("failed_checkpoints"),
                 reasoning=sum(reported_reasoning) if reported_reasoning else None,
@@ -228,23 +235,23 @@ def summarize_trial(schedule, trial, outcome, trajectory, artifact):
                 meter_tokens=sum(row["tail_tokens"] for row in requests) if requests else None, **tokens)
 
 
-def ratio(rows):
+def ratio(rows, metric="spend_usd"):
     wins = sum(row["verified"] for row in rows)
-    if not wins or any(row["spend_usd"] is None for row in rows):
+    if not wins or any(row[metric] is None for row in rows):
         return None
-    return sum(row["spend_usd"] for row in rows) / wins
+    return sum(row[metric] for row in rows) / wins
 
 
 def interval(values):
     return [values[int((len(values) - 1) * q)] for q in (0.025, 0.975)] if values else None
 
 
-def compare(pairs, control, candidate):
+def compare(pairs, control, candidate, metric="spend_usd"):
     usable = [(pair[control], pair[candidate]) for pair in pairs]
     invalid = [(a, b) for a, b in usable if a.get("provenance_error") or b.get("provenance_error")]
     unavailable = [(a, b) for a, b in usable if a["unavailable"] or b["unavailable"]]
     eligible = [(a, b) for a, b in usable if not any(row["unavailable"] or row.get("provenance_error") for row in (a, b))]
-    report = dict(pairs=len(eligible), invalid_pairs=len(invalid), unavailable_pairs=len(unavailable))
+    report = dict(pairs=len(eligible), invalid_pairs=len(invalid), unavailable_pairs=len(unavailable), metric=metric)
     if not eligible or invalid or any(not row["attempted"] for pair in eligible for row in pair):
         return dict(report, complete=False, cost_complete=False, savings_ci=None)
     stock, treatment = zip(*eligible)
@@ -252,17 +259,17 @@ def compare(pairs, control, candidate):
     rng = random.Random(SEED)
     sampled = [rng.choices(range(len(eligible)), k=len(eligible)) for _ in range(2000)]
     deltas = sorted(sum(changes[i] for i in sample) / len(sample) for sample in sampled)
-    missing_spend = sum(row["spend_usd"] is None for pair in eligible for row in pair)
-    stock_cost, treatment_cost = ratio(stock), ratio(treatment)
-    cost_complete = missing_spend == 0 and stock_cost is not None and stock_cost > 0 and treatment_cost is not None
+    missing = sum(row[metric] is None for pair in eligible for row in pair)
+    stock_cost, treatment_cost = ratio(stock, metric), ratio(treatment, metric)
+    cost_complete = missing == 0 and stock_cost is not None and stock_cost > 0 and treatment_cost is not None
     savings = []
     if cost_complete:
         for sample in sampled:
-            left, right = (ratio([group[i] for i in sample]) for group in (stock, treatment))
+            left, right = (ratio([group[i] for i in sample], metric) for group in (stock, treatment))
             if left is not None and left > 0 and right is not None:
                 savings.append(1 - right / left)
-    report.update(complete=cost_complete, cost_complete=cost_complete, missing_spend=missing_spend,
-                  control_cost_per_success=stock_cost, candidate_cost_per_success=treatment_cost,
+    report.update(complete=cost_complete, cost_complete=cost_complete, missing_measurement=missing,
+                  control_per_success=stock_cost, candidate_per_success=treatment_cost,
                   control_successes=sum(row["verified"] for row in stock), candidate_successes=sum(row["verified"] for row in treatment),
                   success_difference=sum(changes) / len(eligible), success_difference_ci=interval(deltas),
                   savings_ci=interval(sorted(savings)), undefined_cost_samples=len(sampled) - len(savings) if cost_complete else None)
@@ -270,6 +277,7 @@ def compare(pairs, control, candidate):
 
 
 def score(schedule, folder):
+    metric = schedule["decision_metric"]
     rows = []
     groups = defaultdict(lambda: defaultdict(dict))
     sessions = Counter()
@@ -304,35 +312,37 @@ def score(schedule, folder):
         controls = [(('stock', False), variant) for variant in VARIANTS if variant != ('stock', False)]
         controls.extend(((variant, False), (variant, True)) for variant in ("descriptive", "bash"))
         for control, candidate in controls:
-            comparison = compare(pairs.values(), control, candidate)
+            comparison = compare(pairs.values(), control, candidate, metric)
             lines.append(dict(group=group, control=control, candidate=candidate, **comparison))
             if group == "all" and control == ('stock', False) and comparison.get("complete"):
                 savings = comparison["savings_ci"]
-                cost = comparison["candidate_cost_per_success"]
+                cost = comparison["candidate_per_success"]
                 if (comparison["unavailable_pairs"] == comparison["undefined_cost_samples"] == 0
                         and savings and savings[0] >= 0.10 and comparison["success_difference_ci"][0] >= -0.05
                         and cost is not None and cost < best_cost):
                     best_cost, baseline = cost, candidate
-    complete = all(row["attempted"] and not row["provenance_error"] and (row["unavailable"] or row["spend_usd"] is not None) for row in rows)
-    stock_cost = ratio([row for row in rows if row["variant"] == "stock" and not row["meter"] and not row["unavailable"]])
+    complete = all(row["attempted"] and not row["provenance_error"] and (row["unavailable"] or row[metric] is not None) for row in rows)
+    stock_cost = ratio([row for row in rows if row["variant"] == "stock" and not row["meter"] and not row["unavailable"]], metric)
     if complete and stock_cost is not None:
         selected = baseline or ("stock", False)
         reason = "Met both paired decision thresholds." if baseline else "No variant met both paired decision thresholds."
     else:
-        selected, reason = None, "Missing attempts, valid provenance, billed spend, or verified stock successes."
-    return dict(rows=rows, comparisons=lines, baseline=selected, baseline_reason=reason)
+        selected, reason = None, f"Missing attempts, valid provenance, {metric}, or verified stock successes."
+    return dict(rows=rows, comparisons=lines, decision_metric=metric, baseline=selected, baseline_reason=reason)
 
 
 def main():
     parser = argparse.ArgumentParser(
         description="Prepare and score Freihaendig trials. This script makes no model calls.",
         epilog="Live trials require a disposable Linux x86_64 VM with Cupel's protected "
-               "installation and a provider project with an enforced $60 cap. Run rows in plan "
+               "installation. Use a project with an enforced $60 cap for API trials. "
+               "For Codex, use the subscription and stop on quota exhaustion. Run rows in plan "
                "order with a clean workspace each time. Publish scores, not raw trajectories.",
     )
     sub = parser.add_subparsers(dest="action", required=True)
     setup = sub.add_parser("plan", help="freeze the paired trial order before inference")
     setup.add_argument("revision")
+    setup.add_argument("--provider", choices=("openai", "codex"), default="openai")
     setup.add_argument("environment_sha256", help="SHA-256 of /usr/lib/cupel-protected/benchmark-environment.json")
     make = sub.add_parser("fixture", help="create a clean task workspace")
     make.add_argument("directory", type=Path)
@@ -357,10 +367,10 @@ def main():
     elif args.action == "prompt":
         print(task_prompt(args.task))
     elif args.action == "plan":
-        print(json.dumps(plan(args.revision, args.environment_sha256), indent=2))
+        print(json.dumps(plan(args.revision, args.environment_sha256, args.provider), indent=2))
     else:
         manifest = json.loads(args.plan.read_text())
-        if manifest != plan(manifest["revision"], manifest["environment_sha256"]):
+        if manifest != plan(manifest["revision"], manifest["environment_sha256"], manifest["provider"]):
             parser.error("plan does not match the frozen fixture and trial matrix")
         print(json.dumps(score(manifest, args.directory), indent=2))
 
