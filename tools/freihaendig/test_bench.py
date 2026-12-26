@@ -89,6 +89,25 @@ class BenchmarkTest(unittest.TestCase):
         self.assertEqual(scored["script_failure_kinds"], {"syntax": 1})
         self.assertEqual(scored["failure_categories"], {"stale_edit": 1})
 
+    def test_scoring_counts_failed_managed_commands_once_per_job(self):
+        schedule = bench.plan("a" * 40, "b" * 64, phase=2)
+        trial = next(row for row in schedule["trials"] if row["variant"] == "code" and row["task"] == "known-file")
+        call = tool_step("code", {"code": "None"}, "false")
+        evidence = call["observation"]["results"][0]["extra"]
+        failed_job = dict(id="J1", state="exited", exit=dict(exitCode=7))
+        evidence["host_operations"] = [
+            dict(tool="bash", status="started", job=dict(id="J1")),
+            dict(tool="jobs", action="wait", status="completed", job=failed_job),
+            dict(tool="jobs", action="status", status="completed", job=failed_job),
+            dict(tool="jobs", action="wait", status="completed", job=dict(id="J2", state="timedOut")),
+        ]
+        trace = trajectory_for(trial, call, {"source": "agent", "message": "ANSWER: easton-24"})
+        row = bench.summarize_trial(schedule, trial, {"exit_code": 0}, trace, None)
+        self.assertTrue(row["verified"])
+        self.assertEqual(row["host_failures"], 2)
+        self.assertEqual(row["job_failures"], 2)
+        self.assertEqual(row["command_outcomes"], {"exit 7": 1, "timeout": 1})
+
     def test_comparison_does_not_resample_around_missing_spend(self):
         def row(spend):
             return dict(attempted=True, unavailable=False, verified=True, spend_usd=spend)

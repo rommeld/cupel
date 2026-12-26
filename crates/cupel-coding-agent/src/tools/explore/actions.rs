@@ -170,30 +170,80 @@ impl Actions {
             .join("\n");
         let mut source = sources.lock().await;
         let op = &mut source.operations[index];
-        op["status"] = json!(if ok { "completed" } else { "failed" });
+        let mut details = result.details;
+        let command = matches!(name, "bash" | "jobs");
+        let mut command_ok = None;
+        let mut started = false;
+        if command {
+            let details = details.get_or_insert_with(|| json!({}));
+            let state = details["state"].as_str();
+            let has_job = details["id"].is_string();
+            started = ok
+                && name == "bash"
+                && has_job
+                && matches!(state, None | Some("running" | "stopping"));
+            command_ok = match state {
+                Some("exited") => Some(details["exit"]["exitCode"].as_i64() == Some(0)),
+                Some("timedOut" | "stopped" | "failed") => Some(false),
+                _ if name == "bash" && !started && !has_job => Some(ok),
+                _ => None,
+            };
+            if has_job {
+                op["job"] = json!({"id":details["id"],"state":details["state"],"exit":details["exit"],"complete_capture":details["captureIncomplete"] == false});
+            }
+            if name == "bash" && !has_job {
+                op["exitCode"] = if ok {
+                    json!(0)
+                } else {
+                    details["exitCode"].clone()
+                };
+            }
+            op["timedOut"] = json!(state == Some("timedOut") || details["timedOut"] == true);
+            op["commandOk"] = json!(command_ok);
+        }
+        op["status"] = json!(if !ok {
+            "failed"
+        } else if started {
+            "started"
+        } else {
+            "completed"
+        });
         if !ok || name == "apply_patch" {
             op["outcome"] = json!(bounded(&text, 512));
         }
         op["categories"] = json!(crate::modes::tool_failure_categories(name, ok, &text));
-        if let Some(details) = &result.details {
-            if matches!(name, "bash" | "jobs") {
-                op["job"] = json!({"id":details["id"],"state":details["state"],"exit":details["exit"],"complete_capture": details["captureIncomplete"] == false});
-            } else if name == "apply_patch"
-                && let Some(diff) = details["diff"].as_str()
-            {
-                op["diff"] = json!(bounded(diff, 2048));
-            }
+        if name == "apply_patch"
+            && let Some(diff) = details
+                .as_ref()
+                .and_then(|details| details["diff"].as_str())
+        {
+            op["diff"] = json!(bounded(diff, 2048));
         }
         if name == "read_skill" && ok {
             op["skill"] = json!(text);
         }
-        if name == "bash" && ok && op["job"]["id"].is_null() {
-            op["exitCode"] = json!(0);
-        }
-        if matches!(name, "bash" | "jobs") && ok {
+        if command && ok {
             op["output"] = json!(bounded(&text, 512));
         }
-        Ok(json!({"ok":ok,"text":bounded(&text, 48 * 1024),"details":result.details}))
+        const TEXT_BYTES: usize = 48 * 1024;
+        let selected = if command {
+            let clipped = text.len() > TEXT_BYTES;
+            let details = details.get_or_insert_with(|| json!({}));
+            details["truncated"] = json!(clipped || details["truncated"] == true);
+            op["truncated"] = details["truncated"].clone();
+            if clipped {
+                let keep = TEXT_BYTES - "[truncated]\n".len();
+                format!(
+                    "[truncated]\n{}",
+                    &text[text.ceil_char_boundary(text.len() - keep)..]
+                )
+            } else {
+                text
+            }
+        } else {
+            bounded(&text, TEXT_BYTES)
+        };
+        Ok(json!({"ok":ok,"commandOk":command_ok,"text":selected,"details":details}))
     }
 }
 

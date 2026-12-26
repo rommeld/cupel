@@ -88,7 +88,27 @@ pub fn code_audit(details: Option<&serde_json::Value>) -> String {
         let name = operation["tool"].as_str().unwrap_or("operation");
         let description = operation["description"].as_str().unwrap_or(name);
         let status = operation["status"].as_str().unwrap_or("unconfirmed");
-        let _ = writeln!(audit, "{description}: {status}");
+        let _ = write!(audit, "{description}: ");
+        let job = &operation["job"];
+        if let Some(id) = job["id"].as_str() {
+            let _ = write!(audit, "job {id} ");
+        }
+        if operation["timedOut"] == true || job["state"] == "timedOut" {
+            let _ = write!(audit, "timed out");
+        } else if let Some(exit) = operation["exitCode"]
+            .as_i64()
+            .or_else(|| job["exit"]["exitCode"].as_i64())
+        {
+            let _ = write!(audit, "exit {exit}");
+        } else if let Some(signal) = job["exit"]["signal"].as_i64() {
+            let _ = write!(audit, "signal {signal}");
+        } else {
+            let _ = write!(audit, "{}", job["state"].as_str().unwrap_or(status));
+        }
+        if operation["truncated"] == true {
+            let _ = write!(audit, " (output truncated)");
+        }
+        audit.push('\n');
         if let Some(outcome) = operation["outcome"].as_str() {
             let _ = writeln!(audit, "{outcome}");
         }

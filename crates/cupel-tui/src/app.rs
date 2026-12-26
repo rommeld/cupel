@@ -494,7 +494,10 @@ impl App {
         }
     }
 
-    fn refresh_mcp_skill_prompt(&self) {
+    pub(crate) fn refresh_mcp_skill_prompt(&self) {
+        if self.freihaendig() {
+            return;
+        }
         if !self
             .meta
             .skills
@@ -573,12 +576,9 @@ impl App {
         self.refresh_loaded_resources();
     }
 
-    fn freihaendig(&self) -> bool {
+    pub(crate) fn freihaendig(&self) -> bool {
         self.agent.tools().iter().any(|tool| tool.name() == "code")
-            || self
-                .meta
-                .base_system_prompt
-                .starts_with("You are a coding assistant in cupel.\n\nAvailable tools:\n- code\n")
+            || system_prompt::is_freihaendig(&self.meta.base_system_prompt)
     }
 
     pub(crate) async fn apply_pending_plugin(&mut self) {

@@ -109,6 +109,36 @@ impl InstructionCache {
         }))
     }
 
+    pub async fn read_registered_skill(
+        &mut self,
+        requested: &Path,
+        source: &Path,
+    ) -> io::Result<InstructionRead> {
+        let registered = self
+            .skills
+            .get(source)
+            .and_then(Skill::local_path)
+            .is_some_and(|path| Path::new(path) == requested);
+        if !registered || !self.roots.iter().any(|root| source.starts_with(root)) {
+            return Err(io::Error::other("not a registered skill snapshot"));
+        }
+        if !self.files.contains_key(source) {
+            let path = source.to_owned();
+            let content = tokio::task::spawn_blocking(move || read_pinned_skill(&path)).await??;
+            let warnings = self.load_guides(requested, &content).await;
+            let content: Arc<str> = content.into();
+            self.files.insert(source.to_owned(), Arc::clone(&content));
+            return Ok(InstructionRead {
+                content,
+                warnings,
+                skill_name: self.skills.get(source).map(|skill| skill.name.clone()),
+            });
+        }
+        self.read(source)
+            .await?
+            .ok_or_else(|| io::Error::other("registered skill snapshot unavailable"))
+    }
+
     async fn load_guides(&mut self, declaring_path: &Path, content: &str) -> Vec<String> {
         let paths: Vec<_> = Parser::new_ext(content, Options::ENABLE_YAML_STYLE_METADATA_BLOCKS)
             .filter_map(|event| match event {
@@ -161,6 +191,61 @@ impl InstructionCache {
         self.aliases.insert(alias, path);
         Ok(())
     }
+}
+
+fn read_pinned_skill(path: &Path) -> io::Result<String> {
+    use std::io::Read as _;
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags, open, openat};
+        let parent = path
+            .parent()
+            .ok_or_else(|| io::Error::other("skill has no directory"))?;
+        let mut dir = open(
+            "/",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        for component in parent.components() {
+            match component {
+                path::Component::RootDir => (),
+                path::Component::Normal(name) => {
+                    dir = openat(
+                        &dir,
+                        name,
+                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    )?;
+                }
+                _ => return Err(io::Error::other("invalid registered skill path")),
+            }
+        }
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::other("skill has no name"))?;
+        fs::File::from(openat(
+            &dir,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?)
+    };
+    #[cfg(not(unix))]
+    let file = {
+        if fs::canonicalize(path)? != path || !fs::metadata(path)?.is_file() {
+            return Err(io::Error::other("registered skill path changed"));
+        }
+        fs::File::open(path)?
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("not a regular skill file"));
+    }
+    let mut text = String::new();
+    file.take(MAX_GUIDE_BYTES + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_GUIDE_BYTES {
+        return Err(io::Error::other("skill snapshot exceeds 1 MiB"));
+    }
+    Ok(text)
 }
 
 fn guide_path(declaring_path: &Path, destination: &str) -> Option<PathBuf> {

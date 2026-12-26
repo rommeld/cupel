@@ -225,6 +225,11 @@ def check_code_audit(binary, worker):
     calls = [stream("", [("code_syntax", "code", {"code": "x = ("})]),
              stream("", [("code_audit", "code", {"code": script})]),
              stream("", [("code_count", "code", {"code": "jobs({'action':'status','id':'missing'})\nbash({'command':\"printf 'running 0 tests\\\\n'\"})['ok']"})]),
+             stream("", [("code_job", "code", {"code": "j = bash({'command':'exit 7','background':True})\nr = jobs({'action':'wait','id':j['details']['id']})\nr['commandOk']"})]),
+             stream("", [("code_tail", "code", {"code": "r = bash({'command':\"printf '%050000d' 0; printf '\\\\nFAILED last_case\\\\n'; exit 7\"})\n['FAILED last_case' in r['text'],r['details']['truncated'],r['details']['exitCode']]"})]),
+             stream("", [("code_skill", "code", {"code": "read({'path':skills({'query':'local-fixture'})[0]['path']})['text']"})]),
+             stream("", [("code_scope", "code", {"code": "read({'path':'../home/not-a-skill.txt'})"})]),
+             stream("", [("code_timeout", "code", {"code": "j = bash({'command':'sleep 10','timeout':0.1,'background':True})\nr = jobs({'action':'wait','id':j['details']['id']})\n[r['commandOk'],r['details']['state']]"})]),
              stream("Finished.")]
     with TemporaryDirectory() as directory, endpoint(calls) as (port, _, requests):
         root = Path(directory)
@@ -234,6 +239,12 @@ def check_code_audit(binary, worker):
         shutil.copy2(worker, root / f"cupel-monty-{version}")
         home = root / "home"
         home.mkdir()
+        project = root / "project"
+        project.mkdir()
+        skill = home / "skills" / "local-fixture" / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text("---\nname: local-fixture\ndescription: Local fixture\n---\nregistered-snapshot-marker\n")
+        (home / "not-a-skill.txt").write_text("unregistered-file-marker\n")
         (home / "settings.json").write_text(json.dumps({"providers": {"fixture": TOKEN}}))
         (home / "models.json").write_text(json.dumps([{
             "id": "trajectory-fixture", "name": "Trajectory fixture", "provider": "fixture",
@@ -241,14 +252,14 @@ def check_code_audit(binary, worker):
             "input": ["text"], "reasoning": False, "contextWindow": 32768, "maxTokens": 4096,
             "cost": {"input": 0, "output": 0, "cachedRead": 0, "cachedWrite": 0},
         }]))
-        (root / "greeting.txt").write_text("before\n")
+        (project / "greeting.txt").write_text("before\n")
         artifact = root / "code.json"
         run = subprocess.run([installed, "--model", "trajectory-fixture", "--plain", "--freihaendig",
-                              "--trajectory", artifact], cwd=root, input=TASK + "\n", text=True,
+                              "--trajectory", artifact], cwd=project, input=TASK + "\n", text=True,
                              capture_output=True, timeout=30, check=True,
                              env={"CUPEL_HOME": str(home), "HOME": directory, "PATH": os.defpath,
                                   "OLLAMA_HOST": "http://127.0.0.1:9"})
-        assert (root / "greeting.txt").read_text() == "after\n"
+        assert (project / "greeting.txt").read_text() == "after\n"
         assert all(text in run.stdout for text in ("+1 after", "audit-only-marker", "Python runtime error")), run.stdout
         for request in requests[2:]:
             assert "audit-only-marker" not in json.dumps([m for m in request["messages"] if m["role"] == "tool"])
@@ -258,6 +269,20 @@ def check_code_audit(binary, worker):
         assert extras[1]["script_failure_kind"] == "runtime" and extras[1]["host_operations"][2]["categories"] == ["compilation_failure"], extras[1]
         assert extras[2]["host_operations"][0]["action"] == "status", extras[2]
         assert extras[2]["host_operations"][1]["categories"] == ["empty_test_run"], extras[2]
+        launch, wait = extras[3]["host_operations"]
+        assert launch["status"] == "started" and wait["status"] == "completed", extras[3]
+        assert wait["job"]["id"] == launch["job"]["id"] and wait["job"]["exit"]["exitCode"] == 7, extras[3]
+        assert f"jobs: job {wait['job']['id']} exit 7" in run.stdout, run.stdout
+        assert "unregistered-file-marker" not in run.stdout, run.stdout
+        results = [step["observation"]["results"][0]["content"] for step in steps if "observation" in step]
+        assert results[3] == "false", results[3]
+        assert results[4] == "[true,true,7]", results[4]
+        assert "registered-snapshot-marker" in results[5], results[5]
+        assert extras[6]["script_failed"] and "unregistered-file-marker" not in results[6], results[6]
+        timed_out = extras[7]["host_operations"][1]
+        assert timed_out["timedOut"] and timed_out["job"]["state"] == "timedOut", extras[7]
+        assert f"jobs: job {timed_out['job']['id']} timed out" in run.stdout, run.stdout
+        assert results[7] == '[false,"timedOut"]', results[7]
 
 
 if __name__ == "__main__":

@@ -112,11 +112,12 @@ impl ExploreTool {
             }
             "read" => {
                 let path = args["path"].clone();
-                let output = ReadOutput::fetch(&self.reader, args, cancel, Some(root))
-                    .await
-                    .map_err(|_error| {
-                        RunError::Workspace("read failed; check the workspace path and range")
-                    })?;
+                let output =
+                    ReadOutput::fetch_scoped(&self.reader, args, cancel, Some(root), self.code)
+                        .await
+                        .map_err(|_error| {
+                            RunError::Workspace("read failed; check the workspace path and range")
+                        })?;
                 let mut sources = sources.lock().await;
                 match output {
                     ReadOutput::Image(image) => {

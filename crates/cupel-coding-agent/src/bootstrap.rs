@@ -104,7 +104,6 @@ impl Ingredients {
         };
         self.tools = vec![tool];
         self.base_system_prompt = system_prompt::build(cwd, &["code"], &self.context_files, true);
-        self.skills.clear();
         Ok(())
     }
 

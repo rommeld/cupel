@@ -139,7 +139,7 @@ def provenance_error(schedule, trial, trajectory):
 
 def inventory_code_completed(operations, running, expected):
     for op in operations:
-        if op.get("status") != "completed":
+        if op.get("status") not in {"started", "completed"}:
             continue
         job = op.get("job") or {}
         job_id = job.get("id")
@@ -216,6 +216,30 @@ def is_short_poll(args):
         args.get("action") == "wait" and type(wait) is int and 0 <= wait <= 1000)
 
 
+def host_command_results(operations):
+    seen = set()
+    for op in operations:
+        if op.get("tool") not in {"bash", "jobs"}:
+            continue
+        job = op.get("job") or {}
+        state = job.get("state")
+        exit_code = (job.get("exit") or {}).get("exitCode", op.get("exitCode"))
+        if op.get("timedOut") is True or state == "timedOut":
+            outcome = "timeout"
+        elif type(exit_code) is int:
+            outcome = f"exit {exit_code}"
+        elif state in {"exited", "stopped", "failed"} or op.get("commandOk") is False:
+            outcome = state or "failed"
+        else:
+            continue
+        job_id = job.get("id")
+        if job_id:
+            if job_id in seen:
+                continue
+            seen.add(job_id)
+        yield outcome, job_id
+
+
 def summarize_trial(schedule, trial, outcome, trajectory, artifact):
     steps = [step for step in (trajectory or {}).get("steps", []) if step["source"] == "agent"]
     extra = (trajectory or {}).get("extra", {})
@@ -226,6 +250,9 @@ def summarize_trial(schedule, trial, outcome, trajectory, artifact):
     observations = [result for step in steps for result in step.get("observation", {}).get("results", [])]
     failed_tools = sum(result.get("extra", {}).get("is_error", False) for result in observations)
     host_ops = [op for result in observations for op in (result.get("extra", {}).get("host_operations") or [])]
+    commands = list(host_command_results(host_ops))
+    command_outcomes = Counter(outcome for outcome, _ in commands)
+    job_failures = sum(outcome != "exit 0" for outcome, job_id in commands if job_id)
     polls += sum(is_short_poll(op) for op in host_ops if op.get("tool") == "jobs")
     failures = Counter(category for result in observations for category in result.get("extra", {}).get("failure_categories", []))
     failures.update(category for op in host_ops for category in op.get("categories", []))
@@ -261,7 +288,8 @@ def summarize_trial(schedule, trial, outcome, trajectory, artifact):
     return dict(trial, attempted=bool(outcome), unavailable=unavailable, verified=verified, provenance_error=error,
                 verifier_failed=finished and not verified, failed_tools=failed_tools,
                 host_operations=dict(Counter(op["tool"] if op["tool"] in TOOLS else "other" for op in host_ops)),
-                host_failures=sum(op.get("status") != "completed" for op in host_ops),
+                host_failures=sum(op.get("status") not in {"started", "completed"} for op in host_ops) + job_failures,
+                command_outcomes=dict(command_outcomes), job_failures=job_failures,
                 script_failures=sum(script_failures.values()), script_failure_kinds=dict(script_failures),
                 failure_categories=dict(failures),
                 polls=polls, tools=dict(tool_counts), turns=len(steps), elapsed_seconds=elapsed,

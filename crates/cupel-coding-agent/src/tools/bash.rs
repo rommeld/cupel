@@ -736,9 +736,18 @@ async fn finish_output(
         text = append_status(&text, &format!("[Job cleanup was incomplete: {error}]"));
     }
     let failure = |reason: String, status: &str| {
+        let mut details = details
+            .clone()
+            .unwrap_or_else(|| json!({"truncated": false}));
+        details["captureIncomplete"] = json!(output.incomplete);
+        details["timedOut"] = json!(matches!(outcome, RunOutcome::TimedOut));
+        if let RunOutcome::Exited(code) = outcome {
+            details["exitCode"] = json!(code);
+        }
         ToolFailure {
             reason,
             message: append_status(&text, status),
+            details: Some(details),
         }
         .into()
     };
