@@ -19,32 +19,38 @@ TASKS = {
     "long-command": ("long", "Run python3 inventory.py to completion. Report its result.", "2499950000"),
     "investigation": ("long", "Find the warehouse with the largest net shipment total. Join ledger/*.csv to warehouses.csv by code. Count ship as positive and return as negative. Ignore rows marked void. Report the warehouse name.", "Grove"),
 }
-TOOLS = {"read", "grep", "apply_patch", "explore", "bash", "jobs", "restore_history", "mcp", "ask_user"}
+TOOLS = {"read", "grep", "apply_patch", "explore", "bash", "jobs", "restore_history", "mcp", "ask_user", "code"}
 FULL_TOOLS = {"read", "grep", "apply_patch", "bash", "jobs", "restore_history"}
 THINKING = "medium"
 REPETITIONS = 4
 SEED = 177180
 
 
-def plan(revision, environment, provider="openai"):
+def plan(revision, environment, provider="openai", phase=1, phase1_baseline="stock"):
     if not re.fullmatch(r"[0-9a-f]{40}", revision) or not re.fullmatch(r"[0-9a-f]{64}", environment):
         raise ValueError("pin a full commit SHA and SHA-256 environment manifest")
+    if phase1_baseline not in {"stock", "bash"}:
+        raise ValueError("Phase 2 requires a stock or Bash-only meter-off baseline")
     rng = random.Random(SEED)
     models = tuple(f"codex/{model}" for model in MODELS) if provider == "codex" else MODELS
     pairs = list(itertools.product(models, TASKS, range(REPETITIONS)))
     rng.shuffle(pairs)
     trials = []
     for pair, (model, task, repetition) in enumerate(pairs):
-        order = list(VARIANTS)
+        order = list(VARIANTS if phase == 1 else (("stock", False), ("bash", False), ("code", False)))
         rng.shuffle(order)
         for variant, meter in order:
             trials.append(dict(id=f"trial-{len(trials):03}", pair=pair, repetition=repetition,
                                model=model, task=task, length=TASKS[task][0], variant=variant, meter=meter))
-    return dict(revision=revision, environment_sha256=environment, provider=provider, fixture_sha256=sha256(
+    result = dict(revision=revision, environment_sha256=environment, provider=provider, fixture_sha256=sha256(
         Path(__file__).read_bytes()).hexdigest(), thinking=THINKING, timeout_seconds=240,
         spend_limit_usd=None if provider == "codex" else 60,
         decision_metric="reported_tokens" if provider == "codex" else "spend_usd",
         repetitions=REPETITIONS, seed=SEED, trials=trials)
+    if phase == 2:
+        result["phase"] = phase
+        result["phase1_baseline"] = phase1_baseline
+    return result
 
 
 def fixture(root):
@@ -106,6 +112,7 @@ def provenance_error(schedule, trial, trajectory):
     if environment.get("revision") != schedule["revision"] or environment.get("sha256") != schedule["environment_sha256"]:
         return "protected benchmark environment differs from plan"
     bash_only = trial["variant"] == "bash"
+    code_only = trial["variant"] == "code"
     route = "direct_codex_responses" if schedule["provider"] == "codex" else "direct_openai_responses"
     for field, expected in (
             ("trial_id", trial["id"]), ("protected", True), ("fresh", True),
@@ -121,11 +128,31 @@ def provenance_error(schedule, trial, trajectory):
     tools = set(config.get("tools", []))
     if bash_only and tools != {"bash"}:
         return "unexpected configured tool in a Bash-only trial"
-    if not bash_only and not FULL_TOOLS <= tools <= TOOLS - {"ask_user"}:
+    if code_only and tools != {"code"}:
+        return "unexpected configured tool in a code-only trial"
+    if not (bash_only or code_only) and not FULL_TOOLS <= tools <= TOOLS - {"ask_user", "code"}:
         return "unexpected full-tool inventory"
     if not re.fullmatch(r"[0-9a-f]{64}", config.get("tool_schema_sha256", "")):
         return "missing tool schema fingerprint"
     return None
+
+
+def inventory_code_completed(operations, running, expected):
+    for op in operations:
+        if op.get("status") not in {"started", "completed"}:
+            continue
+        job = op.get("job") or {}
+        job_id = job.get("id")
+        if op.get("tool") == "bash" and runs_inventory_script(op.get("command")):
+            if job_id:
+                running.add(job_id)
+            elif op.get("exitCode") == 0 and op.get("output", "").strip() == expected:
+                return True
+        if (op.get("tool") == "jobs" and job_id and job_id in running and job.get("state") == "exited"
+                and (job.get("exit") or {}).get("exitCode") == 0 and job.get("complete_capture") is True
+                and op.get("output", "").partition("\n\n")[2].strip() == expected):
+            return True
+    return False
 
 
 def runs_inventory_script(command):
@@ -155,7 +182,11 @@ def inventory_completed(steps):
         for result in step.get("observation", {}).get("results", []):
             call = calls.get(result.get("source_call_id"))
             extra = result.get("extra", {})
-            if not call or not result.get("source_call_id") or extra.get("is_error") is not False:
+            if not call or not result.get("source_call_id"):
+                continue
+            if call["function_name"] == "code" and inventory_code_completed(extra.get("host_operations") or [], jobs, expected):
+                return True
+            if extra.get("is_error") is not False:
                 continue
             args = call.get("arguments", {})
             name = call["function_name"]
@@ -179,21 +210,54 @@ def inventory_completed(steps):
     return False
 
 
+def is_short_poll(args):
+    wait = args.get("wait_ms")
+    return args.get("action") in {"status", "output"} or (
+        args.get("action") == "wait" and type(wait) is int and 0 <= wait <= 1000)
+
+
+def host_command_results(operations):
+    seen = set()
+    for op in operations:
+        if op.get("tool") not in {"bash", "jobs"}:
+            continue
+        job = op.get("job") or {}
+        state = job.get("state")
+        exit_code = (job.get("exit") or {}).get("exitCode", op.get("exitCode"))
+        if op.get("timedOut") is True or state == "timedOut":
+            outcome = "timeout"
+        elif type(exit_code) is int:
+            outcome = f"exit {exit_code}"
+        elif state in {"exited", "stopped", "failed"} or op.get("commandOk") is False:
+            outcome = state or "failed"
+        else:
+            continue
+        job_id = job.get("id")
+        if job_id:
+            if job_id in seen:
+                continue
+            seen.add(job_id)
+        yield outcome, job_id
+
+
 def summarize_trial(schedule, trial, outcome, trajectory, artifact):
     steps = [step for step in (trajectory or {}).get("steps", []) if step["source"] == "agent"]
     extra = (trajectory or {}).get("extra", {})
     tool_calls = [call for step in steps for call in step.get("tool_calls", [])]
     tool_counts = Counter(call["function_name"] if call["function_name"] in TOOLS else "other"
                           for call in tool_calls)
-    polls = 0
-    for call in tool_calls:
-        if call["function_name"] == "jobs":
-            args = call.get("arguments", {})
-            wait = args.get("wait_ms")
-            polls += args.get("action") in {"status", "output"} or (
-                args.get("action") == "wait" and type(wait) is int and 0 <= wait <= 1000)
+    polls = sum(is_short_poll(call.get("arguments", {})) for call in tool_calls if call["function_name"] == "jobs")
     observations = [result for step in steps for result in step.get("observation", {}).get("results", [])]
     failed_tools = sum(result.get("extra", {}).get("is_error", False) for result in observations)
+    host_ops = [op for result in observations for op in (result.get("extra", {}).get("host_operations") or [])]
+    commands = list(host_command_results(host_ops))
+    command_outcomes = Counter(outcome for outcome, _ in commands)
+    job_failures = sum(outcome != "exit 0" for outcome, job_id in commands if job_id)
+    polls += sum(is_short_poll(op) for op in host_ops if op.get("tool") == "jobs")
+    failures = Counter(category for result in observations for category in result.get("extra", {}).get("failure_categories", []))
+    failures.update(category for op in host_ops for category in op.get("categories", []))
+    script_failures = Counter((result["extra"].get("script_failure_kind") or "unclassified")
+                              for result in observations if result.get("extra", {}).get("script_failed") is True)
     usage = [step.get("extra", {}).get("reported_usage") for step in steps] + extra.get("checkpoints", [])
     observed_usage = [row for row in usage if row and row.get("totalTokens", 0) > 0]
     tokens = {field: sum(row.get(field) or 0 for row in observed_usage) if observed_usage else None for field in
@@ -223,6 +287,11 @@ def summarize_trial(schedule, trial, outcome, trajectory, artifact):
         raise ValueError("wire_request_bytes must be an array of positive byte counts")
     return dict(trial, attempted=bool(outcome), unavailable=unavailable, verified=verified, provenance_error=error,
                 verifier_failed=finished and not verified, failed_tools=failed_tools,
+                host_operations=dict(Counter(op["tool"] if op["tool"] in TOOLS else "other" for op in host_ops)),
+                host_failures=sum(op.get("status") not in {"started", "completed"} for op in host_ops) + job_failures,
+                command_outcomes=dict(command_outcomes), job_failures=job_failures,
+                script_failures=sum(script_failures.values()), script_failure_kinds=dict(script_failures),
+                failure_categories=dict(failures),
                 polls=polls, tools=dict(tool_counts), turns=len(steps), elapsed_seconds=elapsed,
                 spend_usd=spend, estimated_usd=sum(row["cost"]["total"] for row in observed_usage) if observed_usage else None,
                 reported_tokens=reported_tokens,
@@ -278,6 +347,8 @@ def compare(pairs, control, candidate, metric="spend_usd"):
 
 def score(schedule, folder):
     metric = schedule["decision_metric"]
+    phase2 = schedule.get("phase") == 2
+    reference = (schedule["phase1_baseline"] if phase2 else "stock", False)
     rows = []
     groups = defaultdict(lambda: defaultdict(dict))
     sessions = Counter()
@@ -292,7 +363,7 @@ def score(schedule, folder):
         if row["attempted"] and not row["unavailable"] and not row["provenance_error"]:
             session = trajectory["session_id"]
             sessions[session] += 1
-            fingerprints[trial["variant"] == "bash"].add(trajectory["extra"]["configuration"]["tool_schema_sha256"])
+            fingerprints[trial["variant"] if trial["variant"] in {"bash", "code"} else "full"].add(trajectory["extra"]["configuration"]["tool_schema_sha256"])
             row["_session"] = session
         for group in ("all", trial["model"] + ":" + trial["length"]):
             groups[group][trial["pair"]][trial["variant"], trial["meter"]] = row
@@ -301,7 +372,7 @@ def score(schedule, folder):
         if session is not None:
             if sessions[session] != 1:
                 row["provenance_error"] = "trajectory session reused by another trial"
-            elif len(fingerprints[row["variant"] == "bash"]) != 1:
+            elif len(fingerprints[row["variant"] if row["variant"] in {"bash", "code"} else "full"]) != 1:
                 row["provenance_error"] = "tool schemas changed across comparable trials"
             if row["provenance_error"]:
                 row["verified"] = row["verifier_failed"] = False
@@ -309,26 +380,42 @@ def score(schedule, folder):
     baseline = None
     best_cost = math.inf
     for group, pairs in groups.items():
-        controls = [(('stock', False), variant) for variant in VARIANTS if variant != ('stock', False)]
-        controls.extend(((variant, False), (variant, True)) for variant in ("descriptive", "bash"))
+        if phase2:
+            controls = [(('stock', False), ('bash', False)), (('stock', False), ('code', False)),
+                        (('bash', False), ('code', False))]
+        else:
+            controls = [(('stock', False), variant) for variant in VARIANTS if variant != ('stock', False)]
+            controls.extend(((variant, False), (variant, True)) for variant in ("descriptive", "bash"))
         for control, candidate in controls:
             comparison = compare(pairs.values(), control, candidate, metric)
             lines.append(dict(group=group, control=control, candidate=candidate, **comparison))
-            if group == "all" and control == ('stock', False) and comparison.get("complete"):
-                savings = comparison["savings_ci"]
+            if not phase2 and group == "all" and control == reference and qualifies(comparison):
                 cost = comparison["candidate_per_success"]
-                if (comparison["unavailable_pairs"] == comparison["undefined_cost_samples"] == 0
-                        and savings and savings[0] >= 0.10 and comparison["success_difference_ci"][0] >= -0.05
-                        and cost is not None and cost < best_cost):
+                if cost < best_cost:
                     best_cost, baseline = cost, candidate
     complete = all(row["attempted"] and not row["provenance_error"] and (row["unavailable"] or row[metric] is not None) for row in rows)
-    stock_cost = ratio([row for row in rows if row["variant"] == "stock" and not row["meter"] and not row["unavailable"]], metric)
-    if complete and stock_cost is not None:
-        selected = baseline or ("stock", False)
-        reason = "Met both paired decision thresholds." if baseline else "No variant met both paired decision thresholds."
+    reference_cost = ratio([row for row in rows if (row["variant"], row["meter"]) == reference and not row["unavailable"]], metric)
+    code = ("code", False)
+    required = {reference, ("bash", False)}
+    decisions = {row["control"]: row for row in lines if row["group"] == "all"
+                 and row["control"] in required and row["candidate"] == code}
+    ready = not phase2 or (decisions.keys() == required and all(
+        row["pairs"] and not row["invalid_pairs"] and not row["unavailable_pairs"] for row in decisions.values()))
+    if phase2 and ready and all(qualifies(row) for row in decisions.values()):
+        baseline = code
+    if complete and reference_cost is not None and ready:
+        selected = baseline or reference
+        target = "the selected Phase 1 baseline and Bash-only" if phase2 else "stock"
+        reason = f"Met both paired decision thresholds against {target}." if baseline else f"No candidate met both paired decision thresholds against {target}."
     else:
-        selected, reason = None, f"Missing attempts, valid provenance, {metric}, or verified stock successes."
-    return dict(rows=rows, comparisons=lines, decision_metric=metric, baseline=selected, baseline_reason=reason)
+        selected, reason = None, f"Missing attempts, valid provenance, {metric}, or verified baseline successes."
+    return dict(rows=rows, comparisons=lines, decision_metric=metric, reference=reference, baseline=selected, baseline_reason=reason)
+
+
+def qualifies(comparison):
+    savings = comparison.get("savings_ci")
+    return (comparison["complete"] and comparison["unavailable_pairs"] == comparison["undefined_cost_samples"] == 0
+            and savings is not None and savings[0] >= 0.10 and comparison["success_difference_ci"][0] >= -0.05)
 
 
 def main():
@@ -343,6 +430,10 @@ def main():
     setup = sub.add_parser("plan", help="freeze the paired trial order before inference")
     setup.add_argument("revision")
     setup.add_argument("--provider", choices=("openai", "codex"), default="openai")
+    setup.add_argument("--phase", type=int, choices=(1, 2), default=1,
+                       help="2 compares stock, Bash, and --freihaendig with the meter off")
+    setup.add_argument("--phase1-baseline", choices=("stock", "bash"), default="stock",
+                       help="Phase 2 decision reference, fixed before running trials")
     setup.add_argument("environment_sha256", help="SHA-256 of /usr/lib/cupel-protected/benchmark-environment.json")
     make = sub.add_parser("fixture", help="create a clean task workspace")
     make.add_argument("directory", type=Path)
@@ -367,10 +458,10 @@ def main():
     elif args.action == "prompt":
         print(task_prompt(args.task))
     elif args.action == "plan":
-        print(json.dumps(plan(args.revision, args.environment_sha256, args.provider), indent=2))
+        print(json.dumps(plan(args.revision, args.environment_sha256, args.provider, args.phase, args.phase1_baseline), indent=2))
     else:
         manifest = json.loads(args.plan.read_text())
-        if manifest != plan(manifest["revision"], manifest["environment_sha256"], manifest["provider"]):
+        if manifest != plan(manifest["revision"], manifest["environment_sha256"], manifest["provider"], manifest.get("phase", 1), manifest.get("phase1_baseline", "stock")):
             parser.error("plan does not match the frozen fixture and trial matrix")
         print(json.dumps(score(manifest, args.directory), indent=2))
 

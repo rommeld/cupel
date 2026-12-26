@@ -114,6 +114,30 @@ impl fmt::Display for ScriptFailure {
     }
 }
 
+impl RunError {
+    pub(crate) fn category(&self) -> &'static str {
+        match self {
+            Self::ScriptFailure(failure) => match failure.kind {
+                "syntax error" => "syntax",
+                "type check failed" => "type_check",
+                "execution limit reached" => "limit",
+                _ => "runtime",
+            },
+            Self::Script => "runtime",
+            Self::Cancelled => "cancelled",
+            Self::Timeout => "timeout",
+            Self::WorkerUnavailable => "worker_unavailable",
+            Self::CodeLimit
+            | Self::CallLimit
+            | Self::ResultLimit
+            | Self::JsonValue
+            | Self::IntegerRange => "limit",
+            Self::Arguments => "arguments",
+            _ => "host_operation",
+        }
+    }
+}
+
 pub(crate) fn installed_path() -> Option<PathBuf> {
     let version = monty_types::MONTY_VERSION;
     let path = std::env::current_exe().ok()?.with_file_name(format!(
@@ -200,6 +224,25 @@ pub(crate) async fn run_script<F>(
 where
     F: Future<Output = Result<Value, RunError>> + Send,
 {
+    run_with_deadline(
+        path, budget, code, functions, stubs, cancel, RUN_BUDGET, dispatch,
+    )
+    .await
+}
+
+pub(crate) async fn run_with_deadline<F>(
+    path: &Path,
+    budget: Budget,
+    code: String,
+    functions: &[&str],
+    stubs: String,
+    cancel: &CancellationToken,
+    deadline: Duration,
+    dispatch: impl FnMut(String, Value) -> F + Send,
+) -> Result<Value, RunError>
+where
+    F: Future<Output = Result<Value, RunError>> + Send,
+{
     if code.len() > MAX_CODE_BYTES {
         return Err(RunError::CodeLimit);
     }
@@ -207,8 +250,36 @@ where
     tokio::select! {
         biased;
         () = cancel.cancelled() => Err(RunError::Cancelled),
-        result = time::timeout(RUN_BUDGET, execution) => result.unwrap_or(Err(RunError::Timeout)),
+        result = time::timeout(deadline, execution) => result.unwrap_or(Err(RunError::Timeout)),
     }
+}
+
+pub(crate) async fn run_draining_host<F>(
+    path: &Path,
+    budget: Budget,
+    code: String,
+    functions: &[&str],
+    stubs: String,
+    cancel: CancellationToken,
+    deadline: Duration,
+    dispatch: impl FnMut(String, Value) -> F + Send,
+) -> Result<Value, RunError>
+where
+    F: Future<Output = Result<Value, RunError>> + Send,
+{
+    if code.len() > MAX_CODE_BYTES {
+        return Err(RunError::CodeLimit);
+    }
+    let mut execution = std::pin::pin!(execute(path, budget, code, functions, stubs, dispatch));
+    let interrupted = tokio::select! {
+        biased;
+        result = &mut execution => return result,
+        () = cancel.cancelled() => RunError::Cancelled,
+        () = time::sleep(deadline) => RunError::Timeout,
+    };
+    cancel.cancel();
+    let _ = execution.await;
+    Err(interrupted)
 }
 
 async fn execute<F>(

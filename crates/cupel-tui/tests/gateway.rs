@@ -140,7 +140,23 @@ mod tests {
     }
 
     fn run_cupel(root: &Path, args: &[&str], vars: &[(&str, &str)], prompt: &str) -> String {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_cupel"))
+        run_binary(
+            Path::new(env!("CARGO_BIN_EXE_cupel")),
+            root,
+            args,
+            vars,
+            prompt,
+        )
+    }
+
+    fn run_binary(
+        binary: &Path,
+        root: &Path,
+        args: &[&str],
+        vars: &[(&str, &str)],
+        prompt: &str,
+    ) -> String {
+        let mut child = Command::new(binary)
             .arg("--plain")
             .args(args)
             .current_dir(root.join("project"))
@@ -169,6 +185,61 @@ mod tests {
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(output.status.success(), "{stdout}\n{stderr}");
         stdout
+    }
+
+    #[test]
+    #[ignore = "requires CUPEL_TEST_MONTY"]
+    fn freihaendig_sends_one_code_schema_and_keeps_project_instructions() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        std::fs::create_dir_all(dir.join("project")).unwrap();
+        std::fs::create_dir_all(dir.join("home")).unwrap();
+        std::fs::write(
+            dir.join("project/AGENTS.md"),
+            "PRESERVE PROJECT INSTRUCTIONS",
+        )
+        .unwrap();
+        let binary = dir.join(format!("cupel{}", std::env::consts::EXE_SUFFIX));
+        std::fs::copy(env!("CARGO_BIN_EXE_cupel"), &binary).unwrap();
+        let worker = PathBuf::from(std::env::var_os("CUPEL_TEST_MONTY").unwrap());
+        let version = Command::new(&worker).arg("--version").output().unwrap();
+        let version = std::str::from_utf8(&version.stdout)
+            .unwrap()
+            .trim()
+            .strip_prefix("monty-runtime ")
+            .unwrap();
+        std::fs::copy(
+            worker,
+            dir.join(format!(
+                "cupel-monty-{version}{}",
+                std::env::consts::EXE_SUFFIX
+            )),
+        )
+        .unwrap();
+        let (gateway, requests) = fake_gateway();
+        let vars = [
+            ("ANTHROPIC_BASE_URL", gateway.as_str()),
+            ("ANTHROPIC_API_KEY", "gateway-key"),
+        ];
+        run_binary(&binary, dir, &[], &vars, "say hi\n");
+        let (_, stock) = requests.try_recv().unwrap();
+        run_binary(&binary, dir, &["--freihaendig"], &vars, "say hi\n");
+        let (_, code) = requests.try_recv().unwrap();
+        let wire: Value = serde_json::from_slice(&code).unwrap();
+        let tools = wire["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "code");
+        assert!(
+            wire["system"]
+                .to_string()
+                .contains("PRESERVE PROJECT INSTRUCTIONS")
+        );
+        assert!(
+            code.len() < stock.len(),
+            "code {} bytes, stock {} bytes",
+            code.len(),
+            stock.len()
+        );
     }
 
     #[test]

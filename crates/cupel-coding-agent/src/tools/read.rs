@@ -259,6 +259,16 @@ impl ReadOutput {
         cancel: CancellationToken,
         workspace: Option<&std::path::Path>,
     ) -> Result<Self, ToolError> {
+        Self::fetch_scoped(reader, args, cancel, workspace, false).await
+    }
+
+    pub(super) async fn fetch_scoped(
+        reader: &ReadTool,
+        args: Value,
+        cancel: CancellationToken,
+        workspace: Option<&std::path::Path>,
+        registered_skills: bool,
+    ) -> Result<Self, ToolError> {
         let args: ReadArgs = serde_json::from_value(args)?;
         let start_line_display = args.offset.unwrap_or(1);
         let Some(start_line) = start_line_display.checked_sub(1) else {
@@ -343,17 +353,30 @@ impl ReadOutput {
                 .await
                 .map_err(read_error)?,
         };
-        if workspace.is_some_and(|root| root != checkout || !source_path.starts_with(root)) {
-            return Err("expected a workspace file".into());
-        }
-        let instruction = match &reader.instructions {
-            Some(cache) => cache
-                .lock()
-                .await
-                .read(&source_path)
-                .await
-                .map_err(read_error)?,
-            None => None,
+        let outside =
+            workspace.is_some_and(|root| root != checkout || !source_path.starts_with(root));
+        let instruction = if outside {
+            let Some(cache) = reader.instructions.as_ref().filter(|_| registered_skills) else {
+                return Err("expected a workspace file".into());
+            };
+            Some(
+                cache
+                    .lock()
+                    .await
+                    .read_registered_skill(&absolute_path, &source_path)
+                    .await
+                    .map_err(read_error)?,
+            )
+        } else {
+            match &reader.instructions {
+                Some(cache) => cache
+                    .lock()
+                    .await
+                    .read(&source_path)
+                    .await
+                    .map_err(read_error)?,
+                None => None,
+            }
         };
         let cached = instruction.as_ref().map(|entry| Arc::clone(&entry.content));
         let scan_path = source_path.clone();

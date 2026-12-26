@@ -431,6 +431,11 @@ async fn run_session(
                 AgentEvent::ToolExecutionEnd {
                     result, is_error, ..
                 } => {
+                    let audit = super::code_audit(result.details.as_ref());
+                    let scripted = result
+                        .details
+                        .as_ref()
+                        .is_some_and(|details| details.get("codeOperations").is_some());
                     if is_error {
                         output(format_args!("error: "))?;
                     }
@@ -443,7 +448,17 @@ async fn run_session(
                         for line in diff.lines() {
                             output(format_args!("{line}\n"))?;
                         }
-                    } else {
+                    }
+                    if !audit.is_empty() {
+                        output(format_args!("{audit}"))?;
+                    }
+                    if scripted
+                        || result
+                            .details
+                            .as_ref()
+                            .and_then(|details| details["diff"].as_str())
+                            .is_none()
+                    {
                         let text: String = result
                             .content
                             .iter()

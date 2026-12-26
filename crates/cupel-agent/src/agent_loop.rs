@@ -1041,8 +1041,14 @@ fn finalize(
     outcome: Result<AgentToolResult, ToolError>,
     sink: &AgentEventSink,
 ) -> FinalizedToolCall {
-    let is_error = outcome.is_err();
+    let failed = outcome.is_err();
     let result = outcome.unwrap_or_else(AgentToolResult::from_tool_error);
+    let is_error = failed
+        || (tool_call.name == "code"
+            && result
+                .details
+                .as_ref()
+                .is_some_and(|details| details["scriptFailed"] == true));
     sink.emit(AgentEvent::ToolExecutionEnd {
         tool_call_id: tool_call.id.clone(),
         tool_name: tool_call.name.clone(),

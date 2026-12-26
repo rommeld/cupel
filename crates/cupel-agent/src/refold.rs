@@ -38,8 +38,23 @@ fn record_id(prefix: char, record: &impl serde::Serialize) -> Option<String> {
 }
 
 fn observation_id(result: &ToolResultMessage) -> Option<String> {
-    matches!(result.tool_name.as_str(), "read" | "grep" | "explore")
+    (matches!(result.tool_name.as_str(), "read" | "grep" | "explore") || read_only_code(result))
         .then(|| record_id('O', result))?
+}
+
+fn read_only_code(result: &ToolResultMessage) -> bool {
+    result.tool_name == "code"
+        && result.details.as_ref().is_some_and(|details| {
+            details
+                .get("codeOperations")
+                .and_then(Value::as_array)
+                .is_some_and(|ops| {
+                    ops.iter().all(|op| {
+                        matches!(op["tool"].as_str(), Some("read" | "grep"))
+                            && op["status"] == "completed"
+                    })
+                })
+        })
 }
 
 fn note(kind: &str, text: String) -> AgentMessage {
@@ -117,7 +132,10 @@ fn preview<'a>(result: &'a ToolResultMessage, checkout: &str) -> Option<Preview<
             }
             (identity, "", text.text.as_str())
         }
-        "explore" if details.get("checkout")?.as_str()? == checkout => {
+        "explore" | "code"
+            if details.get("checkout")?.as_str()? == checkout
+                && (result.tool_name == "explore" || read_only_code(result)) =>
+        {
             details.get("searches")?.as_array()?;
             for read in details.get("reads")?.as_array()? {
                 if read.get("checkout")?.as_str()? != checkout {
@@ -279,6 +297,9 @@ fn read_paths<'a>(
     let reads = match (&result.details, result.tool_name.as_str()) {
         (Some(details), "read") => std::slice::from_ref(details),
         (Some(details), "explore") => details["reads"].as_array().map_or(&[][..], Vec::as_slice),
+        (Some(details), "code") if read_only_code(result) => {
+            details["reads"].as_array().map_or(&[][..], Vec::as_slice)
+        }
         _ => &[],
     };
     reads.iter().filter_map(move |read| {
@@ -636,4 +657,77 @@ pub fn restore(messages: &[AgentMessage], id: &str) -> Option<Vec<ToolResultCont
         }
     }
     Some(restored)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cupel_core::types::{AssistantMessage, ToolCall, Usage};
+    use serde_json::json;
+
+    #[test]
+    fn repeated_code_reads_fold_but_mixed_operations_do_not() {
+        const ROOT: &str = "/checkout";
+        let assistant = |content, stop_reason| {
+            AgentMessage::Llm(Message::Assistant(AssistantMessage {
+                content,
+                api: "fixture".into(),
+                provider: "fixture".into(),
+                model: "fixture".into(),
+                response_model: None,
+                response_id: None,
+                replay_items: None,
+                usage: Usage::default(),
+                stop_reason,
+                error_message: None,
+                error_kind: None,
+                timestamp: 0,
+            }))
+        };
+        let mut history = Vec::new();
+        for id in ["first", "mixed", "last"] {
+            history.push(assistant(
+                vec![AssistantContent::ToolCall(ToolCall {
+                    id: id.into(),
+                    name: "code".into(),
+                    arguments: json!({"code":"read"}),
+                    thought_signature: None,
+                })],
+                StopReason::ToolUse,
+            ));
+            let mut operations = vec![json!({"tool":"read","status":"completed"})];
+            if id == "mixed" {
+                operations.push(json!({"tool":"apply_patch","status":"completed"}));
+            }
+            history.push(AgentMessage::Llm(Message::ToolResult(ToolResultMessage {
+                tool_call_id: id.into(), tool_name: "code".into(), timestamp: 0, is_error: false,
+                content: vec![ToolResultContent::Text(TextContent::plain("evidence ".repeat(90)))],
+                details: Some(json!({"checkout":ROOT,"searches":[],"reads":[{"checkout":ROOT,"path":"x","revision":"same","observation":"R1"}],"codeOperations":operations})),
+            })));
+        }
+        let mut projected = history
+            .iter()
+            .filter_map(as_llm)
+            .cloned()
+            .collect::<Vec<_>>();
+        deduplicate(&mut projected, ROOT);
+        assert!(
+            serde_json::to_string(&projected[5])
+                .unwrap()
+                .contains("Exact preview repeated")
+        );
+        assert_eq!(Some(&projected[3]), as_llm(&history[3]));
+        let batches = eligible(&history, history.len(), ROOT);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].range, 0..2);
+        history.push(assistant(
+            vec![AssistantContent::Text(TextContent::plain(format!(
+                "[[refold {} | inspected x]]",
+                batches[0].id
+            )))],
+            StopReason::Stop,
+        ));
+        let folded = fold(&history, 6, ROOT).unwrap();
+        assert_eq!(&folded[1..], &history[2..]);
+    }
 }

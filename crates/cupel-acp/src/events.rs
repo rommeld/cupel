@@ -87,7 +87,24 @@ pub fn replay(message: &AgentMessage) -> Vec<acp::SessionUpdate> {
                 } else {
                     acp::ToolCallStatus::Completed
                 })
-                .content(output(&result.content)),
+                .content({
+                    let mut visible = output(&result.content);
+                    let mut audit = cupel_coding_agent::modes::code_audit(result.details.as_ref());
+                    if result.tool_name == "code"
+                        && let Some(diff) = result
+                            .details
+                            .as_ref()
+                            .and_then(|details| details["diff"].as_str())
+                    {
+                        audit.push_str(diff);
+                    }
+                    if !audit.is_empty() {
+                        visible.push(acp::ToolCallContent::Content(acp::Content::new(
+                            acp::ContentBlock::Text(acp::TextContent::new(audit)),
+                        )));
+                    }
+                    visible
+                }),
         )],
         AgentMessage::Custom { .. } | AgentMessage::Metadata { .. } => Vec::new(),
     }

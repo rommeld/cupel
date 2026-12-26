@@ -213,6 +213,7 @@ pub struct Carry {
     pub thinking: Option<cupel_core::types::ThinkingLevel>,
     pub session_keys: std::collections::HashMap<String, String>,
     pub mouse_captured: bool,
+    pub freihaendig: bool,
 }
 
 /// One wakeup from a background source (see `next_event`).
@@ -493,7 +494,10 @@ impl App {
         }
     }
 
-    fn refresh_mcp_skill_prompt(&self) {
+    pub(crate) fn refresh_mcp_skill_prompt(&self) {
+        if self.freihaendig() {
+            return;
+        }
         if !self
             .meta
             .skills
@@ -551,6 +555,11 @@ impl App {
     fn install_plugins(&mut self, plugins: cupel_coding_agent::mcp::Plugins) {
         self.plugin_polls = PluginPollTask::start(&plugins);
         self.meta.plugins = plugins;
+        if self.freihaendig() {
+            self.recorder.bind_code_plugins(self.meta.plugins.clone());
+            self.refresh_loaded_resources();
+            return;
+        }
         let tools = self
             .agent
             .tools()
@@ -565,6 +574,11 @@ impl App {
         self.selected_cell = None;
         self.transcript_anchor = None;
         self.refresh_loaded_resources();
+    }
+
+    pub(crate) fn freihaendig(&self) -> bool {
+        self.agent.tools().iter().any(|tool| tool.name() == "code")
+            || system_prompt::is_freihaendig(&self.meta.base_system_prompt)
     }
 
     pub(crate) async fn apply_pending_plugin(&mut self) {
@@ -1407,6 +1421,12 @@ impl App {
         )
         .await;
         ingredients.bind_session(&self.recorder, cwd);
+        if self.freihaendig()
+            && let Err(reason) = ingredients.use_freihaendig(&self.recorder, cwd)
+        {
+            self.notice(reason);
+            return self;
+        }
         let startup = Startup::spawn(
             self.meta.home.clone(),
             cwd.to_path_buf(),
@@ -1459,7 +1479,11 @@ impl App {
             context_files: ingredients.context_files,
             skills: ingredients.skills,
             plugins: ingredients.plugins,
-            base_system_prompt: self.meta.base_system_prompt.clone(),
+            base_system_prompt: if self.freihaendig() {
+                ingredients.base_system_prompt
+            } else {
+                self.meta.base_system_prompt.clone()
+            },
         };
         options.system_prompt = meta.system_prompt();
 
@@ -1555,6 +1579,7 @@ impl App {
             thinking: state.thinking_level,
             session_keys: self.session_keys.clone(),
             mouse_captured: self.mouse_captured,
+            freihaendig: self.freihaendig(),
         }
     }
 
@@ -1586,6 +1611,11 @@ impl App {
             &carry.model.id,
         );
         ingredients.bind_session(&recorder, cwd);
+        if carry.freihaendig
+            && let Err(reason) = ingredients.use_freihaendig(&recorder, cwd)
+        {
+            ingredients.block_freihaendig(cwd, reason);
+        }
 
         let mut options = cupel_agent::AgentOptions::new(carry.model.clone(), registry);
         options.system_prompt = ingredients.system_prompt();
@@ -3272,17 +3302,28 @@ fn tool_outcome(
         })
         .collect::<Vec<_>>()
         .join("\n");
+    let audit = cupel_coding_agent::modes::code_audit(details);
     let diff = details
         .and_then(|d| d.get("diff"))
         .and_then(serde_json::Value::as_str)
-        .map(str::to_string);
+        .map(|diff| {
+            if audit.is_empty() {
+                diff.to_owned()
+            } else {
+                format!("{audit}{text}\n{diff}")
+            }
+        });
     let skill = details
         .filter(|_| !is_error)
         .and_then(|d| d.get("skill"))
         .and_then(serde_json::Value::as_str)
         .map(str::to_string);
     ToolOutcome {
-        text,
+        text: if audit.is_empty() {
+            text
+        } else {
+            format!("{audit}{text}")
+        },
         is_error,
         failure_reason: details
             .filter(|_| is_error)

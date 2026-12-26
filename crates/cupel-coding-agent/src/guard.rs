@@ -95,7 +95,7 @@ impl BashGuard {
     /// because the grep engine is line oriented and multi line commands
     /// (heredocs, `&&` continuations) must not smuggle a denied command
     /// past the guard on line two.
-    fn deny_match(&self, command: &str) -> Option<&str> {
+    pub(crate) fn deny_match(&self, command: &str) -> Option<&str> {
         for rule in &self.rules {
             for line in command.lines() {
                 if rule.matcher.is_match(line.as_bytes()).unwrap_or(false) {
@@ -104,6 +104,10 @@ impl BashGuard {
             }
         }
         None
+    }
+
+    pub(crate) fn patterns(&self) -> Vec<String> {
+        self.rules.iter().map(|rule| rule.source.clone()).collect()
     }
 }
 

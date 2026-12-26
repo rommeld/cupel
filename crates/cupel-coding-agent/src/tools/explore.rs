@@ -1,7 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
-use cupel_agent::types::{AgentTool, AgentToolResult, ToolError, ToolUpdateFn};
+use cupel_agent::types::{AgentTool, AgentToolResult, ToolError, ToolExecutionMode, ToolUpdateFn};
 use cupel_core::types::{ImageContent, ToolResultContent};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -29,6 +30,20 @@ def read(window: Window, /) -> Source: ...
 #[serde(deny_unknown_fields)]
 struct Args {
     code: String,
+    #[serde(default)]
+    scope: Scope,
+}
+
+#[derive(Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Scope {
+    #[default]
+    Workspace,
+    Mcp,
+}
+
+pub(crate) fn remote_scope(args: &Value) -> Result<bool, ToolError> {
+    Ok(serde_json::from_value::<Args>(args.clone())?.scope == Scope::Mcp)
 }
 
 pub(crate) struct ExploreTool {
@@ -36,7 +51,12 @@ pub(crate) struct ExploreTool {
     reader: Arc<ReadTool>,
     grep: Arc<GrepTool>,
     worker: PathBuf,
+    code: bool,
+    actions: Option<actions::Actions>,
 }
+
+mod actions;
+pub(crate) use actions::Actions;
 
 #[derive(Default)]
 struct Sources {
@@ -44,6 +64,8 @@ struct Sources {
     reads: Vec<Value>,
     headers: Vec<String>,
     image: Option<(Value, ImageContent)>,
+    operations: Vec<Value>,
+    callbacks: usize,
 }
 
 impl ExploreTool {
@@ -58,7 +80,15 @@ impl ExploreTool {
             reader,
             grep,
             worker,
+            code: false,
+            actions: None,
         }
+    }
+
+    pub(crate) fn with_actions(mut self, actions: Actions) -> Self {
+        self.code = true;
+        self.actions = Some(actions);
+        self
     }
 
     async fn dispatch(
@@ -82,11 +112,12 @@ impl ExploreTool {
             }
             "read" => {
                 let path = args["path"].clone();
-                let output = ReadOutput::fetch(&self.reader, args, cancel, Some(root))
-                    .await
-                    .map_err(|_error| {
-                        RunError::Workspace("read failed; check the workspace path and range")
-                    })?;
+                let output =
+                    ReadOutput::fetch_scoped(&self.reader, args, cancel, Some(root), self.code)
+                        .await
+                        .map_err(|_error| {
+                            RunError::Workspace("read failed; check the workspace path and range")
+                        })?;
                 let mut sources = sources.lock().await;
                 match output {
                     ReadOutput::Image(image) => {
@@ -105,7 +136,12 @@ impl ExploreTool {
                         details,
                         ..
                     } => {
-                        let value = json!({"path":path,"text":text,"totalLines":details["totalLines"],"truncated":details["truncated"]});
+                        let mut value = json!({"path":path,"text":text,"totalLines":details["totalLines"],"truncated":details["truncated"]});
+                        if self.code
+                            && let Some(id) = details.get("observation")
+                        {
+                            value["observation"] = id.clone();
+                        }
                         sources.reads.push(details);
                         sources.headers.push(header);
                         sources.headers.extend(snapshot);
@@ -113,7 +149,13 @@ impl ExploreTool {
                     }
                 }
             }
-            _ => Err(RunError::Denied),
+            _ => {
+                self.actions
+                    .as_ref()
+                    .ok_or(RunError::Denied)?
+                    .dispatch(sources, &name, args, cancel)
+                    .await
+            }
         }
     }
 }
@@ -151,10 +193,17 @@ impl Sources {
 #[async_trait::async_trait]
 impl AgentTool for ExploreTool {
     fn name(&self) -> &str {
-        "explore"
+        if self.code { "code" } else { "explore" }
     }
 
     fn description(&self) -> &str {
+        if let Some(actions) = &self.actions {
+            return if actions.has_mcp() {
+                actions::MCP_DESCRIPTION
+            } else {
+                actions::DESCRIPTION
+            };
+        }
         "Chain workspace grep and read in typed Monty Python. Use their usual argument dicts. \
          grep returns a list of {path,line,text,context,truncated} (last hit may have more=true). \
          read returns {path,text,totalLines,truncated}. Return the image read directly to attach it. \
@@ -163,7 +212,14 @@ impl AgentTool for ExploreTool {
     }
 
     fn parameters(&self) -> Value {
+        if self.actions.as_ref().is_some_and(Actions::has_mcp) {
+            return json!({"type":"object","properties":{"code":{"type":"string"},"scope":{"type":"string","enum":["workspace","mcp"]}},"required":["code"],"additionalProperties":false});
+        }
         json!({"type":"object","properties":{"code":{"type":"string"}},"required":["code"],"additionalProperties":false})
+    }
+
+    fn execution_mode(&self) -> Option<ToolExecutionMode> {
+        self.code.then_some(ToolExecutionMode::Sequential)
     }
 
     async fn execute(
@@ -171,37 +227,144 @@ impl AgentTool for ExploreTool {
         _: &str,
         args: Value,
         cancel: CancellationToken,
-        _: Option<ToolUpdateFn>,
+        on_update: Option<ToolUpdateFn>,
     ) -> Result<AgentToolResult, ToolError> {
-        let Args { code } = serde_json::from_value(args)?;
-        let root = tokio::fs::canonicalize(&self.cwd).await?;
+        let Args { code, scope } = match serde_json::from_value::<Args>(args) {
+            Ok(args) => args,
+            Err(error) if self.code => {
+                return Ok(actions::attach(
+                    Err((error.to_string(), "arguments")),
+                    Vec::new(),
+                ));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let remote = scope == Scope::Mcp;
+        if remote && !self.actions.as_ref().is_some_and(Actions::has_mcp) {
+            return Ok(actions::attach(
+                Err(("MCP scope is unavailable".into(), "host_operation")),
+                Vec::new(),
+            ));
+        }
+        let root = if remote {
+            self.cwd.clone()
+        } else {
+            tokio::fs::canonicalize(&self.cwd).await?
+        };
         let sources = Mutex::new(Sources::default());
         let token = cancel.child_token();
         let _guard = token.drop_guard_ref();
-        let selection = worker::run_script(
-            &self.worker,
-            BUDGET,
-            code,
-            &["grep", "read"],
-            STUBS.into(),
-            &token,
-            |name, args| self.dispatch(&root, &sources, name, args, token.clone()),
-        )
-        .await
-        .map_err(|error| match error {
-            RunError::ScriptFailure(failure) => failure.to_string(),
-            RunError::Workspace(message) => message.into(),
-            RunError::Cancelled => "explore cancelled".into(),
-            RunError::Timeout => "explore timed out".into(),
-            RunError::WorkerUnavailable => "explore requires a compatible Monty worker".into(),
-            RunError::CallLimit => "explore exceeded the host call limit".into(),
-            RunError::CodeLimit => "explore code exceeds 16 KiB".into(),
-            RunError::JsonValue | RunError::IntegerRange | RunError::ResultLimit => {
-                "explore value exceeds the JSON budget".into()
+        let (names, declarations, limit): (&[&str], _, _) = if self.actions.is_some() {
+            (
+                if remote {
+                    actions::MCP_NAMES
+                } else {
+                    actions::WORKSPACE_NAMES
+                },
+                format!(
+                    "{}{extra}",
+                    STUBS.replace(
+                        "'image': NotRequired[str]",
+                        "'image': NotRequired[str], 'observation': NotRequired[str]"
+                    ),
+                    extra = actions::STUBS
+                ),
+                Duration::from_secs(240),
+            )
+        } else {
+            (&["grep", "read"], STUBS.into(), Duration::from_secs(10))
+        };
+        let dispatch = |name: String, args: Value| {
+            if self.code
+                && let Some(update) = &on_update
+            {
+                let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
+                update(AgentToolResult::text(format!("{name} {path:?}")));
             }
-            _ => "explore failed; use only grep and read with one positional dict each".into(),
-        })?;
-        sources.into_inner().finish(&root, &selection)
+            let token = &token;
+            let sources = &sources;
+            let root = &root;
+            async move {
+                if token.is_cancelled() {
+                    return Err(RunError::Cancelled);
+                }
+                if remote {
+                    let mut source = sources.lock().await;
+                    if source.callbacks != 0 {
+                        return Err(RunError::Workspace(
+                            "MCP scope permits only one host call per script",
+                        ));
+                    }
+                    source.callbacks += 1;
+                }
+                let trace_read = self.code && matches!(name.as_str(), "read" | "grep" | "skills");
+                let result = self
+                    .dispatch(root, sources, name.clone(), args, token.clone())
+                    .await;
+                if trace_read {
+                    sources.lock().await.operations.push(json!({"tool":name,"status":if result.is_ok() {"completed"} else {"failed"}}));
+                }
+                if token.is_cancelled() {
+                    return Err(RunError::Cancelled);
+                }
+                result
+            }
+        };
+        let selection = if self.code && !remote {
+            worker::run_draining_host(
+                &self.worker,
+                BUDGET,
+                code,
+                names,
+                declarations,
+                token.clone(),
+                limit,
+                dispatch,
+            )
+            .await
+        } else {
+            worker::run_with_deadline(
+                &self.worker,
+                BUDGET,
+                code,
+                names,
+                declarations,
+                &token,
+                limit,
+                dispatch,
+            )
+            .await
+        }
+        .map_err(|error| {
+            let category = error.category();
+            let message = match error {
+                RunError::ScriptFailure(failure) => failure.to_string(),
+                RunError::Workspace(message) => message.into(),
+                RunError::Cancelled => "explore cancelled".into(),
+                RunError::Timeout => "explore timed out".into(),
+                RunError::WorkerUnavailable => "explore requires a compatible Monty worker".into(),
+                RunError::CallLimit => "explore exceeded the host call limit".into(),
+                RunError::CodeLimit => "explore code exceeds 16 KiB".into(),
+                RunError::JsonValue | RunError::IntegerRange | RunError::ResultLimit => {
+                    "explore value exceeds the JSON budget".into()
+                }
+                other if self.code => other.to_string(),
+                _ => "explore failed; use only grep and read with one positional dict each".into(),
+            };
+            (message, category)
+        });
+        let mut sources = sources.into_inner();
+        let operations = std::mem::take(&mut sources.operations);
+        let result = selection.and_then(|selected| {
+            sources
+                .finish(&root, &selected)
+                .map_err(|error| (error.to_string(), "limit"))
+        });
+        if self.code {
+            Ok(actions::attach(result, operations))
+        } else {
+            result.map_err(|(error, _)| error.into())
+        }
     }
 }
 
@@ -229,6 +392,85 @@ mod tests {
             None,
         )
         .await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires CUPEL_TEST_MONTY"]
+    async fn code_records_observed_patches_even_if_the_script_fails() {
+        let project = tempfile::tempdir().unwrap();
+        let cwd = project.path();
+        let file = cwd.join("example.txt");
+        std::fs::write(&file, "before\n").unwrap();
+        let recorder = crate::session::SessionRecorder::new(
+            Some(cwd.join("home")),
+            cwd,
+            "code-audit",
+            "fixture",
+        );
+        let undo = recorder.undo();
+        undo.begin_turn().await;
+        let observations = recorder.source_observations();
+        let guard = Arc::new(crate::guard::BashGuard::new(&["blocked-marker".into()]).0);
+        let tool = explore(
+            cwd,
+            Arc::new(ReadTool::new(cwd).with_observations(Arc::clone(&observations))),
+        )
+        .with_actions(crate::bootstrap::code_actions(
+            cwd,
+            &observations,
+            &recorder.jobs(),
+            &undo,
+            guard,
+        ));
+        let denied = execute(
+            &tool,
+            "bash({'command':'printf blocked-marker > forbidden'})",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            denied.details.unwrap()["codeOperations"][0]["status"],
+            "failed"
+        );
+        assert!(!cwd.join("forbidden").exists());
+        let script = "source = read({'path':'example.txt'})\napply_patch({'input':'*** Begin Patch\\n*** Update File: example.txt\\n@@\\n-before\\n+after\\n*** End Patch','expectedObservations':[source['observation']]})\n1 // 0";
+        let output = execute(&tool, script).await.unwrap();
+        let details = output.details.unwrap();
+        assert_eq!(details["scriptFailed"], true);
+        assert_eq!(details["codeOperations"][0]["tool"], "read");
+        assert_eq!(details["codeOperations"][1]["tool"], "apply_patch");
+        assert_eq!(details["codeOperations"][1]["status"], "completed");
+        assert!(details["diff"].as_str().unwrap().contains("after"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "after\n");
+        undo.undo().await.unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "before\n");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires CUPEL_TEST_MONTY"]
+    async fn code_waits_for_a_long_command_and_selects_failure_evidence() {
+        let project = tempfile::tempdir().unwrap();
+        let cwd = project.path();
+        let recorder = crate::session::SessionRecorder::new(None, cwd, "code-wait", "fixture");
+        let guard = Arc::new(crate::guard::BashGuard::new(&[]).0);
+        let tool = explore(cwd, Arc::new(ReadTool::new(cwd))).with_actions(
+            crate::bootstrap::code_actions(
+                cwd,
+                &recorder.source_observations(),
+                &recorder.jobs(),
+                &recorder.undo(),
+                guard,
+            ),
+        );
+        let result = execute(&tool, "r = bash({'command':'sleep 11; printf \\\"setup\\\\nFAILED example_test\\\\ncleanup\\\\n\\\"; exit 1','timeout':18})\n[line for line in r['text'].splitlines() if line.startswith('FAILED ')]").await.unwrap();
+        let ToolResultContent::Text(selected) = &result.content[0] else {
+            panic!("expected selected text")
+        };
+        assert_eq!(selected.text, r#"["FAILED example_test"]"#);
+        assert_eq!(
+            result.details.unwrap()["codeOperations"][0]["status"],
+            "failed"
+        );
     }
 
     #[tokio::test]

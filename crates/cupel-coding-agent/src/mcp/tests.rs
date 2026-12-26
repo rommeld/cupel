@@ -265,6 +265,47 @@ pub(super) async fn describe(session: &McpSession, query: &str) -> Value {
 
 #[tokio::test]
 #[ignore = "requires the pinned Monty runtime binary in CUPEL_TEST_MONTY"]
+async fn scripted_read_requires_a_current_read_grant_and_catalog_revision() {
+    let ((), requests) = with_fixture(&[("tracker", AuthMethod::None)], &["tracker"], |request| {
+        let result = match request.body["method"].as_str().unwrap() {
+            "server/discover" => json!({"supportedVersions": ["2026-07-28"], "capabilities": {"tools": {}}}),
+            "tools/list" => json!({"tools": [
+                {"name":"lookup","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object"}},
+                {"name":"mutate","annotations":{"readOnlyHint":false},"inputSchema":{"type":"object"}}
+            ]}),
+            "tools/call" => {
+                assert_eq!(request.body["params"]["name"], "lookup");
+                json!({"structuredContent":{"ok":true},"content":[]})
+            }
+            method => panic!("unexpected method {method}"),
+        };
+        FixtureReply::Send(Reply::json(json!({"jsonrpc":"2.0","id":request.body["id"],"result":result})))
+    }, async |mut registry| {
+        registry.servers.get_mut("tracker").unwrap().allow_read.insert("lookup".into());
+        let mut session = McpSession::discover(&registry, Path::new("/project"), &BTreeMap::new(), WorkspaceExecution::open()).await.unwrap();
+        session.set_worker_path(Some(std::env::var_os("CUPEL_TEST_MONTY").unwrap().into())).await;
+        let current = describe(&session, "").await;
+        let item = |name: &str| current["tools"].as_array().unwrap().iter().find(|tool| tool["name"].as_str().unwrap().contains(name)).unwrap();
+        let revision = item("_lookup__")["revision"].as_str().unwrap();
+        let alias = |name| item(name)["name"].as_str().unwrap();
+        let args = |name, revision| json!({"server":"tracker","name":alias(name),"revision":revision,"arguments":{}});
+        let cancel = CancellationToken::new();
+        assert!(session.scripted_read(args("_lookup__", "stale"), &cancel).await.is_err());
+        assert!(session.scripted_read(args("_mutate__", revision), &cancel).await.is_err());
+        let response = session.scripted_read(args("_lookup__", revision), &cancel).await.unwrap();
+        assert!(response.to_string().contains("\"ok\":true"), "{response}");
+    }).await;
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.body["method"] == "tools/call")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned Monty runtime binary in CUPEL_TEST_MONTY"]
 async fn code_mode_joins_dependent_reads_and_only_returns_the_selection() {
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRH0AAAAASUVORK5CYII=";
     let pending = tokio::sync::Notify::new();

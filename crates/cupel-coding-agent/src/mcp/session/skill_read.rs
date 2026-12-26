@@ -160,6 +160,17 @@ impl SessionSkills {
         (rows, false)
     }
 
+    pub(super) async fn read_listed(
+        &self,
+        session: &McpSession,
+        name: &str,
+        path: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<AgentToolResult, ToolError> {
+        self.read_inner(session, (Some(name), None, None), path, cancel, true)
+            .await
+    }
+
     pub(super) async fn read(
         &self,
         session: &McpSession,
@@ -169,8 +180,20 @@ impl SessionSkills {
         path: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<AgentToolResult, ToolError> {
+        self.read_inner(session, (name, server, uri), path, cancel, false)
+            .await
+    }
+
+    async fn read_inner(
+        &self,
+        session: &McpSession,
+        selection: (Option<&str>, Option<&str>, Option<&str>),
+        path: Option<&str>,
+        cancel: &CancellationToken,
+        listed_only: bool,
+    ) -> Result<AgentToolResult, ToolError> {
         let approval = self.approval_channel()?;
-        let (id, uri) = match (name, server, uri) {
+        let (id, uri) = match selection {
             (Some(name), None, None) => self
                 .aliases
                 .iter()
@@ -210,6 +233,9 @@ impl SessionSkills {
         let (entry, approved) = {
             let catalog = server.skills.lock().await;
             let entry = catalog.latest_entry(uri);
+            if listed_only && entry.is_none() {
+                return Err("listed MCP skill is no longer available".into());
+            }
             let approved = entry
                 .as_ref()
                 .is_some_and(|entry| catalog.is_approved(entry));
@@ -248,6 +274,9 @@ impl SessionSkills {
             None => uri.to_owned(),
         };
         let file = entry.resource(&resource);
+        if listed_only && file.is_err() {
+            return Err(SkillError::NotInManifest.into());
+        }
         let result = match file {
             Ok(file) => {
                 let cached = server.skills.lock().await.cached(file);

@@ -122,6 +122,9 @@ impl Sessions {
             "--thinking".to_string(),
             thinking.to_string(),
         ];
+        if self.app.freihaendig() {
+            args.push("--freihaendig".into());
+        }
         let note = if state.messages.is_empty() {
             format!("cupel {version} is installed - restarting")
         } else {
@@ -274,6 +277,74 @@ mod tests {
         assert_eq!(restart.args, args);
         let note = "cupel 99.0.0 is installed - restarting and resuming session";
         assert_eq!(restart.note, note);
+    }
+
+    #[test]
+    fn update_resumes_a_freihaendig_session_in_the_same_profile() {
+        let project = tempfile::tempdir().unwrap();
+        let mut app = with_history(project.path(), "cupel-9", 2);
+        app.meta.base_system_prompt =
+            "You are a coding assistant in cupel.\n\nAvailable tools:\n- code\n".into();
+        let restart = Sessions::new(app)
+            .restart(Path::new(BINARY), &version())
+            .unwrap();
+        assert_eq!(
+            restart.args,
+            [
+                "--model",
+                &model(),
+                "--thinking",
+                "high",
+                "--freihaendig",
+                "--resume",
+                "cupel-9"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_keeps_remote_skills_in_the_ui_and_out_of_code_requests() {
+        use cupel_coding_agent::{
+            bootstrap::DiscoveredMcp,
+            mcp::{Plugins, SessionOverrides},
+            skills::{Skill, SkillOrigin},
+        };
+
+        let mut app = test_app();
+        let base = "You are a coding assistant in cupel.\n\nAvailable tools:\n- code\n\nFixture instructions.";
+        app.meta.base_system_prompt = base.into();
+        app.agent.set_system_prompt(base.into());
+        app.on_event(crate::app::AppEvent::Startup(crate::startup::Event::Mcp(
+            Ok((
+                DiscoveredMcp {
+                    plugins: Plugins::default(),
+                    warnings: Vec::new(),
+                    skills: vec![
+                        Skill {
+                            name: "local-fixture".into(),
+                            description: "Find local instructions".into(),
+                            origin: SkillOrigin::Local {
+                                path: "/fixture/SKILL.md".into(),
+                            },
+                        },
+                        Skill {
+                            name: "remote-fixture".into(),
+                            description: "Find remote instructions".into(),
+                            origin: SkillOrigin::Mcp {
+                                server: "fixture".into(),
+                                uri: "skill://fixture/SKILL.md".into(),
+                            },
+                        },
+                    ],
+                },
+                SessionOverrides::default(),
+            )),
+        )))
+        .await;
+        app.refresh_mcp_skill_prompt();
+        assert_eq!(app.meta.skills.len(), 2);
+        assert_eq!(app.agent.state().system_prompt, base);
+        assert_eq!(app.meta.system_prompt(), base);
     }
 
     #[test]

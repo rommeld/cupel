@@ -72,6 +72,7 @@ pub type ToolError = Box<dyn std::error::Error + Send + Sync>;
 pub struct ToolFailure {
     pub reason: String,
     pub message: String,
+    pub details: Option<Value>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -89,7 +90,14 @@ impl AgentToolResult {
     #[must_use]
     pub fn from_tool_error(error: ToolError) -> Self {
         match error.downcast::<ToolFailure>() {
-            Ok(failure) => Self::failure(failure.message, Some(&failure.reason)),
+            Ok(failure) => {
+                let mut result = Self::failure(failure.message, Some(&failure.reason));
+                if let Some(Value::Object(mut details)) = failure.details {
+                    details.insert("failureReason".into(), Value::String(failure.reason));
+                    result.details = Some(Value::Object(details));
+                }
+                result
+            }
             Err(error) => Self::failure(error.to_string(), None),
         }
     }

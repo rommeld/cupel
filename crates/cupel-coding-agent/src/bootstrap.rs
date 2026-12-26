@@ -30,7 +30,7 @@ use crate::tools::{
     apply_patch::ApplyPatchTool,
     ask_user::{AskUserTool, QuestionReceiver},
     bash::BashTool,
-    explore::ExploreTool,
+    explore::{Actions, ExploreTool},
     grep::GrepTool,
     jobs::JobsTool,
     read::ReadTool,
@@ -73,6 +73,45 @@ impl Ingredients {
     #[must_use]
     pub fn system_prompt(&self) -> String {
         system_prompt::with_skill_catalog(&self.base_system_prompt, &self.skills)
+    }
+
+    pub fn use_freihaendig(
+        &mut self,
+        recorder: &crate::session::SessionRecorder,
+        cwd: &Path,
+    ) -> Result<(), &'static str> {
+        let reader = ReadTool::new(cwd).with_instructions(Arc::clone(&self.instructions));
+        let guard = Arc::clone(&self.hooks.guard);
+        let mut actions = code_actions(
+            cwd,
+            &recorder.source_observations(),
+            &recorder.jobs(),
+            &recorder.undo(),
+            guard,
+        );
+        actions.skills.clone_from(&self.skills);
+        actions.skill_policy = Some(recorder.remote_skill_policy());
+        recorder.bind_code_plugins(self.plugins.clone());
+        actions.plugins = Some(recorder.code_plugins());
+        let tool = workspace_code(cwd, reader, &recorder.source_observations(), actions)?;
+        let tool = match recorder.worker() {
+            Some(worker) => worker.code_tool(
+                tool,
+                self.hooks.guard.patterns(),
+                recorder.remote_skill_policy(),
+            ),
+            None => tool,
+        };
+        self.tools = vec![tool];
+        self.base_system_prompt = system_prompt::build(cwd, &["code"], &self.context_files, true);
+        Ok(())
+    }
+
+    pub fn block_freihaendig(&mut self, cwd: &Path, reason: &'static str) {
+        self.tools.clear();
+        self.base_system_prompt = system_prompt::build(cwd, &["code"], &self.context_files, true);
+        self.hooks.profile_problem = Some(reason);
+        self.warnings.push(reason.to_owned());
     }
 
     pub fn benchmark_bash_only(&mut self, cwd: &Path) -> Result<(), &'static str> {
@@ -368,6 +407,46 @@ fn coding_tools_with_reader(cwd: &Path, reader: ReadTool) -> Vec<Arc<dyn AgentTo
     workspace_tools(cwd, reader, None, &Arc::default(), &Arc::default())
 }
 
+pub(crate) fn workspace_code(
+    cwd: &Path,
+    reader: ReadTool,
+    observations: &Arc<SourceObservations>,
+    actions: Actions,
+) -> Result<Arc<dyn AgentTool>, &'static str> {
+    let worker = crate::mcp::worker::installed_path()
+        .ok_or("--freihaendig requires the pinned Monty worker beside the Cupel executable")?;
+    let grep = Arc::new(GrepTool::new(cwd, Arc::new(GrepSearch::new(cwd))).with_history_identity());
+    let reader = Arc::new(reader.with_observations(Arc::clone(observations)));
+    Ok(Arc::new(
+        ExploreTool::new(cwd, reader, grep, worker).with_actions(actions),
+    ))
+}
+
+pub(crate) fn code_actions(
+    cwd: &Path,
+    observations: &Arc<SourceObservations>,
+    jobs: &Arc<Jobs>,
+    undo: &Arc<crate::undo::UndoJournal>,
+    guard: Arc<BashGuard>,
+) -> Actions {
+    Actions {
+        tools: vec![
+            Arc::new(BashTool::new(cwd).with_jobs(Arc::clone(jobs))),
+            Arc::new(JobsTool::new(Arc::clone(jobs))),
+            Arc::new(
+                ApplyPatchTool::new(cwd)
+                    .with_observations(Arc::clone(observations))
+                    .with_undo(Arc::clone(undo))
+                    .observed_updates_only(),
+            ),
+        ],
+        guard,
+        skills: Vec::new(),
+        skill_policy: None,
+        plugins: None,
+    }
+}
+
 pub(crate) fn workspace_tools(
     cwd: &Path,
     reader: ReadTool,
@@ -397,7 +476,7 @@ pub(crate) fn workspace_tools(
 
 /// Session policy for tool calls, credentials, undo, and request history.
 pub struct SessionHooks {
-    guard: BashGuard,
+    guard: Arc<BashGuard>,
     loop_killer: LoopKiller,
     home: Option<PathBuf>,
     http: OnceLock<reqwest::Client>,
@@ -407,13 +486,14 @@ pub struct SessionHooks {
     refold_checkout: Option<String>,
     meter: Option<crate::usage::ResourceMeter>,
     request_metrics: bool,
+    profile_problem: Option<&'static str>,
 }
 
 impl SessionHooks {
     #[must_use]
     pub fn new(guard: BashGuard, loop_killer: LoopKiller, home: Option<PathBuf>) -> Self {
         Self {
-            guard,
+            guard: Arc::new(guard),
             loop_killer,
             home,
             http: OnceLock::new(),
@@ -423,6 +503,7 @@ impl SessionHooks {
             refold_checkout: None,
             meter: None,
             request_metrics: false,
+            profile_problem: None,
         }
     }
 
@@ -433,6 +514,10 @@ impl SessionHooks {
 
 #[async_trait]
 impl AgentHooks for SessionHooks {
+    async fn model_request_problem(&self) -> Option<String> {
+        self.profile_problem.map(str::to_owned)
+    }
+
     fn request_metrics(&self) -> bool {
         self.request_metrics
     }
@@ -507,7 +592,7 @@ impl AgentHooks for SessionHooks {
         }
         if !matches!(
             tool_call.name.as_str(),
-            "mcp" | "read" | "grep" | "ask_user"
+            "mcp" | "read" | "grep" | "ask_user" | "code"
         ) && self
             .skill_policy
             .as_ref()

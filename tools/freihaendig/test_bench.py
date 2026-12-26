@@ -8,6 +8,7 @@ import bench
 
 def trajectory_for(trial, *steps):
     bash_only = trial["variant"] == "bash"
+    code_only = trial["variant"] == "code"
     return {
         "schema_version": "ATIF-v1.7", "session_id": "session-" + trial["id"],
         "agent": {"name": "cupel", "model_name": trial["model"]},
@@ -17,8 +18,8 @@ def trajectory_for(trial, *steps):
             benchmark_environment={"revision": "a" * 40, "sha256": "b" * 64},
             thinking="medium", descriptive_prompt=trial["variant"] != "stock",
             resource_meter=trial["meter"], bash_foreground_only=bash_only,
-            tools=["bash"] if bash_only else sorted(bench.FULL_TOOLS),
-            tool_schema_sha256=("c" if bash_only else "d") * 64,
+            tools=["bash"] if bash_only else ["code"] if code_only else sorted(bench.FULL_TOOLS),
+            tool_schema_sha256=("c" if bash_only else "e" if code_only else "d") * 64,
         )},
         "steps": [{"source": "user", "message": bench.task_prompt(trial["task"])}, *steps],
     }
@@ -33,6 +34,80 @@ def tool_step(name, args, content, *, job=None, failed=False):
 
 
 class BenchmarkTest(unittest.TestCase):
+    def test_phase_two_requires_code_to_beat_the_frozen_reference_and_bash(self):
+        for reference, code_cost, expected in [("stock", 0.149, "stock"), ("bash", 0.149, "bash"), ("bash", 0.120, "code")]:
+            with self.subTest(reference=reference, code=code_cost), tempfile.TemporaryDirectory() as directory:
+                schedule = bench.plan("a" * 40, "b" * 64, phase=2, phase1_baseline=reference)
+                folder = Path(directory)
+                for trial in schedule["trials"]:
+                    root = folder / trial["id"]
+                    root.mkdir()
+                    variant = trial["variant"]
+                    value = bench.TASKS[trial["task"]][2]
+                    steps = []
+                    if trial["task"] == "tested-edit":
+                        (root / "tariffs.json").write_text('{"north":3,"south":9}')
+                    elif trial["task"] == "long-command":
+                        if variant == "code":
+                            call = tool_step("code", {"code": "None"}, value)
+                            call["observation"]["results"][0]["extra"]["host_operations"] = [
+                                dict(tool="bash", command="python3 inventory.py", status="completed", exitCode=0, output=value)]
+                            steps.append(call)
+                        else:
+                            steps.append(tool_step("bash", {"command": "python3 inventory.py"}, value))
+                    (root / "trajectory.json").write_text(json.dumps(trajectory_for(
+                        trial, *steps, {"source": "agent", "message": f"ANSWER: {value}"})))
+                    (root / "outcome.json").write_text(json.dumps({
+                        "exit_code": 0, "spend_usd": {"stock": 0.2, "bash": 0.15, "code": code_cost}[variant]}))
+                scored = bench.score(schedule, folder)
+                self.assertEqual(scored["reference"], (reference, False))
+                self.assertTrue(all(row["verified"] for row in scored["rows"]))
+                self.assertEqual(scored["baseline"], (expected, False))
+
+    def test_phase_two_scores_host_evidence_without_counting_it_as_model_calls(self):
+        schedule = bench.plan("a" * 40, "b" * 64, phase=2)
+        self.assertEqual(len(schedule["trials"]), 120)
+        self.assertEqual({(row["variant"], row["meter"]) for row in schedule["trials"]},
+                         {("stock", False), ("bash", False), ("code", False)})
+        trial = next(row for row in schedule["trials"] if row["variant"] == "code" and row["task"] == "long-command")
+        call = tool_step("code", {"code": "None"}, "2499950000")
+        evidence = call["observation"]["results"][0]["extra"]
+        trace = trajectory_for(trial, call, {"source": "agent", "message": "ANSWER: 2499950000"})
+        self.assertFalse(bench.summarize_trial(schedule, trial, {"exit_code": 0}, trace, None)["verified"])
+        evidence["host_operations"] = [dict(tool="bash", command="python3 inventory.py", status="completed", exitCode=0, output="2499950000")]
+        scored = bench.summarize_trial(schedule, trial, {"exit_code": 0}, trace, None)
+        self.assertTrue(scored["verified"])
+        self.assertEqual(scored["tools"], {"code": 1})
+        self.assertEqual(scored["host_operations"], {"bash": 1})
+        evidence.update(script_failed=True, script_failure_kind="syntax")
+        evidence["host_operations"].extend([
+            dict(tool="jobs", action="wait", wait_ms=250, status="completed"),
+            dict(tool="apply_patch", status="failed", categories=["stale_edit"]),
+        ])
+        scored = bench.summarize_trial(schedule, trial, {"exit_code": 0}, trace, None)
+        self.assertEqual(scored["polls"], 1)
+        self.assertEqual(scored["script_failure_kinds"], {"syntax": 1})
+        self.assertEqual(scored["failure_categories"], {"stale_edit": 1})
+
+    def test_scoring_counts_failed_managed_commands_once_per_job(self):
+        schedule = bench.plan("a" * 40, "b" * 64, phase=2)
+        trial = next(row for row in schedule["trials"] if row["variant"] == "code" and row["task"] == "known-file")
+        call = tool_step("code", {"code": "None"}, "false")
+        evidence = call["observation"]["results"][0]["extra"]
+        failed_job = dict(id="J1", state="exited", exit=dict(exitCode=7))
+        evidence["host_operations"] = [
+            dict(tool="bash", status="started", job=dict(id="J1")),
+            dict(tool="jobs", action="wait", status="completed", job=failed_job),
+            dict(tool="jobs", action="status", status="completed", job=failed_job),
+            dict(tool="jobs", action="wait", status="completed", job=dict(id="J2", state="timedOut")),
+        ]
+        trace = trajectory_for(trial, call, {"source": "agent", "message": "ANSWER: easton-24"})
+        row = bench.summarize_trial(schedule, trial, {"exit_code": 0}, trace, None)
+        self.assertTrue(row["verified"])
+        self.assertEqual(row["host_failures"], 2)
+        self.assertEqual(row["job_failures"], 2)
+        self.assertEqual(row["command_outcomes"], {"exit 7": 1, "timeout": 1})
+
     def test_comparison_does_not_resample_around_missing_spend(self):
         def row(spend):
             return dict(attempted=True, unavailable=False, verified=True, spend_usd=spend)

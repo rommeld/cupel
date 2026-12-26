@@ -137,10 +137,18 @@ fn append_environment(prompt: &mut String, cwd: &Path, context_files: &[ContextF
     ));
 }
 
+#[must_use]
+pub fn is_freihaendig(base: &str) -> bool {
+    base.starts_with("You are a coding assistant in cupel.\n\nAvailable tools:\n- code\n")
+}
+
 /// Append only skill metadata. Each origin has its own on-demand reader.
 #[must_use]
 pub fn with_skill_catalog(base: &str, skills: &[Skill]) -> String {
     let mut prompt = base.to_string();
+    if is_freihaendig(base) {
+        return prompt;
+    }
     let local = skills.iter().filter(|skill| skill.local_path().is_some());
     if local.clone().next().is_some() {
         prompt.push_str(
