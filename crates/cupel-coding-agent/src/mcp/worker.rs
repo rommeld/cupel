@@ -200,6 +200,25 @@ pub(crate) async fn run_script<F>(
 where
     F: Future<Output = Result<Value, RunError>> + Send,
 {
+    run_with_deadline(
+        path, budget, code, functions, stubs, cancel, RUN_BUDGET, dispatch,
+    )
+    .await
+}
+
+pub(crate) async fn run_with_deadline<F>(
+    path: &Path,
+    budget: Budget,
+    code: String,
+    functions: &[&str],
+    stubs: String,
+    cancel: &CancellationToken,
+    deadline: Duration,
+    dispatch: impl FnMut(String, Value) -> F + Send,
+) -> Result<Value, RunError>
+where
+    F: Future<Output = Result<Value, RunError>> + Send,
+{
     if code.len() > MAX_CODE_BYTES {
         return Err(RunError::CodeLimit);
     }
@@ -207,7 +226,7 @@ where
     tokio::select! {
         biased;
         () = cancel.cancelled() => Err(RunError::Cancelled),
-        result = time::timeout(RUN_BUDGET, execution) => result.unwrap_or(Err(RunError::Timeout)),
+        result = time::timeout(deadline, execution) => result.unwrap_or(Err(RunError::Timeout)),
     }
 }
 

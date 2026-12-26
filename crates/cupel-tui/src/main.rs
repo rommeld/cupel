@@ -97,6 +97,7 @@ struct CliArgs {
     resume: Option<ResumeTarget>,
     trajectory: Option<std::path::PathBuf>,
     benchmark_bash_only: bool,
+    freihaendig: bool,
 }
 
 /// Parameterized on the iterator (instead of reading `args`
@@ -109,6 +110,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<CliArgs, String> {
         resume: None,
         trajectory: None,
         benchmark_bash_only: false,
+        freihaendig: false,
     };
     let mut iter = args.peekable();
     while let Some(arg) = iter.next() {
@@ -122,6 +124,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<CliArgs, String> {
             }
             "--plain" => parsed.plain = true,
             "--benchmark-bash-only" => parsed.benchmark_bash_only = true,
+            "--freihaendig" => parsed.freihaendig = true,
             "--trajectory" => {
                 let path = iter
                     .next_if(|next| !next.is_empty() && !next.starts_with('-'))
@@ -142,7 +145,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<CliArgs, String> {
             }
             "--help" | "-h" => {
                 let mut help = String::from(
-                    "usage: cupel [--model <id>] [--thinking off|minimal|low|medium|high|xhigh|max (default: medium; high for codex/gpt-6-sol)] [--resume [\"prompt search\"]] [--plain] [--trajectory <path>]\n       cupel mcp add <name> -- <command> [args...]\n       cupel mcp add <name> --url <https-url> [options] (see cupel mcp add --help)\n\n--trajectory <path>  Export ATIF v1.7 to a new file. Requires non-terminal stdin.\n\navailable models:\n",
+                    "usage: cupel [--model <id>] [--thinking off|minimal|low|medium|high|xhigh|max (default: medium; high for codex/gpt-6-sol)] [--resume [\"prompt search\"]] [--plain] [--freihaendig] [--trajectory <path>]\n       cupel mcp add <name> -- <command> [args...]\n       cupel mcp add <name> --url <https-url> [options] (see cupel mcp add --help)\n\n--trajectory <path>  Export ATIF v1.7 to a new file. Requires non-terminal stdin.\n\navailable models:\n",
                 );
                 // Built ins + models.json layers, deliberately not the
                 // ollama probe because help must be instant and never touch the
@@ -257,6 +260,11 @@ async fn run() -> Result<Option<cupel_tui::sessions::Restart>, AppError> {
         ));
     }
     let use_plain = use_plain_mode(&args, stdin_is_terminal, std::io::stdout().is_terminal());
+    if args.freihaendig && args.benchmark_bash_only {
+        return Err(AppError::Arguments(
+            "--freihaendig and --benchmark-bash-only are mutually exclusive".into(),
+        ));
+    }
     if args.benchmark_bash_only
         && (!protected || args.trajectory.is_none() || args.resume.is_some())
     {
@@ -423,6 +431,11 @@ async fn run() -> Result<Option<cupel_tui::sessions::Restart>, AppError> {
         &model.id,
     );
     ingredients.bind_session(&recorder, &cwd);
+    if args.freihaendig {
+        ingredients
+            .use_freihaendig(&recorder, &cwd)
+            .map_err(|error| AppError::Session(error.into()))?;
+    }
     if args.benchmark_bash_only {
         ingredients
             .benchmark_bash_only(&cwd)

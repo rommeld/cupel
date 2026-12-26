@@ -159,6 +159,11 @@ impl Runtime {
         .map_err(invalid)?;
         let recorder = SessionRecorder::new(config.home.clone(), &cwd, id, &model.id);
         ingredients.bind_session(&recorder, &cwd);
+        if config.freihaendig {
+            ingredients
+                .use_freihaendig(&recorder, &cwd)
+                .map_err(invalid)?;
+        }
         let preset = ingredients.settings.presets.get(DEFAULT_PRESET);
         let mut options = AgentOptions::new(model.clone(), registry);
         options.system_prompt = ingredients.system_prompt();

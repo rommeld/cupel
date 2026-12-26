@@ -2,7 +2,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use cupel_agent::types::{AgentTool, AgentToolResult, ToolError, ToolUpdateFn};
+use cupel_agent::types::{AgentTool, AgentToolResult, ToolError, ToolExecutionMode, ToolUpdateFn};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -29,6 +29,11 @@ pub(crate) enum Request {
     ForegroundBash {
         id: String,
         args: Value,
+    },
+    Code {
+        id: String,
+        args: Value,
+        deny: Vec<String>,
     },
     Hook {
         name: String,
@@ -123,6 +128,20 @@ impl Client {
             client: Arc::clone(self),
             schema,
             foreground_bash: false,
+            code_deny: None,
+        })
+    }
+
+    pub(crate) fn code_tool(
+        self: &Arc<Self>,
+        schema: Arc<dyn AgentTool>,
+        deny: Vec<String>,
+    ) -> Arc<dyn AgentTool> {
+        Arc::new(RemoteTool {
+            client: Arc::clone(self),
+            schema,
+            foreground_bash: false,
+            code_deny: Some(deny),
         })
     }
 
@@ -131,6 +150,7 @@ impl Client {
             client: Arc::clone(self),
             schema: Arc::new(crate::tools::bash::BashTool::foreground_only(cwd)),
             foreground_bash: true,
+            code_deny: None,
         })
     }
 }
@@ -139,6 +159,7 @@ struct RemoteTool {
     client: Arc<Client>,
     schema: Arc<dyn AgentTool>,
     foreground_bash: bool,
+    code_deny: Option<Vec<String>>,
 }
 
 #[async_trait::async_trait]
@@ -155,6 +176,9 @@ impl AgentTool for RemoteTool {
     fn describe_call(&self, args: &Value) -> String {
         self.schema.describe_call(args)
     }
+    fn execution_mode(&self) -> Option<ToolExecutionMode> {
+        self.schema.execution_mode()
+    }
     async fn execute(
         &self,
         tool_call_id: &str,
@@ -163,7 +187,13 @@ impl AgentTool for RemoteTool {
         _: Option<ToolUpdateFn>,
     ) -> Result<AgentToolResult, ToolError> {
         let id = tool_call_id.into();
-        let call = if self.foreground_bash {
+        let call = if let Some(deny) = &self.code_deny {
+            Request::Code {
+                id,
+                args,
+                deny: deny.clone(),
+            }
+        } else if self.foreground_bash {
             Request::ForegroundBash { id, args }
         } else {
             Request::Tool {
@@ -186,6 +216,10 @@ struct Worker {
     observations: Arc<SourceObservations>,
     undo: Arc<UndoJournal>,
     hooks: HookRunner,
+    code_instructions: tokio::sync::OnceCell<(
+        Arc<Mutex<crate::instruction_cache::InstructionCache>>,
+        Vec<crate::skills::Skill>,
+    )>,
 }
 
 impl Worker {
@@ -194,6 +228,39 @@ impl Worker {
             Request::ForegroundBash { id, args } => {
                 let result = crate::tools::bash::BashTool::foreground_only(&self.cwd)
                     .with_jobs(Arc::clone(&self.jobs))
+                    .execute(&id, args, CancellationToken::new(), None)
+                    .await?;
+                Ok(serde_json::to_value(result)?)
+            }
+            Request::Code { id, args, deny } => {
+                let (guard, _) = crate::guard::BashGuard::new(&deny);
+                let mut actions = crate::bootstrap::code_actions(
+                    &self.cwd,
+                    &self.observations,
+                    &self.jobs,
+                    &self.undo,
+                    Arc::new(guard),
+                );
+                let (instructions, skills) = self
+                    .code_instructions
+                    .get_or_init(|| async {
+                        let (skills, _) = crate::skills::discover(None, &self.cwd);
+                        let roots = crate::resources::roots_for(None, &self.cwd);
+                        let (cache, _, _) =
+                            crate::instruction_cache::InstructionCache::load(&roots, &skills).await;
+                        (Arc::new(Mutex::new(cache)), skills)
+                    })
+                    .await;
+                let reader = crate::tools::read::ReadTool::new(&self.cwd)
+                    .with_instructions(Arc::clone(instructions));
+                actions.skills.clone_from(skills);
+                let tool = crate::bootstrap::workspace_code(
+                    &self.cwd,
+                    reader,
+                    &self.observations,
+                    actions,
+                )?;
+                let result = tool
                     .execute(&id, args, CancellationToken::new(), None)
                     .await?;
                 Ok(serde_json::to_value(result)?)
@@ -258,6 +325,7 @@ pub async fn serve() -> io::Result<()> {
         observations: Arc::default(),
         undo: crate::undo::shared(Some(&session), &cwd),
         hooks: HookRunner::new(vec![cwd.join(".cupel")], &id, &session, &cwd),
+        code_instructions: tokio::sync::OnceCell::new(),
         cwd,
     };
     let (mut input, mut output) = (tokio::io::stdin(), tokio::io::stdout());

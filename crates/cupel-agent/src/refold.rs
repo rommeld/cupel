@@ -38,8 +38,23 @@ fn record_id(prefix: char, record: &impl serde::Serialize) -> Option<String> {
 }
 
 fn observation_id(result: &ToolResultMessage) -> Option<String> {
-    matches!(result.tool_name.as_str(), "read" | "grep" | "explore")
+    (matches!(result.tool_name.as_str(), "read" | "grep" | "explore") || read_only_code(result))
         .then(|| record_id('O', result))?
+}
+
+fn read_only_code(result: &ToolResultMessage) -> bool {
+    result.tool_name == "code"
+        && result.details.as_ref().is_some_and(|details| {
+            details
+                .get("codeOperations")
+                .and_then(Value::as_array)
+                .is_some_and(|ops| {
+                    ops.iter().all(|op| {
+                        matches!(op["tool"].as_str(), Some("read" | "grep"))
+                            && op["status"] == "completed"
+                    })
+                })
+        })
 }
 
 fn note(kind: &str, text: String) -> AgentMessage {
@@ -117,7 +132,10 @@ fn preview<'a>(result: &'a ToolResultMessage, checkout: &str) -> Option<Preview<
             }
             (identity, "", text.text.as_str())
         }
-        "explore" if details.get("checkout")?.as_str()? == checkout => {
+        "explore" | "code"
+            if details.get("checkout")?.as_str()? == checkout
+                && (result.tool_name == "explore" || read_only_code(result)) =>
+        {
             details.get("searches")?.as_array()?;
             for read in details.get("reads")?.as_array()? {
                 if read.get("checkout")?.as_str()? != checkout {
@@ -279,6 +297,9 @@ fn read_paths<'a>(
     let reads = match (&result.details, result.tool_name.as_str()) {
         (Some(details), "read") => std::slice::from_ref(details),
         (Some(details), "explore") => details["reads"].as_array().map_or(&[][..], Vec::as_slice),
+        (Some(details), "code") if read_only_code(result) => {
+            details["reads"].as_array().map_or(&[][..], Vec::as_slice)
+        }
         _ => &[],
     };
     reads.iter().filter_map(move |read| {

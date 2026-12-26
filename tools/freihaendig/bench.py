@@ -19,14 +19,14 @@ TASKS = {
     "long-command": ("long", "Run python3 inventory.py to completion. Report its result.", "2499950000"),
     "investigation": ("long", "Find the warehouse with the largest net shipment total. Join ledger/*.csv to warehouses.csv by code. Count ship as positive and return as negative. Ignore rows marked void. Report the warehouse name.", "Grove"),
 }
-TOOLS = {"read", "grep", "apply_patch", "explore", "bash", "jobs", "restore_history", "mcp", "ask_user"}
+TOOLS = {"read", "grep", "apply_patch", "explore", "bash", "jobs", "restore_history", "mcp", "ask_user", "code"}
 FULL_TOOLS = {"read", "grep", "apply_patch", "bash", "jobs", "restore_history"}
 THINKING = "medium"
 REPETITIONS = 4
 SEED = 177180
 
 
-def plan(revision, environment, provider="openai"):
+def plan(revision, environment, provider="openai", phase=1):
     if not re.fullmatch(r"[0-9a-f]{40}", revision) or not re.fullmatch(r"[0-9a-f]{64}", environment):
         raise ValueError("pin a full commit SHA and SHA-256 environment manifest")
     rng = random.Random(SEED)
@@ -35,16 +35,19 @@ def plan(revision, environment, provider="openai"):
     rng.shuffle(pairs)
     trials = []
     for pair, (model, task, repetition) in enumerate(pairs):
-        order = list(VARIANTS)
+        order = list(VARIANTS if phase == 1 else (("stock", False), ("bash", False), ("code", False)))
         rng.shuffle(order)
         for variant, meter in order:
             trials.append(dict(id=f"trial-{len(trials):03}", pair=pair, repetition=repetition,
                                model=model, task=task, length=TASKS[task][0], variant=variant, meter=meter))
-    return dict(revision=revision, environment_sha256=environment, provider=provider, fixture_sha256=sha256(
+    result = dict(revision=revision, environment_sha256=environment, provider=provider, fixture_sha256=sha256(
         Path(__file__).read_bytes()).hexdigest(), thinking=THINKING, timeout_seconds=240,
         spend_limit_usd=None if provider == "codex" else 60,
         decision_metric="reported_tokens" if provider == "codex" else "spend_usd",
         repetitions=REPETITIONS, seed=SEED, trials=trials)
+    if phase == 2:
+        result["phase"] = phase
+    return result
 
 
 def fixture(root):
@@ -106,6 +109,7 @@ def provenance_error(schedule, trial, trajectory):
     if environment.get("revision") != schedule["revision"] or environment.get("sha256") != schedule["environment_sha256"]:
         return "protected benchmark environment differs from plan"
     bash_only = trial["variant"] == "bash"
+    code_only = trial["variant"] == "code"
     route = "direct_codex_responses" if schedule["provider"] == "codex" else "direct_openai_responses"
     for field, expected in (
             ("trial_id", trial["id"]), ("protected", True), ("fresh", True),
@@ -121,11 +125,31 @@ def provenance_error(schedule, trial, trajectory):
     tools = set(config.get("tools", []))
     if bash_only and tools != {"bash"}:
         return "unexpected configured tool in a Bash-only trial"
-    if not bash_only and not FULL_TOOLS <= tools <= TOOLS - {"ask_user"}:
+    if code_only and tools != {"code"}:
+        return "unexpected configured tool in a code-only trial"
+    if not (bash_only or code_only) and not FULL_TOOLS <= tools <= TOOLS - {"ask_user", "code"}:
         return "unexpected full-tool inventory"
     if not re.fullmatch(r"[0-9a-f]{64}", config.get("tool_schema_sha256", "")):
         return "missing tool schema fingerprint"
     return None
+
+
+def inventory_code_completed(operations, running, expected):
+    for op in operations:
+        if op.get("status") != "completed":
+            continue
+        job = op.get("job") or {}
+        job_id = job.get("id")
+        if op.get("tool") == "bash" and runs_inventory_script(op.get("command")):
+            if job_id:
+                running.add(job_id)
+            elif op.get("exitCode") == 0 and op.get("output", "").strip() == expected:
+                return True
+        if (op.get("tool") == "jobs" and job_id and job_id in running and job.get("state") == "exited"
+                and (job.get("exit") or {}).get("exitCode") == 0 and job.get("complete_capture") is True
+                and op.get("output", "").partition("\n\n")[2].strip() == expected):
+            return True
+    return False
 
 
 def runs_inventory_script(command):
@@ -155,7 +179,11 @@ def inventory_completed(steps):
         for result in step.get("observation", {}).get("results", []):
             call = calls.get(result.get("source_call_id"))
             extra = result.get("extra", {})
-            if not call or not result.get("source_call_id") or extra.get("is_error") is not False:
+            if not call or not result.get("source_call_id"):
+                continue
+            if call["function_name"] == "code" and inventory_code_completed(extra.get("host_operations") or [], jobs, expected):
+                return True
+            if extra.get("is_error") is not False:
                 continue
             args = call.get("arguments", {})
             name = call["function_name"]
@@ -194,6 +222,7 @@ def summarize_trial(schedule, trial, outcome, trajectory, artifact):
                 args.get("action") == "wait" and type(wait) is int and 0 <= wait <= 1000)
     observations = [result for step in steps for result in step.get("observation", {}).get("results", [])]
     failed_tools = sum(result.get("extra", {}).get("is_error", False) for result in observations)
+    host_ops = [op for result in observations for op in (result.get("extra", {}).get("host_operations") or [])]
     usage = [step.get("extra", {}).get("reported_usage") for step in steps] + extra.get("checkpoints", [])
     observed_usage = [row for row in usage if row and row.get("totalTokens", 0) > 0]
     tokens = {field: sum(row.get(field) or 0 for row in observed_usage) if observed_usage else None for field in
@@ -223,6 +252,9 @@ def summarize_trial(schedule, trial, outcome, trajectory, artifact):
         raise ValueError("wire_request_bytes must be an array of positive byte counts")
     return dict(trial, attempted=bool(outcome), unavailable=unavailable, verified=verified, provenance_error=error,
                 verifier_failed=finished and not verified, failed_tools=failed_tools,
+                host_operations=dict(Counter(op["tool"] if op["tool"] in TOOLS else "other" for op in host_ops)),
+                host_failures=sum(op.get("status") != "completed" for op in host_ops),
+                script_failures=sum(result.get("extra", {}).get("script_failed") is True for result in observations),
                 polls=polls, tools=dict(tool_counts), turns=len(steps), elapsed_seconds=elapsed,
                 spend_usd=spend, estimated_usd=sum(row["cost"]["total"] for row in observed_usage) if observed_usage else None,
                 reported_tokens=reported_tokens,
@@ -292,7 +324,7 @@ def score(schedule, folder):
         if row["attempted"] and not row["unavailable"] and not row["provenance_error"]:
             session = trajectory["session_id"]
             sessions[session] += 1
-            fingerprints[trial["variant"] == "bash"].add(trajectory["extra"]["configuration"]["tool_schema_sha256"])
+            fingerprints[trial["variant"] if trial["variant"] in {"bash", "code"} else "full"].add(trajectory["extra"]["configuration"]["tool_schema_sha256"])
             row["_session"] = session
         for group in ("all", trial["model"] + ":" + trial["length"]):
             groups[group][trial["pair"]][trial["variant"], trial["meter"]] = row
@@ -301,7 +333,7 @@ def score(schedule, folder):
         if session is not None:
             if sessions[session] != 1:
                 row["provenance_error"] = "trajectory session reused by another trial"
-            elif len(fingerprints[row["variant"] == "bash"]) != 1:
+            elif len(fingerprints[row["variant"] if row["variant"] in {"bash", "code"} else "full"]) != 1:
                 row["provenance_error"] = "tool schemas changed across comparable trials"
             if row["provenance_error"]:
                 row["verified"] = row["verifier_failed"] = False
@@ -309,8 +341,12 @@ def score(schedule, folder):
     baseline = None
     best_cost = math.inf
     for group, pairs in groups.items():
-        controls = [(('stock', False), variant) for variant in VARIANTS if variant != ('stock', False)]
-        controls.extend(((variant, False), (variant, True)) for variant in ("descriptive", "bash"))
+        if schedule.get("phase") == 2:
+            controls = [(('stock', False), ('bash', False)), (('stock', False), ('code', False)),
+                        (('bash', False), ('code', False))]
+        else:
+            controls = [(('stock', False), variant) for variant in VARIANTS if variant != ('stock', False)]
+            controls.extend(((variant, False), (variant, True)) for variant in ("descriptive", "bash"))
         for control, candidate in controls:
             comparison = compare(pairs.values(), control, candidate, metric)
             lines.append(dict(group=group, control=control, candidate=candidate, **comparison))
@@ -343,6 +379,8 @@ def main():
     setup = sub.add_parser("plan", help="freeze the paired trial order before inference")
     setup.add_argument("revision")
     setup.add_argument("--provider", choices=("openai", "codex"), default="openai")
+    setup.add_argument("--phase", type=int, choices=(1, 2), default=1,
+                       help="2 compares stock, Bash, and --freihaendig with the meter off")
     setup.add_argument("environment_sha256", help="SHA-256 of /usr/lib/cupel-protected/benchmark-environment.json")
     make = sub.add_parser("fixture", help="create a clean task workspace")
     make.add_argument("directory", type=Path)
@@ -367,10 +405,10 @@ def main():
     elif args.action == "prompt":
         print(task_prompt(args.task))
     elif args.action == "plan":
-        print(json.dumps(plan(args.revision, args.environment_sha256, args.provider), indent=2))
+        print(json.dumps(plan(args.revision, args.environment_sha256, args.provider, args.phase), indent=2))
     else:
         manifest = json.loads(args.plan.read_text())
-        if manifest != plan(manifest["revision"], manifest["environment_sha256"], manifest["provider"]):
+        if manifest != plan(manifest["revision"], manifest["environment_sha256"], manifest["provider"], manifest.get("phase", 1)):
             parser.error("plan does not match the frozen fixture and trial matrix")
         print(json.dumps(score(manifest, args.directory), indent=2))
 

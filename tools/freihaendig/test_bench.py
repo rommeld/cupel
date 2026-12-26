@@ -8,6 +8,7 @@ import bench
 
 def trajectory_for(trial, *steps):
     bash_only = trial["variant"] == "bash"
+    code_only = trial["variant"] == "code"
     return {
         "schema_version": "ATIF-v1.7", "session_id": "session-" + trial["id"],
         "agent": {"name": "cupel", "model_name": trial["model"]},
@@ -17,8 +18,8 @@ def trajectory_for(trial, *steps):
             benchmark_environment={"revision": "a" * 40, "sha256": "b" * 64},
             thinking="medium", descriptive_prompt=trial["variant"] != "stock",
             resource_meter=trial["meter"], bash_foreground_only=bash_only,
-            tools=["bash"] if bash_only else sorted(bench.FULL_TOOLS),
-            tool_schema_sha256=("c" if bash_only else "d") * 64,
+            tools=["bash"] if bash_only else ["code"] if code_only else sorted(bench.FULL_TOOLS),
+            tool_schema_sha256=("c" if bash_only else "e" if code_only else "d") * 64,
         )},
         "steps": [{"source": "user", "message": bench.task_prompt(trial["task"])}, *steps],
     }
@@ -33,6 +34,22 @@ def tool_step(name, args, content, *, job=None, failed=False):
 
 
 class BenchmarkTest(unittest.TestCase):
+    def test_phase_two_scores_host_evidence_without_counting_it_as_model_calls(self):
+        schedule = bench.plan("a" * 40, "b" * 64, phase=2)
+        self.assertEqual(len(schedule["trials"]), 120)
+        self.assertEqual({(row["variant"], row["meter"]) for row in schedule["trials"]},
+                         {("stock", False), ("bash", False), ("code", False)})
+        trial = next(row for row in schedule["trials"] if row["variant"] == "code" and row["task"] == "long-command")
+        call = tool_step("code", {"code": "None"}, "2499950000")
+        evidence = call["observation"]["results"][0]["extra"]
+        trace = trajectory_for(trial, call, {"source": "agent", "message": "ANSWER: 2499950000"})
+        self.assertFalse(bench.summarize_trial(schedule, trial, {"exit_code": 0}, trace, None)["verified"])
+        evidence["host_operations"] = [dict(tool="bash", command="python3 inventory.py", status="completed", exitCode=0, output="2499950000")]
+        scored = bench.summarize_trial(schedule, trial, {"exit_code": 0}, trace, None)
+        self.assertTrue(scored["verified"])
+        self.assertEqual(scored["tools"], {"code": 1})
+        self.assertEqual(scored["host_operations"], {"bash": 1})
+
     def test_comparison_does_not_resample_around_missing_spend(self):
         def row(spend):
             return dict(attempted=True, unavailable=False, verified=True, spend_usd=spend)

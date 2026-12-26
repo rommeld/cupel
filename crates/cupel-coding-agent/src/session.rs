@@ -344,6 +344,7 @@ pub struct SessionRecorder {
     jobs: std::sync::Arc<crate::jobs::Jobs>,
     mcp_artifacts: std::sync::Arc<ArtifactStore>,
     remote_skill_policy: std::sync::Arc<SkillPolicy>,
+    code_plugins: std::sync::Arc<std::sync::RwLock<crate::mcp::Plugins>>,
 }
 
 impl SessionRecorder {
@@ -393,6 +394,7 @@ impl SessionRecorder {
             jobs: std::sync::Arc::new(crate::jobs::Jobs::default()),
             mcp_artifacts: std::sync::Arc::default(),
             remote_skill_policy: std::sync::Arc::default(),
+            code_plugins: std::sync::Arc::default(),
             path,
             file: None,
             persistence_error: None,
@@ -456,6 +458,16 @@ impl SessionRecorder {
 
     pub(crate) fn remote_skill_policy(&self) -> std::sync::Arc<SkillPolicy> {
         std::sync::Arc::clone(&self.remote_skill_policy)
+    }
+
+    pub fn bind_code_plugins(&self, plugins: crate::mcp::Plugins) {
+        if let Ok(mut current) = self.code_plugins.write() {
+            *current = plugins;
+        }
+    }
+
+    pub(crate) fn code_plugins(&self) -> std::sync::Arc<std::sync::RwLock<crate::mcp::Plugins>> {
+        std::sync::Arc::clone(&self.code_plugins)
     }
 
     /// Remote instructions may still influence the session after compaction.

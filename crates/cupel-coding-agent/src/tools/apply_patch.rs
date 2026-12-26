@@ -95,6 +95,7 @@ pub struct ApplyPatchTool {
     cwd: PathBuf,
     undo: Option<Arc<crate::undo::UndoJournal>>,
     observations: Option<Arc<SourceObservations>>,
+    observed_updates_only: bool,
 }
 
 impl ApplyPatchTool {
@@ -104,7 +105,13 @@ impl ApplyPatchTool {
             cwd: cwd.into(),
             undo: None,
             observations: None,
+            observed_updates_only: false,
         }
+    }
+
+    pub(crate) fn observed_updates_only(mut self) -> Self {
+        self.observed_updates_only = true;
+        self
     }
 
     #[must_use]
@@ -437,6 +444,23 @@ impl AgentTool for ApplyPatchTool {
         if hunks.is_empty() {
             return Err("No files were modified.".into());
         }
+        if self.observed_updates_only
+            && (self.undo.is_none()
+                || hunks.iter().any(|hunk| {
+                    !matches!(
+                        hunk,
+                        Hunk::UpdateFile {
+                            move_path: None,
+                            ..
+                        }
+                    )
+                }))
+        {
+            return Err(
+                "Scripted patches require an undo journal and may only update existing files"
+                    .into(),
+            );
+        }
 
         // Lock every file the patch touches, in one global order, before
         // reading anything, the verify step must see the same bytes the
@@ -454,6 +478,17 @@ impl AgentTool for ApplyPatchTool {
         let expected = self
             .preconditions(&hunks, &args.expected_observations)
             .await?;
+        if self.observed_updates_only {
+            let checkout = tokio::fs::canonicalize(&self.cwd).await?;
+            for hunk in &hunks {
+                let path = resolve_to_root(hunk.path(), &self.cwd);
+                if !expected.contains_key(&path)
+                    || !tokio::fs::canonicalize(&path).await?.starts_with(&checkout)
+                {
+                    return Err("Scripted patches require a current observation for every file inside the checkout".into());
+                }
+            }
+        }
         let mut changes: Vec<Change> = Vec::with_capacity(hunks.len());
         for hunk in &hunks {
             changes.push(self.verify(hunk, &expected).await?);

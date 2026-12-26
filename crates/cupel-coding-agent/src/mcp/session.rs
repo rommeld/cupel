@@ -911,6 +911,56 @@ impl McpSession {
         }
     }
 
+    pub(super) async fn scripted_read(
+        &self,
+        args: Value,
+        cancel: &CancellationToken,
+    ) -> Result<Value, RunError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Read {
+            server: String,
+            revision: String,
+            name: String,
+            arguments: Value,
+        }
+        let Read {
+            server: id,
+            revision,
+            name,
+            arguments,
+        } = serde_json::from_value(args).map_err(|_error| RunError::Arguments)?;
+        let Some(ServerState::Ready(server)) = self.servers.get(&id).map(Arc::as_ref) else {
+            return Err(RunError::Denied);
+        };
+        if self.skills.policy().active() || !self.project_allows(server) {
+            return Err(RunError::Denied);
+        }
+        let live = self.live_registry();
+        let reads = self.read_permissions(
+            &id,
+            server,
+            live.allow_read(&id, server).ok_or(RunError::Denied)?,
+        );
+        let snapshot = server.snapshot()?;
+        if snapshot.revision.as_deref() != Some(&revision) {
+            return Err(RunError::StaleCatalog);
+        }
+        let tool = snapshot
+            .tools
+            .iter()
+            .find(|tool| tool.alias() == name && tool.wire().read_only() && reads.allows(tool))
+            .ok_or(RunError::Denied)?;
+        let outcomes = CallOutcomes::default();
+        let required = [tool];
+        let result = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(RunError::Cancelled),
+            result = time::timeout(ATTEMPT_BUDGET, self.call_read(&id, server, &snapshot, &required, arguments, &outcomes)) => result.map_err(|_elapsed| RunError::Timeout)??,
+        };
+        RunBlocks::new()?.project(result)
+    }
+
     async fn call_read(
         &self,
         id: &str,

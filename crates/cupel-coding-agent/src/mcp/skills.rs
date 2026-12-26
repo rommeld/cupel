@@ -51,8 +51,9 @@ impl SkillPolicy {
 
 pub(crate) fn is_remote_skill_result(message: &AgentMessage) -> bool {
     matches!(message, AgentMessage::Llm(Message::ToolResult(result))
-        if result.tool_name == "mcp" && result.details.as_ref().is_some_and(|details|
-            details.get(RESULT_ORIGIN).is_some()))
+        if result.details.as_ref().is_some_and(|details|
+            (result.tool_name == "mcp" && details.get(RESULT_ORIGIN).is_some())
+                || (result.tool_name == "code" && details["remoteCodeSkill"] == true)))
 }
 
 #[derive(Debug, Error)]

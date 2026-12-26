@@ -375,6 +375,18 @@ impl Plugins {
         Some(Arc::clone(session) as Arc<dyn AgentTool>)
     }
 
+    pub(crate) async fn scripted_read(
+        &self,
+        args: serde_json::Value,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<serde_json::Value, super::worker::RunError> {
+        self.0
+            .as_ref()
+            .ok_or(super::worker::RunError::Denied)?
+            .scripted_read(args, cancel)
+            .await
+    }
+
     pub(crate) fn bind(&self, recorder: &SessionRecorder) {
         if let Some(session) = &self.0 {
             session.bind_artifacts(recorder.mcp_artifacts());

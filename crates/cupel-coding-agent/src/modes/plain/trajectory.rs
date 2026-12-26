@@ -100,6 +100,7 @@ impl Configuration {
             benchmark_environment,
             thinking: agent.effective_thinking_level(),
             descriptive_prompt: bash_foreground_only
+                || tools.iter().any(|(name, ..)| name == "code")
                 || meta.settings.experiment("descriptivePrompt"),
             resource_meter: meta.settings.experiment("resourceMeter"),
             tool_schema_sha256: crate::source_observations::hex(&Sha256::digest(
@@ -323,6 +324,12 @@ impl Trajectory {
                     let mut extra = json!({"is_error": is_error});
                     if let Some(job) = job_evidence(tool_name, result.details.as_ref()) {
                         extra["job"] = job;
+                    }
+                    if tool_name == "code"
+                        && let Some(details) = &result.details
+                    {
+                        extra["host_operations"] = details["codeOperations"].clone();
+                        extra["script_failed"] = details["scriptFailed"].clone();
                     }
                     observation.results.push(json!({
                         "source_call_id": tool_call_id,
