@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use cupel_agent::types::{AgentTool, AgentToolResult, ToolError};
+use cupel_agent::types::{AgentTool, AgentToolResult};
 use cupel_core::types::{TextContent, ToolResultContent};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -9,19 +9,11 @@ use tokio_util::sync::CancellationToken;
 use super::Sources;
 use crate::mcp::worker::RunError;
 
-pub(super) const NAMES: &[&str] = &[
-    "grep",
-    "read",
-    "bash",
-    "jobs",
-    "apply_patch",
-    "skills",
-    "mcp_describe",
-    "read_skill",
-    "mcp_read",
-];
+pub(super) const WORKSPACE_NAMES: &[&str] =
+    &["grep", "read", "bash", "jobs", "apply_patch", "skills"];
+pub(super) const MCP_NAMES: &[&str] = &["mcp_describe", "read_skill", "mcp_read"];
 pub(super) const DESCRIPTION: &str = "Stateless Monty Python. Call grep({pattern,...}), read({path,...}), bash({command,timeout,...}), jobs({action,id,...}), apply_patch({input,expectedObservations}), or skills({query}), each with one dict. Return the final expression. Read returns text and the live observation ID as observation; grep returns hits. Shell and patch return {ok,text,details}. Patches require observed existing files. Do not edit for review or advice. Shell effects cannot be undone.";
-pub(super) const MCP_DESCRIPTION: &str = "Stateless Monty Python. Use grep({pattern,...}), read({path,...}), bash({command,timeout,...}), jobs({action,id,...}), apply_patch({input,expectedObservations}), skills({query}), mcp_describe({query}), or read_skill({name}), each with one dict. Return the final expression. Read returns text and a live observation ID as observation. Patches require observed existing files. Shell effects cannot be undone. Remote skills require approval. For a granted MCP read, use mcp_read({server,name,revision,arguments}) as the only host call in its script. Remote writes are unavailable in scripts.";
+pub(super) const MCP_DESCRIPTION: &str = "Stateless Monty Python. Default workspace scope supports grep, read, bash, jobs, apply_patch, and skills. Pass scope: mcp for one remote operation: mcp_describe({query}), read_skill({name,path?}), or mcp_read({server,name,revision,arguments}). Remote skills must be listed and approved. MCP scope has no workspace operations. Return the final expression. Patches require current observations. Shell effects cannot be undone.";
 pub(super) const STUBS: &str = "
 from typing import Any
 def bash(args: dict[str, Any], /) -> dict[str, Any]: ...
@@ -101,14 +93,18 @@ impl Actions {
                 "mcp"
             }
             "read_skill" => {
-                if args.as_object().is_none_or(|object| {
-                    object
-                        .keys()
-                        .any(|key| !matches!(key.as_str(), "name" | "server" | "uri" | "path"))
-                }) {
-                    return Err(RunError::Arguments);
+                if args["name"].as_str().is_none_or(str::is_empty)
+                    || args.as_object().is_none_or(|object| {
+                        object
+                            .keys()
+                            .any(|key| !matches!(key.as_str(), "name" | "path"))
+                    })
+                {
+                    return Err(RunError::Workspace(
+                        "read_skill requires a listed skill name, not a server or URI",
+                    ));
                 }
-                args["operation"] = json!("read_skill");
+                args["operation"] = json!("read_listed_skill");
                 "mcp"
             }
             "bash" | "jobs" | "apply_patch" => {
@@ -142,6 +138,10 @@ impl Actions {
             {
                 operation["command"] = json!(bounded(command, 512));
             }
+            if name == "jobs" {
+                operation["action"] = args["action"].clone();
+                operation["wait_ms"] = args["wait_ms"].clone();
+            }
             source.operations.push(operation);
             index
         };
@@ -174,6 +174,7 @@ impl Actions {
         if !ok || name == "apply_patch" {
             op["outcome"] = json!(bounded(&text, 512));
         }
+        op["categories"] = json!(crate::modes::tool_failure_categories(name, ok, &text));
         if let Some(details) = &result.details {
             if matches!(name, "bash" | "jobs") {
                 op["job"] = json!({"id":details["id"],"state":details["state"],"exit":details["exit"],"complete_capture": details["captureIncomplete"] == false});
@@ -184,7 +185,7 @@ impl Actions {
             }
         }
         if name == "read_skill" && ok {
-            op["skill"] = json!(bounded(&text, 8 * 1024));
+            op["skill"] = json!(text);
         }
         if name == "bash" && ok && op["job"]["id"].is_null() {
             op["exitCode"] = json!(0);
@@ -204,14 +205,15 @@ fn bounded(text: &str, bytes: usize) -> String {
 }
 
 pub(super) fn attach(
-    result: Result<AgentToolResult, String>,
+    result: Result<AgentToolResult, (String, &'static str)>,
     mut operations: Vec<Value>,
-) -> Result<AgentToolResult, ToolError> {
-    let failed = result.is_err();
-    let mut result = match result {
-        Ok(result) => result,
-        Err(error) if operations.is_empty() => return Err(error.into()),
-        Err(error) => AgentToolResult::text(format!("Code failed after host operations: {error}")),
+) -> AgentToolResult {
+    let (mut result, failure) = match result {
+        Ok(result) => (result, None),
+        Err((error, category)) => (
+            AgentToolResult::text(format!("Code failed: {error}")),
+            Some(category),
+        ),
     };
     let diff = operations
         .iter_mut()
@@ -237,24 +239,17 @@ pub(super) fn attach(
             .content
             .push(ToolResultContent::Text(TextContent::plain(skill)));
     }
-    if !operations.is_empty() {
-        result
-            .content
-            .push(ToolResultContent::Text(TextContent::plain(bounded(
-                &format!("Host operations: {}", json!(operations.iter().map(|op| {
-                    json!({"tool":op["tool"],"status":op["status"],"description":op["description"],"outcome":op["outcome"],"job":op["job"]})
-                }).collect::<Vec<_>>())),
-                12 * 1024,
-            ))));
-    }
     let details = result.details.get_or_insert_with(|| json!({}));
     details["codeOperations"] = json!(operations);
-    details["scriptFailed"] = json!(failed);
+    details["scriptFailed"] = json!(failure.is_some());
+    if let Some(category) = failure {
+        details["scriptFailureKind"] = json!(category);
+    }
     if !skills.is_empty() {
         details["remoteCodeSkill"] = json!(true);
     }
     if !diff.is_empty() {
         details["diff"] = json!(bounded(&diff, 24 * 1024));
     }
-    Ok(result)
+    result
 }

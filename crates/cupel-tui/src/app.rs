@@ -3302,17 +3302,28 @@ fn tool_outcome(
         })
         .collect::<Vec<_>>()
         .join("\n");
+    let audit = cupel_coding_agent::modes::code_audit(details);
     let diff = details
         .and_then(|d| d.get("diff"))
         .and_then(serde_json::Value::as_str)
-        .map(str::to_string);
+        .map(|diff| {
+            if audit.is_empty() {
+                diff.to_owned()
+            } else {
+                format!("{audit}{text}\n{diff}")
+            }
+        });
     let skill = details
         .filter(|_| !is_error)
         .and_then(|d| d.get("skill"))
         .and_then(serde_json::Value::as_str)
         .map(str::to_string);
     ToolOutcome {
-        text,
+        text: if audit.is_empty() {
+            text
+        } else {
+            format!("{audit}{text}")
+        },
         is_error,
         failure_reason: details
             .filter(|_| is_error)

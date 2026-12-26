@@ -30,6 +30,20 @@ def read(window: Window, /) -> Source: ...
 #[serde(deny_unknown_fields)]
 struct Args {
     code: String,
+    #[serde(default)]
+    scope: Scope,
+}
+
+#[derive(Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Scope {
+    #[default]
+    Workspace,
+    Mcp,
+}
+
+pub(crate) fn remote_scope(args: &Value) -> Result<bool, ToolError> {
+    Ok(serde_json::from_value::<Args>(args.clone())?.scope == Scope::Mcp)
 }
 
 pub(crate) struct ExploreTool {
@@ -52,7 +66,6 @@ struct Sources {
     image: Option<(Value, ImageContent)>,
     operations: Vec<Value>,
     callbacks: usize,
-    isolated_remote_read: bool,
 }
 
 impl ExploreTool {
@@ -198,6 +211,9 @@ impl AgentTool for ExploreTool {
     }
 
     fn parameters(&self) -> Value {
+        if self.actions.as_ref().is_some_and(Actions::has_mcp) {
+            return json!({"type":"object","properties":{"code":{"type":"string"},"scope":{"type":"string","enum":["workspace","mcp"]}},"required":["code"],"additionalProperties":false});
+        }
         json!({"type":"object","properties":{"code":{"type":"string"}},"required":["code"],"additionalProperties":false})
     }
 
@@ -212,17 +228,37 @@ impl AgentTool for ExploreTool {
         cancel: CancellationToken,
         on_update: Option<ToolUpdateFn>,
     ) -> Result<AgentToolResult, ToolError> {
-        let Args { code } = serde_json::from_value(args)?;
-        let root = tokio::fs::canonicalize(&self.cwd).await?;
+        let Args { code, scope } = match serde_json::from_value::<Args>(args) {
+            Ok(args) => args,
+            Err(error) if self.code => {
+                return Ok(actions::attach(
+                    Err((error.to_string(), "arguments")),
+                    Vec::new(),
+                ));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let remote = scope == Scope::Mcp;
+        if remote && !self.actions.as_ref().is_some_and(Actions::has_mcp) {
+            return Ok(actions::attach(
+                Err(("MCP scope is unavailable".into(), "host_operation")),
+                Vec::new(),
+            ));
+        }
+        let root = if remote {
+            self.cwd.clone()
+        } else {
+            tokio::fs::canonicalize(&self.cwd).await?
+        };
         let sources = Mutex::new(Sources::default());
         let token = cancel.child_token();
         let _guard = token.drop_guard_ref();
         let (names, declarations, limit): (&[&str], _, _) = if self.actions.is_some() {
             (
-                if self.actions.as_ref().is_some_and(Actions::has_mcp) {
-                    actions::NAMES
+                if remote {
+                    actions::MCP_NAMES
                 } else {
-                    &actions::NAMES[..6]
+                    actions::WORKSPACE_NAMES
                 },
                 format!(
                     "{}{extra}",
@@ -237,71 +273,96 @@ impl AgentTool for ExploreTool {
         } else {
             (&["grep", "read"], STUBS.into(), Duration::from_secs(10))
         };
-        let selection = worker::run_with_deadline(
-            &self.worker,
-            BUDGET,
-            code,
-            names,
-            declarations,
-            &token,
-            limit,
-            |name, args| {
-                if self.code
-                    && let Some(update) = &on_update
-                {
-                    let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
-                    update(AgentToolResult::text(format!("{name} {path:?}")));
-                }
-                let token = &token;
-                let sources = &sources;
-                let root = &root;
-                async move {
-                    if token.is_cancelled() {
-                        return Err(RunError::Cancelled);
-                    }
-                    if self.code {
-                        let mut source = sources.lock().await;
-                        if source.isolated_remote_read || (name == "mcp_read" && source.callbacks != 0) {
-                            return Err(RunError::Workspace("mcp_read must be the only host call in its script"));
-                        }
-                        source.callbacks += 1;
-                        source.isolated_remote_read = name == "mcp_read";
-                    }
-                    let trace_read = self.code && matches!(name.as_str(), "read" | "grep" | "skills");
-                    let result = self.dispatch(root, sources, name.clone(), args, token.clone()).await;
-                    if trace_read {
-                        sources.lock().await.operations.push(json!({"tool":name,"status":if result.is_ok() {"completed"} else {"failed"}}));
-                    }
-                    result
-                }
-            },
-        )
-        .await
-        .map_err(|error| match error {
-            RunError::ScriptFailure(failure) => failure.to_string(),
-            RunError::Workspace(message) => message.into(),
-            RunError::Cancelled => "explore cancelled".into(),
-            RunError::Timeout => "explore timed out".into(),
-            RunError::WorkerUnavailable => "explore requires a compatible Monty worker".into(),
-            RunError::CallLimit => "explore exceeded the host call limit".into(),
-            RunError::CodeLimit => "explore code exceeds 16 KiB".into(),
-            RunError::JsonValue | RunError::IntegerRange | RunError::ResultLimit => {
-                "explore value exceeds the JSON budget".into()
+        let dispatch = |name: String, args: Value| {
+            if self.code
+                && let Some(update) = &on_update
+            {
+                let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
+                update(AgentToolResult::text(format!("{name} {path:?}")));
             }
-            other if self.code => other.to_string(),
-            _ => "explore failed; use only grep and read with one positional dict each".into(),
+            let token = &token;
+            let sources = &sources;
+            let root = &root;
+            async move {
+                if token.is_cancelled() {
+                    return Err(RunError::Cancelled);
+                }
+                if remote {
+                    let mut source = sources.lock().await;
+                    if source.callbacks != 0 {
+                        return Err(RunError::Workspace(
+                            "MCP scope permits only one host call per script",
+                        ));
+                    }
+                    source.callbacks += 1;
+                }
+                let trace_read = self.code && matches!(name.as_str(), "read" | "grep" | "skills");
+                let result = self
+                    .dispatch(root, sources, name.clone(), args, token.clone())
+                    .await;
+                if trace_read {
+                    sources.lock().await.operations.push(json!({"tool":name,"status":if result.is_ok() {"completed"} else {"failed"}}));
+                }
+                if token.is_cancelled() {
+                    return Err(RunError::Cancelled);
+                }
+                result
+            }
+        };
+        let selection = if self.code && !remote {
+            worker::run_draining_host(
+                &self.worker,
+                BUDGET,
+                code,
+                names,
+                declarations,
+                token.clone(),
+                limit,
+                dispatch,
+            )
+            .await
+        } else {
+            worker::run_with_deadline(
+                &self.worker,
+                BUDGET,
+                code,
+                names,
+                declarations,
+                &token,
+                limit,
+                dispatch,
+            )
+            .await
+        }
+        .map_err(|error| {
+            let category = error.category();
+            let message = match error {
+                RunError::ScriptFailure(failure) => failure.to_string(),
+                RunError::Workspace(message) => message.into(),
+                RunError::Cancelled => "explore cancelled".into(),
+                RunError::Timeout => "explore timed out".into(),
+                RunError::WorkerUnavailable => "explore requires a compatible Monty worker".into(),
+                RunError::CallLimit => "explore exceeded the host call limit".into(),
+                RunError::CodeLimit => "explore code exceeds 16 KiB".into(),
+                RunError::JsonValue | RunError::IntegerRange | RunError::ResultLimit => {
+                    "explore value exceeds the JSON budget".into()
+                }
+                other if self.code => other.to_string(),
+                _ => "explore failed; use only grep and read with one positional dict each".into(),
+            };
+            (message, category)
         });
         let mut sources = sources.into_inner();
         let operations = std::mem::take(&mut sources.operations);
         let result = selection.and_then(|selected| {
             sources
                 .finish(&root, &selected)
-                .map_err(|error| error.to_string())
+                .map_err(|error| (error.to_string(), "limit"))
         });
         if self.code {
-            actions::attach(result, operations)
+            Ok(actions::attach(result, operations))
         } else {
-            result.map_err(Into::into)
+            result.map_err(|(error, _)| error.into())
         }
     }
 }

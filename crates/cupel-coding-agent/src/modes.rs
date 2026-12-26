@@ -76,3 +76,46 @@ impl SessionMeta {
         crate::system_prompt::with_skill_catalog(&self.base_system_prompt, &self.skills)
     }
 }
+
+#[must_use]
+pub fn code_audit(details: Option<&serde_json::Value>) -> String {
+    use std::fmt::Write as _;
+    let Some(operations) = details.and_then(|details| details["codeOperations"].as_array()) else {
+        return String::new();
+    };
+    let mut audit = String::new();
+    for operation in operations {
+        let name = operation["tool"].as_str().unwrap_or("operation");
+        let description = operation["description"].as_str().unwrap_or(name);
+        let status = operation["status"].as_str().unwrap_or("unconfirmed");
+        let _ = writeln!(audit, "{description}: {status}");
+        if let Some(outcome) = operation["outcome"].as_str() {
+            let _ = writeln!(audit, "{outcome}");
+        }
+    }
+    audit
+}
+
+pub(crate) fn tool_failure_categories(name: &str, ok: bool, text: &str) -> Vec<&'static str> {
+    let mut categories = Vec::new();
+    if name == "apply_patch" && !ok && text.contains("Stale source observation") {
+        categories.push("stale_edit");
+    }
+    if matches!(name, "bash" | "jobs") {
+        if text
+            .lines()
+            .any(|line| line.trim_start().starts_with("error: could not compile "))
+        {
+            categories.push("compilation_failure");
+        }
+        if text.lines().map(str::trim).any(|line| {
+            matches!(
+                line,
+                "running 0 tests" | "no tests ran" | "collected 0 items"
+            ) || line.starts_with("no tests ran in ")
+        }) {
+            categories.push("empty_test_run");
+        }
+    }
+    categories
+}

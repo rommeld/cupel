@@ -322,6 +322,11 @@ impl Trajectory {
                         .join("\n");
                     let observation = step.observation.get_or_insert_with(Observation::default);
                     let mut extra = json!({"is_error": is_error});
+                    let categories =
+                        crate::modes::tool_failure_categories(tool_name, !is_error, &content);
+                    if !categories.is_empty() {
+                        extra["failure_categories"] = json!(categories);
+                    }
                     if let Some(job) = job_evidence(tool_name, result.details.as_ref()) {
                         extra["job"] = job;
                     }
@@ -330,6 +335,7 @@ impl Trajectory {
                     {
                         extra["host_operations"] = details["codeOperations"].clone();
                         extra["script_failed"] = details["scriptFailed"].clone();
+                        extra["script_failure_kind"] = details["scriptFailureKind"].clone();
                     }
                     observation.results.push(json!({
                         "source_call_id": tool_call_id,

@@ -34,6 +34,36 @@ def tool_step(name, args, content, *, job=None, failed=False):
 
 
 class BenchmarkTest(unittest.TestCase):
+    def test_phase_two_requires_code_to_beat_the_frozen_reference_and_bash(self):
+        for reference, code_cost, expected in [("stock", 0.149, "stock"), ("bash", 0.149, "bash"), ("bash", 0.120, "code")]:
+            with self.subTest(reference=reference, code=code_cost), tempfile.TemporaryDirectory() as directory:
+                schedule = bench.plan("a" * 40, "b" * 64, phase=2, phase1_baseline=reference)
+                folder = Path(directory)
+                for trial in schedule["trials"]:
+                    root = folder / trial["id"]
+                    root.mkdir()
+                    variant = trial["variant"]
+                    value = bench.TASKS[trial["task"]][2]
+                    steps = []
+                    if trial["task"] == "tested-edit":
+                        (root / "tariffs.json").write_text('{"north":3,"south":9}')
+                    elif trial["task"] == "long-command":
+                        if variant == "code":
+                            call = tool_step("code", {"code": "None"}, value)
+                            call["observation"]["results"][0]["extra"]["host_operations"] = [
+                                dict(tool="bash", command="python3 inventory.py", status="completed", exitCode=0, output=value)]
+                            steps.append(call)
+                        else:
+                            steps.append(tool_step("bash", {"command": "python3 inventory.py"}, value))
+                    (root / "trajectory.json").write_text(json.dumps(trajectory_for(
+                        trial, *steps, {"source": "agent", "message": f"ANSWER: {value}"})))
+                    (root / "outcome.json").write_text(json.dumps({
+                        "exit_code": 0, "spend_usd": {"stock": 0.2, "bash": 0.15, "code": code_cost}[variant]}))
+                scored = bench.score(schedule, folder)
+                self.assertEqual(scored["reference"], (reference, False))
+                self.assertTrue(all(row["verified"] for row in scored["rows"]))
+                self.assertEqual(scored["baseline"], (expected, False))
+
     def test_phase_two_scores_host_evidence_without_counting_it_as_model_calls(self):
         schedule = bench.plan("a" * 40, "b" * 64, phase=2)
         self.assertEqual(len(schedule["trials"]), 120)
@@ -49,6 +79,15 @@ class BenchmarkTest(unittest.TestCase):
         self.assertTrue(scored["verified"])
         self.assertEqual(scored["tools"], {"code": 1})
         self.assertEqual(scored["host_operations"], {"bash": 1})
+        evidence.update(script_failed=True, script_failure_kind="syntax")
+        evidence["host_operations"].extend([
+            dict(tool="jobs", action="wait", wait_ms=250, status="completed"),
+            dict(tool="apply_patch", status="failed", categories=["stale_edit"]),
+        ])
+        scored = bench.summarize_trial(schedule, trial, {"exit_code": 0}, trace, None)
+        self.assertEqual(scored["polls"], 1)
+        self.assertEqual(scored["script_failure_kinds"], {"syntax": 1})
+        self.assertEqual(scored["failure_categories"], {"stale_edit": 1})
 
     def test_comparison_does_not_resample_around_missing_spend(self):
         def row(spend):

@@ -7,6 +7,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -70,8 +71,11 @@ def endpoint(scenario):
             if turn == 3 and scenario == "error":
                 status, content_type, body = 400, "text/plain", TOKEN.encode()
             else:
-                reply = turn if scenario != "managed" else min(turn, 3)
-                body = RESPONSES[reply]
+                if isinstance(scenario, list):
+                    body = scenario[turn]
+                else:
+                    reply = turn if scenario != "managed" else min(turn, 3)
+                    body = RESPONSES[reply]
                 if scenario == "managed" and turn == 2:
                     body = stream("I'll start the check.", [
                         ("call_bash", "bash", {"command": "cat greeting.txt", "background": True}),
@@ -214,8 +218,52 @@ def check_run(binary, scenario, *, export=True, collision=False):
                       stdout.replace(str(project), "$PROJECT"))
 
 
+def check_code_audit(binary, worker):
+    script = ("source = read({'path':'greeting.txt'})\n"
+              f"apply_patch({{'input':{PATCH!r},'expectedObservations':[source['observation']]}})\n"
+              "bash({'command':\"printf 'audit-only-marker\\\\nerror: could not compile fixture\\\\n'; exit 1\"})\n1 // 0")
+    calls = [stream("", [("code_syntax", "code", {"code": "x = ("})]),
+             stream("", [("code_audit", "code", {"code": script})]),
+             stream("", [("code_count", "code", {"code": "jobs({'action':'status','id':'missing'})\nbash({'command':\"printf 'running 0 tests\\\\n'\"})['ok']"})]),
+             stream("Finished.")]
+    with TemporaryDirectory() as directory, endpoint(calls) as (port, _, requests):
+        root = Path(directory)
+        installed = root / "cupel"
+        shutil.copy2(binary, installed)
+        version = subprocess.check_output([worker, "--version"], text=True).strip().split()[-1]
+        shutil.copy2(worker, root / f"cupel-monty-{version}")
+        home = root / "home"
+        home.mkdir()
+        (home / "settings.json").write_text(json.dumps({"providers": {"fixture": TOKEN}}))
+        (home / "models.json").write_text(json.dumps([{
+            "id": "trajectory-fixture", "name": "Trajectory fixture", "provider": "fixture",
+            "api": "openai-completions", "baseUrl": f"http://127.0.0.1:{port}/v1",
+            "input": ["text"], "reasoning": False, "contextWindow": 32768, "maxTokens": 4096,
+            "cost": {"input": 0, "output": 0, "cachedRead": 0, "cachedWrite": 0},
+        }]))
+        (root / "greeting.txt").write_text("before\n")
+        artifact = root / "code.json"
+        run = subprocess.run([installed, "--model", "trajectory-fixture", "--plain", "--freihaendig",
+                              "--trajectory", artifact], cwd=root, input=TASK + "\n", text=True,
+                             capture_output=True, timeout=30, check=True,
+                             env={"CUPEL_HOME": str(home), "HOME": directory, "PATH": os.defpath,
+                                  "OLLAMA_HOST": "http://127.0.0.1:9"})
+        assert (root / "greeting.txt").read_text() == "after\n"
+        assert all(text in run.stdout for text in ("+1 after", "audit-only-marker", "Python runtime error")), run.stdout
+        for request in requests[2:]:
+            assert "audit-only-marker" not in json.dumps([m for m in request["messages"] if m["role"] == "tool"])
+        steps = json.loads(artifact.read_text())["steps"]
+        extras = [step["observation"]["results"][0]["extra"] for step in steps if "observation" in step]
+        assert extras[0]["script_failed"] and extras[0]["script_failure_kind"] == "syntax", extras[0]
+        assert extras[1]["script_failure_kind"] == "runtime" and extras[1]["host_operations"][2]["categories"] == ["compilation_failure"], extras[1]
+        assert extras[2]["host_operations"][0]["action"] == "status", extras[2]
+        assert extras[2]["host_operations"][1]["categories"] == ["empty_test_run"], extras[2]
+
+
 if __name__ == "__main__":
     cupel = Path(sys.argv[1]).resolve()
+    if len(sys.argv) > 2:
+        check_code_audit(cupel, Path(sys.argv[2]).resolve())
     assert check_run(cupel, "normal") == check_run(cupel, "normal", export=False)
     check_run(cupel, "managed")
     check_run(cupel, "error")

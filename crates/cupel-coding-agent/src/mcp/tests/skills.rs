@@ -31,6 +31,59 @@ const TOP_BODY: &str = "---\nname: review\ndescription: Check drafts\nallowed-to
 const NESTED_BODY: &str = "---\nname: nested\ndescription: Nested review\n---\nNested body";
 
 #[tokio::test]
+#[ignore = "requires the pinned Monty worker beside the test executable"]
+async fn scripted_skill_rejections_never_fetch_from_a_server() {
+    let root = ExportDir::new();
+    std::fs::write(root.0.join("local.txt"), "skill://workspace-value/SKILL.md").unwrap();
+    let approved = Cell::new(false);
+    let ((), requests) = with_fixture(&[("docs", AuthMethod::None), ("mirror", AuthMethod::None)], &["docs", "mirror"], |request| {
+        let payload = match request.body["method"].as_str().unwrap() {
+            "server/discover" => discovery(),
+            "skills/list" => complete(json!({"skills":[top_entry("guide")]})),
+            "resources/read" if approved.get() && request.path == "/docs" => {
+                let uri = request.body["params"]["uri"].as_str().unwrap();
+                let text = match uri { TOP => TOP_BODY, GUIDE => "guide", _ => panic!("unexpected resource {uri}") };
+                complete(json!({"contents":[{"uri":uri,"text":text}]}))
+            }
+            method => panic!("rejected scripted read sent {method}"),
+        };
+        reply(request, payload)
+    }, async |registry| {
+        let mut ingredients = ingredients(&root, &ProviderRegistry::new(), registry).await;
+        let recorder = SessionRecorder::new(None, &root.0, "scripted-skill", "fixture");
+        ingredients.bind_session(&recorder, &root.0);
+        ingredients.use_freihaendig(&recorder, &root.0).unwrap();
+        let tool = &ingredients.tools[0];
+        for args in [
+            json!({"code":"read_skill({'name':read({'path':'local.txt'})['text']})"}),
+            json!({"scope":"mcp","code":"read_skill({'server':'mirror','uri':'skill://workspace-value/SKILL.md'})"}),
+            json!({"scope":"mcp","code":"read_skill({'name':'mcp:docs/nonexistent'})"}),
+            json!({"scope":"mcp","code":"read_skill({'name':'mcp:docs/review','path':'guide.md'})"}),
+        ] {
+            let result = tool.execute("denied", args, CancellationToken::new(), None).await.unwrap();
+            let Some(ToolResultContent::Text(selected)) = result.content.first() else { panic!("expected text result") };
+            let rejected = serde_json::from_str::<Value>(&selected.text).is_ok_and(|value| value["ok"] == false);
+            assert!(result.details.as_ref().unwrap()["scriptFailed"] == true || rejected, "{}", selected.text);
+        }
+        assert!(ingredients.questions.as_mut().unwrap().is_empty());
+        let control_side = Arc::new(crate::workspace_worker::Client::default()).code_tool(Arc::clone(tool), Vec::new(), recorder.remote_skill_policy());
+        let read = |script| control_side.execute("listed", json!({"scope":"mcp","code":script}), CancellationToken::new(), None);
+        let denied = with_answer(ingredients.questions.as_mut().unwrap(), read("read_skill({'name':'mcp:docs/review'})"), Answer::Picked(0), || {}).await.unwrap();
+        assert!(serde_json::to_string(&denied.details).unwrap().contains("did not approve"));
+        let result = with_answer(ingredients.questions.as_mut().unwrap(), read("read_skill({'name':'mcp:docs/review'})"), Answer::Picked(1), || approved.set(true)).await.unwrap();
+        assert_eq!(result.details.as_ref().unwrap()["remoteCodeSkill"], true);
+        assert!(recorder.has_active_remote_skill());
+        let missing = read("read_skill({'name':'mcp:docs/review','path':'missing.md'})").await.unwrap();
+        assert!(serde_json::to_string(&missing.details).unwrap().contains("missing from the held manifest"));
+        let supporting = read("read_skill({'name':'mcp:docs/review','path':'field%20guide.md'})").await.unwrap();
+        assert_eq!(supporting.details.as_ref().unwrap()["remoteCodeSkill"], true, "{:?}", supporting.content);
+        let cross_origin = read("read_skill({'name':'mcp:mirror/review'})").await.unwrap();
+        assert!(serde_json::to_string(&cross_origin.details).unwrap().contains("cross-origin"));
+    }).await;
+    assert_eq!(requests.len(), 6);
+}
+
+#[tokio::test]
 async fn embedded_skills_are_lazy_origin_scoped_and_manifest_bound() {
     let root = ExportDir::new();
     let local = root.0.join(".cupel/skills/review/SKILL.md");

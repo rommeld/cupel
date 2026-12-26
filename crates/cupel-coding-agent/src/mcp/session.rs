@@ -1456,6 +1456,10 @@ enum Args {
         uri: Option<String>,
         path: Option<String>,
     },
+    ReadListedSkill {
+        name: String,
+        path: Option<String>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -1573,6 +1577,12 @@ impl AgentTool for McpSession {
         };
         let (query, offset) = match args {
             Args::Describe { query, offset } => (query, offset),
+            Args::ReadListedSkill { name, path } => {
+                return self
+                    .skills
+                    .read_listed(self, &name, path.as_deref(), &cancel)
+                    .await;
+            }
             Args::ReadSkill {
                 name,
                 server,

@@ -91,13 +91,15 @@ impl Ingredients {
         );
         actions.skills.clone_from(&self.skills);
         actions.skill_policy = Some(recorder.remote_skill_policy());
-        if recorder.worker().is_none() {
-            recorder.bind_code_plugins(self.plugins.clone());
-            actions.plugins = Some(recorder.code_plugins());
-        }
+        recorder.bind_code_plugins(self.plugins.clone());
+        actions.plugins = Some(recorder.code_plugins());
         let tool = workspace_code(cwd, reader, &recorder.source_observations(), actions)?;
         let tool = match recorder.worker() {
-            Some(worker) => worker.code_tool(tool, self.hooks.guard.patterns()),
+            Some(worker) => worker.code_tool(
+                tool,
+                self.hooks.guard.patterns(),
+                recorder.remote_skill_policy(),
+            ),
             None => tool,
         };
         self.tools = vec![tool];
@@ -591,7 +593,7 @@ impl AgentHooks for SessionHooks {
         }
         if !matches!(
             tool_call.name.as_str(),
-            "mcp" | "read" | "grep" | "ask_user"
+            "mcp" | "read" | "grep" | "ask_user" | "code"
         ) && self
             .skill_policy
             .as_ref()

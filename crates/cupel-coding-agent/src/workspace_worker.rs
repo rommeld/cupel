@@ -34,6 +34,7 @@ pub(crate) enum Request {
         id: String,
         args: Value,
         deny: Vec<String>,
+        read_only: bool,
     },
     Hook {
         name: String,
@@ -123,12 +124,44 @@ impl Client {
         }
     }
 
+    async fn request_code(
+        &self,
+        request: Request,
+        cancel: &CancellationToken,
+    ) -> Result<AgentToolResult, ToolError> {
+        let mut connection = self.0.lock().await;
+        if cancel.is_cancelled() {
+            return Err("workspace request cancelled before dispatch".into());
+        }
+        let mut stream = connection
+            .take()
+            .ok_or("workspace worker disconnected; start a new session")?;
+        send(&mut stream, &request).await?;
+        let result = {
+            let (mut reader, mut writer) = stream.split();
+            let mut reply = std::pin::pin!(receive::<Result<AgentToolResult, String>>(&mut reader));
+            tokio::select! {
+                biased;
+                result = &mut reply => {
+                    writer.write_u8(0).await?;
+                    result
+                }
+                () = cancel.cancelled() => {
+                    writer.write_u8(1).await?;
+                    reply.await
+                }
+            }?
+        };
+        *connection = Some(stream);
+        Ok(result?)
+    }
+
     pub(crate) fn tool(self: &Arc<Self>, schema: Arc<dyn AgentTool>) -> Arc<dyn AgentTool> {
         Arc::new(RemoteTool {
             client: Arc::clone(self),
             schema,
             foreground_bash: false,
-            code_deny: None,
+            code_policy: None,
         })
     }
 
@@ -136,12 +169,13 @@ impl Client {
         self: &Arc<Self>,
         schema: Arc<dyn AgentTool>,
         deny: Vec<String>,
+        skill: Arc<crate::mcp::SkillPolicy>,
     ) -> Arc<dyn AgentTool> {
         Arc::new(RemoteTool {
             client: Arc::clone(self),
             schema,
             foreground_bash: false,
-            code_deny: Some(deny),
+            code_policy: Some((deny, skill)),
         })
     }
 
@@ -150,7 +184,7 @@ impl Client {
             client: Arc::clone(self),
             schema: Arc::new(crate::tools::bash::BashTool::foreground_only(cwd)),
             foreground_bash: true,
-            code_deny: None,
+            code_policy: None,
         })
     }
 }
@@ -159,7 +193,7 @@ struct RemoteTool {
     client: Arc<Client>,
     schema: Arc<dyn AgentTool>,
     foreground_bash: bool,
-    code_deny: Option<Vec<String>>,
+    code_policy: Option<(Vec<String>, Arc<crate::mcp::SkillPolicy>)>,
 }
 
 #[async_trait::async_trait]
@@ -184,16 +218,30 @@ impl AgentTool for RemoteTool {
         tool_call_id: &str,
         args: Value,
         cancel: CancellationToken,
-        _: Option<ToolUpdateFn>,
+        on_update: Option<ToolUpdateFn>,
     ) -> Result<AgentToolResult, ToolError> {
-        let id = tool_call_id.into();
-        let call = if let Some(deny) = &self.code_deny {
-            Request::Code {
-                id,
-                args,
-                deny: deny.clone(),
+        if let Some((deny, skill)) = &self.code_policy {
+            if crate::tools::explore::remote_scope(&args).unwrap_or(false) {
+                return self
+                    .schema
+                    .execute(tool_call_id, args, cancel, on_update)
+                    .await;
             }
-        } else if self.foreground_bash {
+            return self
+                .client
+                .request_code(
+                    Request::Code {
+                        id: tool_call_id.into(),
+                        args,
+                        deny: deny.clone(),
+                        read_only: skill.active(),
+                    },
+                    &cancel,
+                )
+                .await;
+        }
+        let id = tool_call_id.into();
+        let call = if self.foreground_bash {
             Request::ForegroundBash { id, args }
         } else {
             Request::Tool {
@@ -223,7 +271,11 @@ struct Worker {
 }
 
 impl Worker {
-    async fn handle(&mut self, request: Request) -> Result<Value, ToolError> {
+    async fn handle(
+        &mut self,
+        request: Request,
+        cancel: CancellationToken,
+    ) -> Result<Value, ToolError> {
         match request {
             Request::ForegroundBash { id, args } => {
                 let result = crate::tools::bash::BashTool::foreground_only(&self.cwd)
@@ -232,7 +284,12 @@ impl Worker {
                     .await?;
                 Ok(serde_json::to_value(result)?)
             }
-            Request::Code { id, args, deny } => {
+            Request::Code {
+                id,
+                args,
+                deny,
+                read_only,
+            } => {
                 let (guard, _) = crate::guard::BashGuard::new(&deny);
                 let mut actions = crate::bootstrap::code_actions(
                     &self.cwd,
@@ -253,6 +310,9 @@ impl Worker {
                     .await;
                 let reader = crate::tools::read::ReadTool::new(&self.cwd)
                     .with_instructions(Arc::clone(instructions));
+                if read_only {
+                    actions.tools.clear();
+                }
                 actions.skills.clone_from(skills);
                 let tool = crate::bootstrap::workspace_code(
                     &self.cwd,
@@ -260,9 +320,7 @@ impl Worker {
                     &self.observations,
                     actions,
                 )?;
-                let result = tool
-                    .execute(&id, args, CancellationToken::new(), None)
-                    .await?;
+                let result = tool.execute(&id, args, cancel, None).await?;
                 Ok(serde_json::to_value(result)?)
             }
             Request::Tool { name, id, args } => {
@@ -328,21 +386,111 @@ pub async fn serve() -> io::Result<()> {
         code_instructions: tokio::sync::OnceCell::new(),
         cwd,
     };
-    let (mut input, mut output) = (tokio::io::stdin(), tokio::io::stdout());
+    let (input, mut output) = (tokio::io::stdin(), tokio::io::stdout());
     output.write_all(b"CPW1").await?;
     output.write_u32(uid.as_raw()).await?;
     output.flush().await?;
+    run_session(&mut worker, input, output).await?;
+    worker.jobs.shutdown().await;
+    worker.undo.cleanup().await.map_err(io::Error::other)
+}
+
+async fn run_session(
+    worker: &mut Worker,
+    mut input: impl AsyncRead + Unpin,
+    mut output: impl AsyncWrite + Unpin,
+) -> io::Result<()> {
     loop {
         let request = match receive(&mut input).await {
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
             other => other?,
         };
+        let cancel = CancellationToken::new();
+        if matches!(request, Request::Code { .. }) {
+            let mut work = std::pin::pin!(worker.handle(request, cancel.clone()));
+            tokio::select! {
+                result = &mut work => {
+                    send(&mut output, &result.map_err(|error| error.to_string())).await?;
+                    if input.read_u8().await.is_err() { break; }
+                }
+                signal = input.read_u8() => {
+                    cancel.cancel();
+                    let result = work.await.map_err(|error| error.to_string());
+                    if signal.is_err() { break; }
+                    send(&mut output, &result).await?;
+                }
+            }
+            continue;
+        }
         let reply = tokio::select! {
-            result = worker.handle(request) => result.map_err(|e| e.to_string()),
+            result = worker.handle(request, cancel) => result.map_err(|e| e.to_string()),
             _ = input.read_u8() => break,
         };
         send(&mut output, &reply).await?;
     }
-    worker.jobs.shutdown().await;
-    worker.undo.cleanup().await.map_err(io::Error::other)
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires the pinned Monty worker beside the test executable"]
+    async fn cancellation_returns_the_completed_patch_and_keeps_undo() {
+        use serde_json::json;
+
+        let project = tempfile::tempdir().unwrap();
+        let cwd = project.path();
+        let target = cwd.join("source.txt");
+        std::fs::write(&target, "before\n").unwrap();
+        let journal = cwd.join("session.jsonl");
+        let mut worker = Worker {
+            cwd: cwd.to_owned(),
+            jobs: Arc::default(),
+            observations: Arc::default(),
+            undo: crate::undo::shared(Some(&journal), cwd),
+            hooks: HookRunner::new(Vec::new(), "fixture", &journal, cwd),
+            code_instructions: tokio::sync::OnceCell::new(),
+        };
+        assert!(crate::mcp::worker::installed_path().is_some());
+        let (control, guest) = UnixStream::pair().unwrap();
+        let client = Client(Mutex::new(Some(control)));
+        let (read, write) = guest.into_split();
+        let server = tokio::spawn(async move { run_session(&mut worker, read, write).await });
+        client.request::<()>(Request::BeginTurn).await.unwrap();
+        let cancel = CancellationToken::new();
+        let script = "r = read({'path':'source.txt'})\napply_patch({'input':'*** Begin Patch\\n*** Update File: source.txt\\n@@\\n-before\\n+after\\n*** End Patch','expectedObservations':[r['observation']]})\nbash({'command':'touch entered; sleep 30','timeout':35})";
+        let stop = async {
+            tokio::time::timeout(std::time::Duration::from_secs(8), async {
+                while !cwd.join("entered").exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            cancel.cancel();
+        };
+        let (result, ()) = tokio::join!(
+            client.request_code(
+                Request::Code {
+                    id: "write".into(),
+                    args: json!({"code":script}),
+                    deny: vec![],
+                    read_only: false,
+                },
+                &cancel
+            ),
+            stop
+        );
+        let details = result.unwrap().details.unwrap();
+        assert_eq!(details["scriptFailureKind"], "cancelled");
+        assert_eq!(details["codeOperations"][1]["status"], "completed");
+        assert!(details["diff"].as_str().unwrap().contains("after"));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "after\n");
+        client.request::<Value>(Request::Undo).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "before\n");
+        drop(client);
+        server.await.unwrap().unwrap();
+    }
 }
