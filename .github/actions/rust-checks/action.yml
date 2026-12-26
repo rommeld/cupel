@@ -39,9 +39,15 @@ runs:
         test -x "$CUPEL_TEST_MONTY"
         expected=$(python3 -c 'import tomllib; print(next(p["version"] for p in tomllib.load(open("Cargo.lock", "rb"))["package"] if p["name"] == "monty-types"))')
         test "$("$CUPEL_TEST_MONTY" --version)" = "monty-runtime $expected"
-        cargo test --locked -p cupel-coding-agent --lib tools::explore:: -- --ignored
+        test_binary=$(cargo test --locked -p cupel-coding-agent --lib --no-run --message-format=json-render-diagnostics |
+          jq -er 'select(.target.name == "cupel_coding_agent" and .executable != null) | .executable')
+        suite=$(mktemp -d "$RUNNER_TEMP/cupel-monty-suite.XXXXXX")
+        cp "$test_binary" "$suite/tests"
+        cp "$CUPEL_TEST_MONTY" "$suite/cupel-monty-$expected"
         log="$RUNNER_TEMP/mcp-test.log"
-        cargo test --locked -p cupel-coding-agent --lib mcp:: -- --ignored --format pretty --color never | tee "$log"
+        "$suite/tests" --ignored --format pretty --color never tools::explore:: mcp:: workspace_worker:: | tee "$log"
+        grep -Fxq 'test mcp::tests::skills::scripted_skill_rejections_never_fetch_from_a_server ... ok' "$log"
+        grep -Fxq 'test workspace_worker::tests::cancellation_returns_the_completed_patch_and_keeps_undo ... ok' "$log"
         grep -Fxq 'test mcp::tests::code_mode_joins_dependent_reads_and_only_returns_the_selection ... ok' "$log"
         grep -Fxq 'test mcp::tests::hosted_python_reads_follow_live_approvals ... ok' "$log"
         grep -Fxq 'test mcp::session::tests::code_mode_rechecks_read_permission_after_oauth_refresh ... ok' "$log"
