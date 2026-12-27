@@ -1,4 +1,7 @@
-use cupel_coding_agent::mcp::{AuthMethod, PluginEdit, PluginRow, Plugins, Server};
+use super::permissions;
+use cupel_coding_agent::mcp::{
+    AuthMethod, PluginChange, PluginEdit, PluginRow, Plugins, Server, SessionOverride, ToolPolicy,
+};
 use ratatui::crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::text::Line;
 
@@ -14,6 +17,18 @@ const AUTH_METHODS: [AuthMethod; 6] = [
     AuthMethod::Broker,
 ];
 const MAX_FIELD_CHARS: usize = 2048;
+const SCOPES: [(&str, Option<PluginChange>); 4] = [
+    ("Off · save only", None),
+    (
+        "This session",
+        Some(PluginChange::Session(Some(SessionOverride::On))),
+    ),
+    (
+        "This project",
+        Some(PluginChange::Project(Some(SessionOverride::On))),
+    ),
+    ("All projects", Some(PluginChange::Global(true))),
+];
 
 pub(super) struct RegistrationFlow {
     id: String,
@@ -24,7 +39,7 @@ pub(super) struct RegistrationFlow {
 
 enum Stage {
     Draft(Draft),
-    Review(Server, Draft),
+    Review(Box<Server>, Draft),
     Remove,
 }
 
@@ -32,6 +47,8 @@ enum Stage {
 struct Draft {
     target: String,
     transport: Transport,
+    policy: ToolPolicy,
+    scope: usize,
     field: Field,
 }
 
@@ -46,10 +63,12 @@ enum Field {
     Id,
     Endpoint,
     Auth,
+    Access,
+    Scope,
 }
 
 impl RegistrationFlow {
-    pub(super) fn register(transport: Transport) -> Self {
+    pub(super) fn register(transport: Transport, connect: bool) -> Self {
         Self {
             id: String::new(),
             original: None,
@@ -57,20 +76,37 @@ impl RegistrationFlow {
             stage: Stage::Draft(Draft {
                 target: String::new(),
                 transport,
+                policy: ToolPolicy::ReadOnly,
+                scope: usize::from(connect),
                 field: Field::Id,
             }),
         }
     }
 
     pub(super) fn edit(row: &PluginRow<'_>) -> Option<Self> {
-        let url = row.server.url()?;
+        let (target, transport) = if let Some(url) = row.server.url() {
+            (url.as_str().to_owned(), Transport::Https(row.server.auth()))
+        } else {
+            let (command, args) = row.server.stdio()?;
+            (
+                shlex::try_join(std::iter::once(command).chain(args.iter().map(String::as_str)))
+                    .ok()?,
+                Transport::Local,
+            )
+        };
         Some(Self {
             id: row.id.to_owned(),
             original: Some(row.server.clone()),
             enabled: row.enabled,
             stage: Stage::Draft(Draft {
-                target: url.as_str().to_owned(),
-                transport: Transport::Https(row.server.auth()),
+                target,
+                transport,
+                policy: row
+                    .server
+                    .permissions()
+                    .cloned()
+                    .unwrap_or(ToolPolicy::ReadOnly),
+                scope: 0,
                 field: Field::Endpoint,
             }),
         })
@@ -109,10 +145,15 @@ impl RegistrationFlow {
             match key.code {
                 KeyCode::Tab => {
                     draft.field = match draft.field {
-                        Field::Endpoint if matches!(draft.transport, Transport::Local) => Field::Id,
-                        Field::Endpoint => Field::Auth,
-                        Field::Auth if self.original.is_none() => Field::Id,
-                        Field::Id | Field::Auth => Field::Endpoint,
+                        Field::Endpoint if matches!(draft.transport, Transport::Https(_)) => {
+                            Field::Auth
+                        }
+                        Field::Endpoint | Field::Auth if self.original.is_some() => Field::Endpoint,
+                        Field::Auth if draft.broker() => Field::Scope,
+                        Field::Endpoint | Field::Auth => Field::Access,
+                        Field::Access => Field::Scope,
+                        Field::Scope => Field::Id,
+                        Field::Id => Field::Endpoint,
                     };
                 }
                 KeyCode::Left | KeyCode::Right if draft.field == Field::Auth => {
@@ -129,13 +170,49 @@ impl RegistrationFlow {
                         *auth = AUTH_METHODS[(current + step) % AUTH_METHODS.len()];
                     }
                 }
+                KeyCode::Left | KeyCode::Right if draft.field == Field::Access => {
+                    draft.policy = permissions::cycle(&draft.policy, key.code == KeyCode::Left);
+                }
+                KeyCode::Left | KeyCode::Right if draft.field == Field::Scope => {
+                    let step = if key.code == KeyCode::Left {
+                        SCOPES.len() - 1
+                    } else {
+                        1
+                    };
+                    draft.scope = (draft.scope + step) % SCOPES.len();
+                }
+                KeyCode::Char('l')
+                    if key.modifiers == KeyModifiers::CONTROL && self.original.is_none() =>
+                {
+                    draft.transport = match draft.transport {
+                        Transport::Https(_) => Transport::Local,
+                        Transport::Local => Transport::Https(AuthMethod::OAuth),
+                    };
+                    draft.target.clear();
+                    draft.field = if self.id.is_empty() {
+                        Field::Id
+                    } else {
+                        Field::Endpoint
+                    };
+                }
                 KeyCode::Enter => {
                     if self.original.is_none() {
                         plugins
                             .check_new_id(&self.id)
                             .map_err(|error| error.to_string())?;
                     }
-                    self.stage = Stage::Review(draft.server()?, draft.clone());
+                    let mut server = draft.server()?;
+                    if !draft.broker()
+                        && self
+                            .original
+                            .as_ref()
+                            .is_none_or(|s| s.permissions().is_some())
+                    {
+                        server = server
+                            .with_permissions(draft.policy.clone())
+                            .map_err(|error| error.to_string())?;
+                    }
+                    self.stage = Stage::Review(Box::new(server), draft.clone());
                 }
                 _ => {
                     let Some(field) = draft.text_field(&mut self.id) else {
@@ -176,13 +253,18 @@ impl RegistrationFlow {
         }
         let change = match &self.stage {
             Stage::Draft(_) => return Ok(Action::KeepOpen),
-            Stage::Review(server, _) if self.original.is_some() => PluginEdit::Edit(server.clone()),
-            Stage::Review(server, _) => PluginEdit::Register(server.clone()),
+            Stage::Review(server, _) if self.original.is_some() => {
+                PluginEdit::Edit(*server.clone())
+            }
+            Stage::Review(server, draft) => match SCOPES[draft.scope].1 {
+                Some(scope) => PluginEdit::Setup(*server.clone(), scope),
+                None => PluginEdit::Register(*server.clone()),
+            },
             Stage::Remove => PluginEdit::Remove,
         };
         Ok(Action::Apply {
             id: self.id.clone(),
-            change,
+            change: Box::new(change),
             disables: self.enabled,
         })
     }
@@ -192,6 +274,7 @@ impl RegistrationFlow {
         match &self.stage {
             Stage::Draft(draft) => {
                 lines.push(Line::from(match draft.transport {
+                    Transport::Local if self.original.is_some() => "Edit local command",
                     Transport::Local => "Add a local MCP server",
                     Transport::Https(_) if self.original.is_some() => "Edit registration",
                     Transport::Https(_) => "Add an HTTPS MCP server",
@@ -208,55 +291,94 @@ impl RegistrationFlow {
                 };
                 row(Field::Id, format!("ID: {id}"));
                 let target = label(&draft.target);
-                match draft.transport {
+                let help = match draft.transport {
                     Transport::Https(auth) => {
                         row(Field::Endpoint, format!("HTTPS endpoint: {target}"));
                         row(
                             Field::Auth,
                             format!("Authentication: {} (←/→)", auth.as_str()),
                         );
-                        lines.push(Line::from(match auth {
+                        match auth {
                             AuthMethod::None => {
                                 "For public servers. Choose oauth for browser sign-in."
                             }
                             AuthMethod::OAuth => "Sign in with your browser after saving.",
-                            AuthMethod::Broker => "Use a Cupel approval broker.",
-                            _ => "Use Set token after saving. Do not enter a key in the URL.",
-                        }));
+                            AuthMethod::Broker => "The broker controls tool access.",
+                            _ => "Enter a token after saving. Do not enter a key in the URL.",
+                        }
                     }
                     Transport::Local => {
                         row(Field::Endpoint, format!("Command: {target}"));
-                        lines.push(Line::from(
-                            "Quote arguments with spaces. No shell expansion.",
-                        ));
-                        lines.push(Line::from("Example: my-server --folder 'Project Files'"));
-                        lines.push(Line::from(
-                            "Arguments are visible in config.toml. Do not paste secrets.",
-                        ));
+                        "Quote spaces: my-server --folder 'Project Files'. No shell expansion."
                     }
+                };
+                if self.original.is_none() {
+                    if !draft.broker() {
+                        row(
+                            Field::Access,
+                            format!("Access: {} (←/→)", draft.policy.label()),
+                        );
+                    }
+                    row(
+                        Field::Scope,
+                        format!("Enable for: {} (←/→)", SCOPES[draft.scope].0),
+                    );
+                }
+                lines.push(Line::from(help));
+                if matches!(draft.transport, Transport::Local) {
+                    lines.push(Line::from(
+                        "Arguments are stored in plain text. Do not paste secrets.",
+                    ));
+                }
+                if self.original.is_none() {
+                    if !draft.broker() {
+                        lines.push(Line::from(permissions::hint(&draft.policy)));
+                    }
+                    lines.push(Line::from("Ctrl+L switch HTTPS/local (clears target)"));
                 }
                 lines.push(Line::from(
                     "Tab next field · Ctrl+U clear field · Enter review · Esc cancel",
                 ));
             }
-            Stage::Review(server, _) => {
+            Stage::Review(server, draft) => {
                 lines.push(Line::from(format!("Review registration: {id}")));
                 if let Some(original) = &self.original {
                     lines.push(binding("Current", original));
                     lines.push(binding("Proposed", server));
-                    if original.url() != server.url() || original.auth() != server.auth() {
+                    if server.stdio().is_some() {
+                        lines.push(Line::from("Only use commands you trust. Editing an enabled command can run it immediately."));
+                    }
+                    if original.url() != server.url()
+                        || original.auth() != server.auth()
+                        || original.stdio() != server.stdio()
+                    {
                         lines.push(Line::from(
                             "Changing the binding clears its tool grants and session override.",
                         ));
                     }
                 } else {
                     if server.stdio().is_some() {
-                        lines.push(Line::from("Only enable commands you trust. Cupel will run this program and allow all its tools."));
+                        lines.push(Line::from("Only enable commands you trust. Tool limits do not sandbox the process."));
                     }
                     lines.push(binding("New", server));
-                    lines.push(Line::from(
-                        "New registrations start off. Project settings apply next session.",
-                    ));
+                    if let Some(policy) = server.permissions() {
+                        lines.push(Line::from(format!(
+                            "Access: {} · {}",
+                            policy.label(),
+                            permissions::hint(policy)
+                        )));
+                        lines.push(Line::from("Read hints are server claims, not a guarantee."));
+                    }
+                    if draft.scope == 0 {
+                        lines.push(Line::from(
+                            "New registrations start off. Project settings apply next session.",
+                        ));
+                    } else {
+                        lines.push(Line::from(format!(
+                            "Enable for: {} · Connect and discover tools now",
+                            SCOPES[draft.scope].0
+                        )));
+                    }
                 }
                 lines.push(Line::from("Enter confirm · Backspace edit · Esc cancel"));
             }
@@ -275,6 +397,10 @@ impl RegistrationFlow {
 }
 
 impl Draft {
+    fn broker(&self) -> bool {
+        matches!(self.transport, Transport::Https(AuthMethod::Broker))
+    }
+
     fn server(&self) -> Result<Server, String> {
         match self.transport {
             Transport::Https(auth) => Server::registration(&self.target, auth),
@@ -295,7 +421,7 @@ impl Draft {
         match self.field {
             Field::Id => Some(id),
             Field::Endpoint => Some(&mut self.target),
-            Field::Auth => None,
+            Field::Auth | Field::Access | Field::Scope => None,
         }
     }
 }

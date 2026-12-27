@@ -259,7 +259,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
     },
     BuiltinCommand {
         name: "mcp",
-        description: "Add, sign in to, or enable MCP servers: /mcp [search]",
+        description: "Manage servers: /mcp [search], /mcp add, /mcp add-local, /mcp permissions <id>",
     },
     BuiltinCommand {
         name: "mcp-export",

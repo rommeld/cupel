@@ -72,6 +72,76 @@ async fn review(
 }
 
 #[tokio::test]
+async fn guided_permissions_filter_discovery_and_guard_dispatch_even_with_prior_grants() {
+    use crate::mcp::ToolPolicy;
+    let root = ExportDir::new();
+    let project = root.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    let home = root.path().join("home");
+    DirBuilder::new().mode(0o700).create(&home).unwrap();
+    let ((), requests) = with_fixture(
+        &[("tracker", AuthMethod::None)], &["tracker"],
+        |request| {
+            let result = match request.body["method"].as_str().unwrap() {
+                "server/discover" => json!({"supportedVersions": ["2026-07-28"], "capabilities": {"tools": {}}}),
+                "tools/list" => json!({"tools": [
+                    {"name":"lookup", "annotations":{"readOnlyHint":true}, "inputSchema":{"type":"object"}},
+                    {"name":"issue.rename", "inputSchema":{"type":"object"}},
+                    {"name":"delete", "annotations":{"readOnlyHint":true,"destructiveHint":true}, "inputSchema":{"type":"object"}},
+                ]}),
+                "tools/call" => json!({"content":[]}),
+                method => panic!("unexpected method {method}"),
+            };
+            FixtureReply::Send(Reply::json(json!({"jsonrpc":"2.0", "id":request.body["id"], "result":result})))
+        },
+        async |mut registry| {
+            let registration=registry.servers.get_mut("tracker").unwrap();
+            registration.all_tools=true;
+            registration.allow_read.insert("lookup".into());
+            let (legacy, mut questions) = start(&home, &project, registry.clone(), true).await;
+            review(&legacy, &mut questions, rename("legacy"), 2).await.unwrap();
+            let read=json!({"operation":"call", "server":"tracker", "name":"lookup", "arguments":{}});
+            for policy in [ToolPolicy::ReadOnly, ToolPolicy::Custom(["issue.rename".to_owned()].into()), ToolPolicy::ReadWrite] {
+                registry.servers.get_mut("tracker").unwrap().permissions=Some(policy.clone());
+                let (plugins, mut questions) = start(&home, &project, registry.clone(), true).await;
+                assert_eq!(plugins.discovered_tools("tracker").unwrap().len(),3);
+                let tool=plugins.tool().unwrap();
+                let description=describe(tool.as_ref(), "").await;
+                let names:Vec<_>=description["tools"].as_array().unwrap().iter().map(|t|t["name"].as_str().unwrap()).collect();
+                let call=async |args| tool.execute("test",args,CancellationToken::new(),None).await;
+                if policy==ToolPolicy::ReadOnly {
+                    assert_eq!(names,["lookup"]);
+                    assert!(call(rename("blocked")).await.is_err());
+                    assert!(call(json!({"operation":"mutate","server":"tracker","name":"issue.rename","arguments":{}})).await.is_err());
+                    assert!(questions.try_recv().is_err());
+                    continue;
+                }
+                if matches!(policy,ToolPolicy::Custom(_)) {
+                    assert_eq!(names,["issue.rename"]);
+                    assert!(call(read.clone()).await.is_err());
+                }
+                for answer in [0,1] {
+                    let respond=async {
+                        let pending=questions.recv().await.unwrap();
+                        assert_eq!(pending.question().options.len(),2);
+                        pending.answer(Answer::Picked(answer));
+                    };
+                    let result=tokio::time::timeout(Duration::from_secs(3),async {tokio::join!(call(rename("reviewed")),respond).0}).await.unwrap();
+                    assert_eq!(result.is_ok(),answer==1);
+                }
+            }
+        }
+    ).await;
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.body["method"] == "tools/call")
+            .count(),
+        3
+    );
+}
+
+#[tokio::test]
 async fn remembered_writes_match_scope_after_restart_and_stop_before_dispatch_on_revocation() {
     let root = ExportDir::new();
     let home = root.path().join("home");

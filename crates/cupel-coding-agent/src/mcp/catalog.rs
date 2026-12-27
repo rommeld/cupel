@@ -60,13 +60,14 @@ impl CatalogTool {
     pub(super) fn new(wire: WireTool, id: &str, server: &Server) -> Self {
         let validators = if wire.read_only()
             && server.stdio().is_none()
-            && (server.all_tools() || server.allow_read.contains(&wire.name))
+            && (server.direct_tools() || server.allow_read.contains(&wire.name))
+            && (server.permissions().is_none() || wire.declared_read())
         {
             WireValidators::new(&wire).ok()
         } else {
             None
         };
-        let (name, declaration) = if server.all_tools() && validators.is_none() {
+        let (name, declaration) = if server.direct_tools() && validators.is_none() {
             (wire.name.clone(), String::new())
         } else {
             let name = python_alias(id, &wire.name);

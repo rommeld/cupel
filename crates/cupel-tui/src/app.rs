@@ -588,17 +588,26 @@ impl App {
         let Some((id, change)) = self.pending_plugin.take() else {
             return;
         };
-        let registered = matches!(change, PluginEdit::Register(_)).then(|| id.clone());
+        let registered = matches!(change, PluginEdit::Register(_));
+        let setup = matches!(change, PluginEdit::Setup(_, _));
+        let permissions = matches!(change, PluginEdit::Permissions(_));
         let result = self
             .meta
             .plugins
-            .apply(id, change, &mut self.meta.skills, &self.recorder)
+            .apply(id.clone(), change, &mut self.meta.skills, &self.recorder)
             .await;
         match result {
             Ok((plugins, overrides, warnings)) => {
                 self.plugin_overrides = overrides;
                 self.install_plugins(plugins);
-                if let Some(id) = registered {
+                if setup {
+                    self.plugin_popup = Some(Popup::tools(&id, &self.meta.plugins, true));
+                } else if permissions {
+                    self.notice(format!(
+                        "Saved tool permissions for {}.",
+                        crate::plugins::label(&id)
+                    ));
+                } else if registered {
                     self.notice(format!("Registered {id}. Open /mcp {id} to sign in if needed and choose Session → On."));
                 }
                 for warning in warnings {
@@ -889,7 +898,7 @@ impl App {
                         }
                     } else {
                         self.plugin_popup = None;
-                        self.pending_plugin = Some((id, change));
+                        self.pending_plugin = Some((id, *change));
                         if self.is_running() {
                             self.abort_run();
                         }
@@ -2485,7 +2494,11 @@ impl App {
                 } else if self.pending_plugin.is_none() {
                     self.cancel_mouse_drag();
                     self.last_esc = None;
-                    self.plugin_popup = Some(Popup::search(args));
+                    self.plugin_popup = Some(if name == "mcp" {
+                        Popup::command(args, &self.meta.plugins)
+                    } else {
+                        Popup::search(args)
+                    });
                 }
             }
             "mcp-export" => {
@@ -2974,6 +2987,11 @@ impl App {
                             .await;
                         self.install_plugins(plugins);
                         self.notice(notice);
+                        if self.meta.plugins.rows().any(|row| {
+                            row.id == id && matches!(row.connection, ServerStatus::Ready { .. })
+                        }) {
+                            self.plugin_popup = Some(Popup::tools(&id, &self.meta.plugins, false));
+                        }
                     }
                     Ok(PluginAccountResult {
                         result: Err(error), ..

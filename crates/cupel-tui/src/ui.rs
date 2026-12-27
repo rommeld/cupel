@@ -3298,6 +3298,134 @@ events = true
     }
 
     #[tokio::test]
+    async fn mcp_guided_oauth_prompts_and_preserves_the_binding_when_permissions_change() {
+        use cupel_coding_agent::mcp::{SelectionSource, ToolPolicy};
+        use cupel_coding_agent::project_trust::{self, ProjectTrust};
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = tempfile::tempdir().unwrap();
+        let initial = test_app_with_home(temp.path(), "guided-login");
+        let home = temp.path().join("home");
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        project_trust::save(
+            &home,
+            std::path::Path::new(&initial.meta.cwd),
+            ProjectTrust::Trusted,
+        )
+        .unwrap();
+        let mut app = reload_with_plugins(initial, crate::app::ReloadTarget::Current).await;
+        run_command(&mut app, "/mcp add");
+        type_text(&mut app, "tracker");
+        press(&mut app, KeyCode::Tab);
+        type_text(&mut app, "https://example.invalid/mcp");
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Enter);
+        app.apply_pending_plugin().await;
+        let screen = draw(&mut app, 100, 24);
+        assert!(
+            screen.contains("Sign in using your browser: tracker"),
+            "{screen}"
+        );
+        let config = home.join("config.toml");
+        let original = std::fs::read_to_string(&config).unwrap();
+        assert!(original.contains("read-only"));
+        press(&mut app, KeyCode::Esc);
+        control(&mut app, 'p');
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Enter);
+        app.apply_pending_plugin().await;
+        let row = app.meta.plugins.rows().next().unwrap();
+        assert_eq!(row.source, SelectionSource::Session);
+        assert!(row.enabled);
+        assert_eq!(row.server.permissions(), Some(&ToolPolicy::ReadWrite));
+        assert_eq!(
+            std::fs::read_to_string(config).unwrap(),
+            original.replace("read-only", "read-write")
+        );
+        assert!(!home.join("auth.json").exists());
+    }
+
+    #[tokio::test]
+    async fn mcp_guided_setup_discovers_tools_and_saves_custom_permissions() {
+        use cupel_coding_agent::mcp::{SelectionSource, ToolPolicy};
+        use cupel_coding_agent::project_trust::{self, ProjectTrust};
+        let temp = tempfile::tempdir().unwrap();
+        let initial = test_app_with_home(temp.path(), "guided");
+        let home = temp.path().join("home");
+        let project = temp.path().join("proj");
+        project_trust::save(&home, &project, ProjectTrust::Trusted).unwrap();
+        std::fs::write(
+            project.join("fixture.py"),
+            r"
+import json, sys, pathlib
+for line in sys.stdin:
+    req = json.loads(line)
+    if req['method'] == 'server/discover':
+        result = {'supportedVersions':['2026-07-28'], 'capabilities':{'tools':{}}}
+    elif req['method'] == 'tools/list':
+        result = {'tools':[
+            {'name':'lookup','inputSchema':{'type':'object'},'annotations':{'readOnlyHint':True}},
+            {'name':'save','inputSchema':{'type':'object'}}]}
+    else:
+        pathlib.Path('unexpected-call').touch()
+        break
+    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
+",
+        )
+        .unwrap();
+        let mut app = reload_with_plugins(initial, crate::app::ReloadTarget::Current).await;
+        run_command(&mut app, "/mcp add");
+        let start = draw(&mut app, 100, 24);
+        assert!(
+            start.contains("Authentication: oauth") && start.contains("Access: Read only"),
+            "{start}"
+        );
+        type_text(&mut app, "fixture");
+        control(&mut app, 'l');
+        type_text(&mut app, "python3 fixture.py");
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Enter);
+        let review = draw(&mut app, 100, 24);
+        assert!(
+            review.contains("Access: Custom") && review.contains("Enable for: This project"),
+            "{review}"
+        );
+        assert!(!home.join("config.toml").exists());
+        press(&mut app, KeyCode::Enter);
+        app.apply_pending_plugin().await;
+        let tools = draw(&mut app, 100, 24);
+        assert!(
+            tools.contains("2 tools")
+                && tools.contains("lookup")
+                && tools.contains("write/unknown")
+                && tools.contains("Blocked"),
+            "{tools}"
+        );
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Enter);
+        assert!(draw(&mut app, 100, 24).contains("ALL projects"));
+        press(&mut app, KeyCode::Enter);
+        app.apply_pending_plugin().await;
+        let mut app = reload_with_plugins(app, crate::app::ReloadTarget::Current).await;
+        let row = app.meta.plugins.rows().next().unwrap();
+        assert_eq!(row.source, SelectionSource::Project);
+        assert_eq!(
+            row.server.permissions(),
+            Some(&ToolPolicy::Custom(["lookup".to_owned()].into()))
+        );
+        run_command(&mut app, "/mcp permissions fixture");
+        let tools = draw(&mut app, 100, 24);
+        assert!(
+            tools.contains("Request") && tools.contains("Blocked"),
+            "{tools}"
+        );
+        assert!(!project.join("unexpected-call").exists());
+    }
+
+    #[tokio::test]
     async fn mcp_search_prefers_an_exact_id_and_reviews_sign_in_without_starting_it() {
         use cupel_coding_agent::project_trust::{self, ProjectTrust};
 

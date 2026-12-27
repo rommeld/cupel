@@ -122,8 +122,10 @@ struct ReadPermissions<'a> {
 
 impl ReadPermissions<'_> {
     fn allows(&self, tool: &CatalogTool) -> bool {
-        tool.validators().is_some()
-            && (self.configured.contains(&tool.wire().name)
+        self.server.registration.permits(tool.wire())
+            && tool.validators().is_some()
+            && ((self.server.registration.permissions().is_none()
+                && self.configured.contains(&tool.wire().name))
                 || (self.interactive && tool.session_read_approved())
                 || self.project.as_ref().is_some_and(|(store, records)| {
                     !records.is_empty()
@@ -506,13 +508,13 @@ impl McpSession {
             .then(|| http::client(None).map_err(Arc::new));
         let start = Instant::now();
         // Cold starts and large hosted catalogs must not consume the legacy discovery window.
-        selected.sort_by_key(|(_, server)| server.all_tools());
+        selected.sort_by_key(|(_, server)| server.direct_tools());
         let attempts = stream::iter(selected)
             .map(|(id, server)| {
                 let client = client.clone();
                 async move {
                     let started = Instant::now();
-                    let deadline = if server.all_tools() {
+                    let deadline = if server.direct_tools() {
                         start + DIRECT_DISCOVERY_BUDGET
                     } else {
                         (start + STARTUP_BUDGET).min(started + ATTEMPT_BUDGET)
@@ -553,7 +555,7 @@ impl McpSession {
                         };
                         let access = if server.auth() == AuthMethod::Broker {
                             HttpAccess::Broker
-                        } else if server.all_tools() {
+                        } else if server.direct_tools() {
                             HttpAccess::AllTools
                         } else {
                             HttpAccess::Limited
@@ -653,6 +655,22 @@ impl McpSession {
             };
             Some((id.as_str(), status))
         })
+    }
+
+    pub(super) fn discovered_tools(&self, id: &str) -> Option<Vec<super::DiscoveredTool>> {
+        let live = self.live_registry();
+        let (_, server, _) = self.connected(&live).find(|(name, _, _)| *name == id)?;
+        let snapshot = server.snapshot().ok()?;
+        Some(
+            snapshot
+                .tools
+                .iter()
+                .map(|tool| super::DiscoveredTool {
+                    name: tool.wire().name.clone(),
+                    declared_read: tool.wire().declared_read(),
+                })
+                .collect(),
+        )
     }
 
     fn live_registry(&self) -> LiveRegistry {
@@ -783,7 +801,7 @@ impl McpSession {
         server: &'a ReadyServer,
         configured: &'a BTreeSet<String>,
     ) -> ReadPermissions<'a> {
-        let interactive = server.registration.all_tools()
+        let interactive = server.registration.direct_tools()
             && server.registration.url().is_some()
             && self.skills.approval_channel().is_ok()
             && !self.skills.policy().active();
@@ -1010,7 +1028,7 @@ impl McpSession {
         server: &ReadyServer,
         pinned: &CatalogSnapshot,
     ) -> Result<(), RunError> {
-        let budget = if server.registration.all_tools() {
+        let budget = if server.registration.direct_tools() {
             DIRECT_DISCOVERY_BUDGET
         } else {
             ATTEMPT_BUDGET
@@ -1042,7 +1060,7 @@ impl McpSession {
     }
 
     fn can_mutate(&self, server: &ReadyServer) -> bool {
-        !server.registration.all_tools()
+        !server.registration.direct_tools()
             && !self.skills.policy().active()
             && (server.registration.auth() == AuthMethod::Broker
                 || self.mutation_channel().is_some())
@@ -1054,9 +1072,11 @@ impl McpSession {
         tool: &CatalogTool,
         reads: &ReadPermissions<'_>,
     ) -> DirectCall {
-        if self.skills.policy().active() {
+        if self.skills.policy().active() || !server.registration.permits(tool.wire()) {
             DirectCall::Unavailable
-        } else if server.registration.stdio().is_some() {
+        } else if server.registration.stdio().is_some()
+            && server.registration.permissions().is_none()
+        {
             DirectCall::Local
         } else if reads.allows(tool) {
             DirectCall::Read
@@ -1077,6 +1097,16 @@ impl McpSession {
         if self.skills.policy().active() {
             return "Writes unavailable: a remote skill is active";
         }
+        if let Some(policy) = server.registration.permissions() {
+            if self.skills.approval_channel().is_err() {
+                return "No approval UI. Use a trusted interactive session.";
+            }
+            return match policy {
+                super::ToolPolicy::ReadOnly => "Read only: writes and unclassified tools blocked",
+                super::ToolPolicy::ReadWrite => "Read & write: confirm each change",
+                super::ToolPolicy::Custom(_) => "Custom: only selected tools can request approval",
+            };
+        }
         if server.registration.stdio().is_some() {
             return "All tools available locally";
         }
@@ -1089,7 +1119,7 @@ impl McpSession {
         }
         let brokered = server.registration.auth() == AuthMethod::Broker;
         if !brokered && !self.workspace.is_protected() {
-            return "For approved writes, set all_tools = true in config.toml and reload";
+            return "Choose Tools & permissions to enable approved writes";
         }
         if !self.can_mutate(server) {
             return "Writes unavailable: no active approval UI";
@@ -1113,7 +1143,10 @@ impl McpSession {
         server: &ReadyServer,
         tool: &WireTool,
     ) -> Option<(GrantStore<'_>, String)> {
-        if tool.read_only() || server.registration.auth() == AuthMethod::Broker {
+        if tool.read_only()
+            || server.registration.auth() == AuthMethod::Broker
+            || server.registration.permissions().is_some()
+        {
             return None;
         }
         let store = GrantStore::for_project(self.config.as_ref()?, Kind::Write).ok()?;
@@ -1134,7 +1167,10 @@ impl McpSession {
             .skills
             .approval_channel()
             .map_err(|_error| RunError::Denied)?;
-        let endpoint = server.connection.endpoint().ok_or(RunError::Denied)?;
+        let endpoint = server
+            .connection
+            .endpoint()
+            .map_or("Local command", reqwest::Url::as_str);
         let project = self.config.as_ref().map(|config| config.project.as_path());
         let review = call_review(id, endpoint, name, args, project, scope);
         let (pending, answer) = PendingQuestion::mcp(review, scope);
@@ -1201,7 +1237,7 @@ impl McpSession {
         let snapshot = server.snapshot()?;
         let (tool, review, required_read) = match mode {
             CallMode::Direct { hosted_only }
-                if server.registration.all_tools()
+                if server.registration.direct_tools()
                     && (!hosted_only || server.registration.url().is_some()) =>
             {
                 let tool = snapshot
@@ -1349,6 +1385,13 @@ impl McpSession {
             }
         };
         let permits = || {
+            if server.registration.permissions().is_some()
+                && (cancel.is_cancelled()
+                    || check_access(read).is_err()
+                    || self.skills.policy().active())
+            {
+                return false;
+            }
             if read {
                 return !cancel.is_cancelled() && check_access(true).is_ok();
             }
@@ -1434,7 +1477,7 @@ enum CallApproval {
 
 fn call_review(
     id: &str,
-    endpoint: &reqwest::Url,
+    endpoint: &str,
     name: &str,
     args: &Value,
     project: Option<&Path>,
@@ -1549,7 +1592,7 @@ impl AgentTool for McpSession {
         let mut operations = vec!["describe"];
         let live = self.live_registry();
         if self.connected(&live).any(|(id, server, configured)| {
-            server.registration.all_tools()
+            server.registration.direct_tools()
                 && server.snapshot().is_ok_and(|snapshot| {
                     let reads = self.read_permissions(id, server, configured);
                     snapshot.tools.iter().any(|tool| {
@@ -1680,19 +1723,23 @@ impl AgentTool for McpSession {
             ));
         }
         let tools = ready.iter().flat_map(|(id, server, snapshot, reads)| {
-            snapshot.tools.iter().map(move |tool| {
-                let access = ToolAccess {
-                    call: server
-                        .registration
-                        .all_tools()
-                        .then(|| self.direct_call(server, tool, reads)),
-                    revision: self
-                        .worker
-                        .as_ref()
-                        .and_then(|_| snapshot.runnable_revision(tool, reads)),
-                };
-                (*id, tool, access)
-            })
+            snapshot
+                .tools
+                .iter()
+                .filter(move |tool| server.registration.permits(tool.wire()))
+                .map(move |tool| {
+                    let access = ToolAccess {
+                        call: server
+                            .registration
+                            .direct_tools()
+                            .then(|| self.direct_call(server, tool, reads)),
+                        revision: self
+                            .worker
+                            .as_ref()
+                            .and_then(|_| snapshot.runnable_revision(tool, reads)),
+                    };
+                    (*id, tool, access)
+                })
         });
         let mut description = serde_json::to_value(catalog::describe(tools, &query, offset, view))?;
         if self.has_skill_servers(&live) {

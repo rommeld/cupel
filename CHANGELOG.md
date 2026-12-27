@@ -7,7 +7,7 @@ Notable user-facing changes by release.
 - Updated OpenRouter pricing and token limits and Fireworks context windows. OpenRouter now includes `moonshotai/kimi-k3.2-flash`.
 - Removed `ricursiveai/ripple-65b-preview` because its OpenRouter endpoint does not advertise tool calling. If you saved that ID, switch to a tool-capable model such as `moonshotai/kimi-k3.2-flash`.
 
-- Use `/mcp` to add local commands or HTTPS servers, sign in, and manage which servers are on. `/plugin` still works. Run `cupel mcp list` to see project defaults without connecting, or `cupel mcp add <name> <https-url>` to register a hosted server.
+- Run `/mcp add` for guided HTTPS setup or `/mcp add-local` for a trusted command. Choose Read only, Read & write, or Custom and where to enable the server. Cupel lists tools after connecting. Use `/mcp permissions <id>` to change access later, or `cupel mcp list` to check project defaults offline. `/plugin` still works.
 
 ## [v0.62.2] - 2026-12-25
 

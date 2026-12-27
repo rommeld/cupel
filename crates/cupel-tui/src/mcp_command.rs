@@ -2,20 +2,28 @@ use std::ffi::OsString;
 use std::io::Write as _;
 use std::path::Path;
 
-use cupel_coding_agent::mcp::{AuthMethod, Registry, Server, register_server, serve_broker};
+use cupel_coding_agent::mcp::{
+    AuthMethod, Registry, Server, ToolPolicy, register_server, serve_broker,
+};
 use cupel_coding_agent::resources;
 
 use crate::AppError;
 
 const USAGE: &str = "usage: cupel mcp [list]
        cupel mcp add <name> [--url] <https-url> [options]
-       cupel mcp add <name> -- <command> [args...]
+       cupel mcp add <name> [preset] -- <command> [args...]
        cupel mcp broker <upstream-registration> <loopback-port> --policy <file.json>
        cupel mcp event-worker <loopback-port>";
 const HELP: &str = "Examples:
-  cupel mcp add tracker https://example.com/mcp
-  cupel mcp add docs https://example.com/docs --anonymous
-  cupel mcp add local -- my-server --stdio
+  cupel mcp add tracker https://example.com/mcp --read-write
+  cupel mcp add docs https://example.com/docs --anonymous --read-only
+  cupel mcp add local --custom -- my-server --stdio
+
+Permission presets (choose one, not for brokers):
+  --read-only                   Only tools the server declares read-only
+  --read-write                  Ask before each write or unclassified call
+  --custom                      Block all until selected in /mcp permissions <name>
+Presets require interactive approval for new calls. Read hints are not guarantees.
 
 HTTPS options:
   --oauth                       Sign in with OAuth (default)
@@ -27,7 +35,8 @@ HTTPS options:
   --all-tools                   Ask before calls outside approved reads (not for brokers)
 
 Adding a server does not connect to it. Open /mcp in Cupel to sign in and enable it.
-Only enable local commands you trust: Cupel runs them and can call all their tools.
+For guided setup and automatic discovery, use /mcp add inside Cupel.
+Only enable local commands you trust. Without a preset all local tools can run.
 Use cupel mcp list to check project defaults without connecting.";
 
 pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), AppError> {
@@ -101,15 +110,7 @@ pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), AppE
         .next()
         .filter(|name| !name.starts_with('-'))
         .ok_or_else(|| AppError::Arguments(USAGE.into()))?;
-    let server = if args.clone().next() == Some("--") {
-        args.next();
-        let command = args
-            .next()
-            .ok_or_else(|| AppError::Arguments("expected an MCP command after --".into()))?;
-        Server::stdio_registration(command.to_owned(), args.map(str::to_owned).collect())?
-    } else {
-        remote_registration(args)?
-    };
+    let server = registration(args)?;
     let next_step = if server.auth() == AuthMethod::OAuth {
         "Sign in, then choose Session → On to try it."
     } else {
@@ -118,7 +119,7 @@ pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), AppE
     register_server(&home()?, name, server)?;
     let _ = writeln!(
         std::io::stdout(),
-        "Registered {name}. Open /mcp {name} in Cupel. {next_step}"
+        "Registered {name}. Open /mcp {name} in Cupel. {next_step} Ctrl+P shows tools and permissions."
     );
     Ok(())
 }
@@ -152,9 +153,12 @@ fn list() -> Result<(), AppError> {
         let state = if row.enabled { "On" } else { "Off" };
         let _ = writeln!(
             out,
-            "  {state:<3}  {} · {transport} · auth: {}",
+            "  {state:<3}  {} · {transport} · auth: {} · {}",
             row.id.escape_debug(),
-            row.server.auth().as_str()
+            row.server.auth().as_str(),
+            row.server
+                .permissions()
+                .map_or("no preset", ToolPolicy::label)
         );
     }
     let _ = writeln!(
@@ -164,13 +168,37 @@ fn list() -> Result<(), AppError> {
     Ok(())
 }
 
-fn remote_registration<'a>(args: impl Iterator<Item = &'a str>) -> Result<Server, AppError> {
+fn registration<'a>(args: impl Iterator<Item = &'a str>) -> Result<Server, AppError> {
+    let mut policy = None;
     let (mut oauth, mut anonymous, mut broker, mut all_tools) = (false, false, false, false);
     let mut args = args.peekable();
     let mut url = args.next_if(|arg| arg.contains("://") && !arg.starts_with('-'));
     let (mut client_id, mut secret, mut bearer) = (None, None, None);
     while let Some(flag) = args.next() {
         let slot = match flag {
+            "--read-only" | "--read-write" | "--custom" => {
+                if policy.is_some() {
+                    return Err(AppError::Arguments("choose one permission preset".into()));
+                }
+                policy = Some(match flag {
+                    "--read-only" => ToolPolicy::ReadOnly,
+                    "--read-write" => ToolPolicy::ReadWrite,
+                    _ => ToolPolicy::Custom(std::collections::BTreeSet::new()),
+                });
+                continue;
+            }
+            "--" => {
+                if url.is_some() || client_id.is_some() || secret.is_some() || bearer.is_some()
+                    || oauth || anonymous || broker || all_tools {
+                    return Err(AppError::Arguments("HTTPS options cannot be used with a local command".into()));
+                }
+                let command = args.next().ok_or_else(|| AppError::Arguments("expected an MCP command after --".into()))?;
+                let server = Server::stdio_registration(command.to_owned(), args.map(str::to_owned).collect())?;
+                return match policy {
+                    Some(preset) => Ok(server.with_permissions(preset)?),
+                    None => Ok(server),
+                };
+            }
             "--url" => &mut url,
             "--oauth-client-id" => &mut client_id,
             "--oauth-client-secret" => &mut secret,
@@ -194,7 +222,9 @@ fn remote_registration<'a>(args: impl Iterator<Item = &'a str>) -> Result<Server
             "--oauth" | "--anonymous" | "--broker" | "--all-tools" => {
                 return Err(AppError::Arguments(format!("repeated option: {flag}")));
             }
-            _ => return Err(AppError::Arguments("Expected an HTTPS URL or option. For a local command, use: cupel mcp add <name> -- <command> [args...]. See cupel mcp add --help.".into())),
+            _ => return Err(AppError::Arguments(
+                "Expected an HTTPS URL or option. Use -- before a local command. See cupel mcp add --help.".into(),
+            )),
         };
         if slot.is_some() {
             return Err(AppError::Arguments(format!("repeated option: {flag}")));
@@ -242,7 +272,14 @@ fn remote_registration<'a>(args: impl Iterator<Item = &'a str>) -> Result<Server
             ));
         }
     };
-    if all_tools {
+    if let Some(preset) = policy {
+        if all_tools {
+            return Err(AppError::Arguments(
+                "choose a preset or --all-tools, not both".into(),
+            ));
+        }
+        Ok(server.with_permissions(preset)?)
+    } else if all_tools {
         Ok(server.with_all_tools()?)
     } else {
         Ok(server)

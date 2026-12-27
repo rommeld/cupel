@@ -11,7 +11,9 @@ use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
 use crate::theme::Theme;
 
+mod permissions;
 mod registration;
+use permissions::Permissions;
 use registration::{RegistrationFlow, Transport};
 mod account;
 use account::AccountForm;
@@ -51,6 +53,7 @@ pub(crate) struct Popup {
     selected: usize,
     choice: Option<(String, usize)>,
     registration: Option<RegistrationFlow>,
+    permissions: Option<Permissions>,
     account: Option<AccountForm>,
     grants: Option<GrantList>,
     events: Option<EventBrowser>,
@@ -73,7 +76,7 @@ pub(crate) enum Action {
     Close,
     Apply {
         id: String,
-        change: PluginEdit,
+        change: Box<PluginEdit>,
         disables: bool,
     },
     Account {
@@ -89,6 +92,7 @@ enum MenuAction {
     SignIn,
     SignOut,
     Events,
+    Permissions,
 }
 
 fn account_action(row: &PluginRow<'_>, plugins: &Plugins) -> Option<&'static str> {
@@ -133,9 +137,50 @@ fn actions(
                 .into_iter()
                 .flatten(),
         )
+        .chain([("Tools & permissions", MenuAction::Permissions)])
+        .chain(
+            row.server
+                .stdio()
+                .map(|_| ("Edit command", MenuAction::Edit)),
+        )
 }
 
 impl Popup {
+    pub(crate) fn command(args: &str, plugins: &Plugins) -> Self {
+        if matches!(args, "add" | "add-local") {
+            let transport = if args == "add" {
+                Transport::Https(AuthMethod::OAuth)
+            } else {
+                Transport::Local
+            };
+            return Self {
+                registration: Some(RegistrationFlow::register(transport, true)),
+                ..Self::default()
+            };
+        }
+        if let Some(id) = args.strip_prefix("permissions ") {
+            return Self::tools(id.trim(), plugins, false);
+        }
+        Self::search(args)
+    }
+
+    pub(crate) fn tools(id: &str, plugins: &Plugins, sign_in: bool) -> Self {
+        let mut popup = Self::search(id);
+        if let Some(row) = plugins.rows().find(|row| row.id == id) {
+            if sign_in
+                && matches!(row.connection, ServerStatus::AuthenticationRequired)
+                && account_action(&row, plugins).is_some()
+            {
+                popup.account = Some(AccountForm::new(&row, false));
+            } else {
+                popup.permissions = Some(Permissions::open(&row, plugins));
+            }
+        } else {
+            popup.error("Server not found. Check the ID or reload.".into());
+        }
+        popup
+    }
+
     pub(crate) fn search(query: &str) -> Self {
         Self {
             query: label(query).chars().take(256).collect(),
@@ -176,6 +221,15 @@ impl Popup {
     }
 
     pub(crate) fn on_event(&mut self, event: &Event, plugins: &Plugins) -> Action {
+        if let Some(permissions) = &mut self.permissions {
+            let action = permissions.on_event(event);
+            if matches!(action, Action::Close) {
+                self.permissions = None;
+                self.error = None;
+                return Action::KeepOpen;
+            }
+            return action;
+        }
         if let Some(subscriptions) = &mut self.subscriptions {
             if !subscriptions.on_event(event, plugins) {
                 self.subscriptions = None;
@@ -277,10 +331,14 @@ impl Popup {
                                 if let Some((enabled, _)) = plugins.preview(id, change) {
                                     return Action::Apply {
                                         id: row.id.to_owned(),
-                                        change: PluginEdit::Selection(change),
+                                        change: Box::new(PluginEdit::Selection(change)),
                                         disables: row.enabled && !enabled,
                                     };
                                 }
+                            }
+                            MenuAction::Permissions => {
+                                self.permissions = Some(Permissions::open(&row, plugins));
+                                return Action::KeepOpen;
                             }
                             MenuAction::Edit => {
                                 self.registration = RegistrationFlow::edit(&row);
@@ -311,12 +369,18 @@ impl Popup {
             match key.code {
                 KeyCode::Esc => return Action::Close,
                 KeyCode::Char('r') if key.modifiers == KeyModifiers::CONTROL => {
-                    self.registration = Some(RegistrationFlow::register(Transport::Https(
-                        AuthMethod::None,
-                    )));
+                    self.registration = Some(RegistrationFlow::register(
+                        Transport::Https(AuthMethod::None),
+                        false,
+                    ));
                 }
                 KeyCode::Char('l') if key.modifiers == KeyModifiers::CONTROL => {
-                    self.registration = Some(RegistrationFlow::register(Transport::Local));
+                    self.registration = Some(RegistrationFlow::register(Transport::Local, false));
+                }
+                KeyCode::Char('p') if key.modifiers == KeyModifiers::CONTROL => {
+                    if let Some(row) = self.matching(plugins.rows()).get(self.selected) {
+                        self.permissions = Some(Permissions::open(row, plugins));
+                    }
                 }
                 KeyCode::Char('a') if key.modifiers == KeyModifiers::CONTROL => {
                     if let Some(row) = self.matching(plugins.rows()).get(self.selected)
@@ -365,6 +429,11 @@ impl Popup {
                     self.selected = self.selected.min(rows.len().saturating_sub(1));
                     if let Some(row) = rows.get(self.selected) {
                         self.choice = Some((row.id.to_owned(), 0));
+                    } else if self.query.is_empty() {
+                        self.registration = Some(RegistrationFlow::register(
+                            Transport::Https(AuthMethod::OAuth),
+                            true,
+                        ));
                     }
                 }
                 _ => {}
@@ -401,7 +470,9 @@ impl Popup {
         );
         let rows = self.matching(view.rows());
         let mut lines = vec![Line::from(format!("Project: {project}"))];
-        if let Some(account) = &self.account {
+        if let Some(permissions) = &self.permissions {
+            permissions.render(&mut lines, inner.height, theme);
+        } else if let Some(account) = &self.account {
             account.render(&mut lines, theme);
         } else if let Some(registration) = &self.registration {
             registration.render(&mut lines, theme);
@@ -457,7 +528,7 @@ impl Popup {
                     .map(|action| format!(" · Ctrl+A {action}"))
                     .unwrap_or_default();
                 lines.push(Line::from(format!(
-                    "↑/↓ select · Enter actions{account} · Esc close"
+                    "↑/↓ select · Enter actions · Ctrl+P tools{account} · Esc close"
                 )));
                 let window = usize::from(inner.height.saturating_sub(5) / 2).max(1);
                 let start = selected.saturating_sub(window - 1);
@@ -475,7 +546,7 @@ impl Popup {
                 }
             } else {
                 lines.push(Line::from(if self.query.is_empty() {
-                    "No MCP servers yet. Press Ctrl+R or Ctrl+L to add one. Esc close"
+                    "No servers yet. Enter guided setup (/mcp add) · Esc close"
                 } else {
                     "No matching servers. Backspace to change the search · Esc close"
                 }));
@@ -504,9 +575,7 @@ fn render_change(
     lines.push(Line::from(row_label(row)));
     let target = label(&row.server.display_target());
     if row.server.stdio().is_some() {
-        lines.push(Line::from(format!(
-            "Local command: {target} (edit in config.toml)"
-        )));
+        lines.push(Line::from(format!("Local command: {target}")));
     } else {
         lines.push(Line::from(format!("Endpoint: {target}")));
     }
@@ -533,10 +602,10 @@ fn render_change(
 
 fn row_label(row: &PluginRow<'_>) -> String {
     let connection = match row.connection {
-        ServerStatus::Ready { .. } => "Connected",
-        ServerStatus::Disabled => "Not connected",
-        ServerStatus::Unavailable => "Unavailable",
-        ServerStatus::AuthenticationRequired => "Blocked",
+        ServerStatus::Ready { tool_count, .. } => format!("Connected · {tool_count} tools"),
+        ServerStatus::Disabled => "Not connected".into(),
+        ServerStatus::Unavailable => "Unavailable".into(),
+        ServerStatus::AuthenticationRequired => "Blocked".into(),
     };
     let account = match row.account {
         _ if row.server.stdio().is_some() => "Local process",

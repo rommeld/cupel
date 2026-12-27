@@ -109,6 +109,49 @@ mod tests {
     }
 
     #[test]
+    fn presets_round_trip_and_conflicting_modes_do_not_register() {
+        use cupel_coding_agent::mcp::ToolPolicy;
+        let home = Home::new("presets");
+        for conflict in ["--read-write", "--custom", "--all-tools", "--broker"] {
+            assert!(
+                !add_remote(&home.0, &["--read-only", conflict])
+                    .status
+                    .success()
+            );
+            assert!(!home.0.join("config.toml").exists());
+        }
+        for (flag, expected) in [
+            ("--read-only", ToolPolicy::ReadOnly),
+            ("--read-write", ToolPolicy::ReadWrite),
+            (
+                "--custom",
+                ToolPolicy::Custom(std::collections::BTreeSet::new()),
+            ),
+        ] {
+            let home = Home::new(flag);
+            let out = add_remote(&home.0, &[flag]);
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let registry = Registry::load(Some(&home.0)).unwrap();
+            let rows = registry.resolve(&home.0, &BTreeMap::new()).unwrap();
+            assert_eq!(rows[0].server.permissions(), Some(&expected));
+            assert!(!rows[0].enabled);
+        }
+        assert!(
+            add(&home.0, &["--read-only", "--", "example", "--read-write"])
+                .status
+                .success()
+        );
+        let registry = Registry::load(Some(&home.0)).unwrap();
+        let rows = registry.resolve(&home.0, &BTreeMap::new()).unwrap();
+        assert_eq!(rows[0].server.permissions(), Some(&ToolPolicy::ReadOnly));
+        assert_eq!(rows[0].server.stdio().unwrap().1, &["--read-write"]);
+    }
+
+    #[test]
     fn local_registration_preserves_child_arguments_without_launching_it() {
         let home = Home::new("stdio");
         let output = add(&home.0, &["--", "missing-mcp", "--help", "two words", ""]);

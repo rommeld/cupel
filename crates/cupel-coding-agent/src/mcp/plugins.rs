@@ -13,7 +13,7 @@ use cupel_agent::types::{AgentTool, AgentToolResult, ToolError};
 use crate::mcp::events::{EventCatalog, EventError};
 use crate::mcp::grants::{Grant, Kind, Store};
 use crate::mcp::session::event_poll::EventPolls;
-use crate::mcp::{AccountAction, AccountError, SkillPolicy, account};
+use crate::mcp::{AccountAction, AccountError, SkillPolicy, ToolPolicy, account};
 use crate::mcp::{
     AuthMethod, ConfigError, GrantError, LoadError, McpSession, PluginConfig, Registry, Selection,
     SelectionSource, Server, ServerStatus, SessionOverride, WriteGrant,
@@ -57,6 +57,8 @@ pub enum PluginChange {
 pub enum PluginEdit {
     Selection(PluginChange),
     Register(Server),
+    Setup(Server, PluginChange),
+    Permissions(ToolPolicy),
     Edit(Server),
     Remove,
 }
@@ -91,7 +93,7 @@ pub enum PluginEditError {
     InvalidEndpoint(&'static str),
     #[error("provide a nonempty MCP command and NUL-free arguments")]
     InvalidCommand,
-    #[error("a broker registration uses its own policy and cannot enable all_tools")]
+    #[error("a broker uses its own policy and cannot enable all_tools or permission presets")]
     BrokerAllTools,
     #[error("OAuth client ID and client secret must not be empty")]
     InvalidOAuth,
@@ -255,6 +257,11 @@ impl Plugins {
             .map_or("Writes unavailable: no MCP session", |session| {
                 session.write_status(row.id, row.connection)
             })
+    }
+
+    #[must_use]
+    pub fn discovered_tools(&self, id: &str) -> Option<Vec<super::DiscoveredTool>> {
+        self.0.as_ref()?.discovered_tools(id)
     }
 
     pub fn rows(&self) -> impl Iterator<Item = PluginRow<'_>> + '_ {
@@ -583,8 +590,17 @@ impl PluginConfig {
     fn apply(&self, id: &str, edit: PluginEdit) -> Result<Self, PluginEditError> {
         let home = self.home.as_deref().ok_or(PluginEditError::Unavailable)?;
         let path = home.join("config.toml");
-        if let PluginEdit::Register(server) = edit {
-            let mut written = register_server(home, id, server)?;
+        let scope = match &edit {
+            PluginEdit::Setup(_, change) => Some(*change),
+            _ => None,
+        };
+        if let PluginEdit::Register(server) | PluginEdit::Setup(server, _) = edit {
+            let mut written = register_scoped(
+                home,
+                id,
+                server,
+                scope.map(|change| (self.project.as_path(), change)),
+            )?;
             let added = written
                 .servers
                 .remove(id)
@@ -594,7 +610,9 @@ impl PluginConfig {
             preview.registry.servers.insert(id.to_owned(), added);
             // Project settings may already name this ID. Registration is not
             // consent to launch a process or connect during the current session.
-            if preview.selection(id).0 {
+            if let Some(change) = scope {
+                preview = preview.changed(id, change)?;
+            } else if preview.selection(id).0 {
                 preview = preview.changed(id, PluginChange::Session(Some(SessionOverride::Off)))?;
             }
             return Ok(preview.reconciled(id, &written));
@@ -669,6 +687,23 @@ impl PluginConfig {
     ) -> Result<Option<DocumentMut>, PluginEditError> {
         let original = self.registry.servers.get(id);
         match edit {
+            PluginEdit::Permissions(policy) => {
+                let server = original
+                    .ok_or(PluginEditError::Stale)?
+                    .clone()
+                    .with_permissions(policy)?;
+                if Some(&server) == original {
+                    return Ok(None);
+                }
+                let mut document = parse_document(content)?;
+                let servers = table(table(document.as_table_mut(), "mcp")?, "servers")?;
+                write_permissions(table(servers, id)?, &server);
+                if let Some((binding, _)) = self.overrides.0.get_mut(id) {
+                    *binding = server.clone();
+                }
+                self.registry.servers.insert(id.to_owned(), server);
+                Ok(Some(document))
+            }
             PluginEdit::Edit(mut server) => {
                 let original = original.ok_or(PluginEditError::Stale)?;
                 if server.same_destination(original) {
@@ -689,7 +724,9 @@ impl PluginConfig {
                 self.clear_references(id);
                 Ok(Some(document))
             }
-            PluginEdit::Register(_) | PluginEdit::Selection(_) => Err(PluginEditError::Document),
+            PluginEdit::Register(_) | PluginEdit::Setup(_, _) | PluginEdit::Selection(_) => {
+                Err(PluginEditError::Document)
+            }
         }
     }
 
@@ -704,10 +741,15 @@ impl PluginConfig {
 }
 
 /// Add a disabled registration without opening a session or contacting the server.
-pub fn register_server(
+pub fn register_server(home: &Path, id: &str, server: Server) -> Result<Registry, PluginEditError> {
+    register_scoped(home, id, server, None)
+}
+
+fn register_scoped(
     home: &Path,
     id: &str,
     mut server: Server,
+    scope: Option<(&Path, PluginChange)>,
 ) -> Result<Registry, PluginEditError> {
     validate_id(id)?;
     use std::os::unix::fs::DirBuilderExt as _;
@@ -727,7 +769,28 @@ pub fn register_server(
     }
     let mut document = parse_document(&content)?;
     write_registration(&mut document, id, &mut server)?;
+    if let Some((project, change)) = scope {
+        edit_default(&mut document, project, id, change)?;
+    }
     save_document(&path, &document, id, Some(&server))
+}
+
+fn write_permissions(registration: &mut dyn TableLike, server: &Server) {
+    match server.permissions() {
+        None => {
+            registration.remove("permissions");
+        }
+        Some(ToolPolicy::ReadOnly) => set_string(registration, "permissions", "read-only"),
+        Some(ToolPolicy::ReadWrite) => set_string(registration, "permissions", "read-write"),
+        Some(ToolPolicy::Custom(names)) => {
+            let mut custom = toml_edit::InlineTable::new();
+            custom.insert(
+                "custom",
+                Value::Array(names.iter().map(String::as_str).collect()),
+            );
+            registration.insert("permissions", toml_edit::value(custom));
+        }
+    }
 }
 
 fn write_registration(
@@ -737,6 +800,7 @@ fn write_registration(
 ) -> Result<(), PluginEditError> {
     let mcp = table(document.as_table_mut(), "mcp")?;
     let registration = table(table(mcp, "servers")?, id)?;
+    write_permissions(registration, server);
     let nonce = getrandom::u64().map_err(|_random| PluginEditError::BindingRevision)?;
     let revision = format!("{nonce:016x}");
     for key in ["url", "auth", "command", "args", "all_tools", "events"] {
