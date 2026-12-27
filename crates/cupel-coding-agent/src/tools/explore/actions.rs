@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use cupel_agent::types::{AgentTool, AgentToolResult};
 use cupel_core::types::{TextContent, ToolResultContent};
@@ -12,14 +12,38 @@ use crate::mcp::worker::RunError;
 pub(super) const WORKSPACE_NAMES: &[&str] =
     &["grep", "read", "bash", "jobs", "apply_patch", "skills"];
 pub(super) const MCP_NAMES: &[&str] = &["mcp_describe", "read_skill", "mcp_read"];
-pub(super) const DESCRIPTION: &str = "Stateless Monty Python. Call grep({pattern,...}), read({path,...}), bash({command,timeout,...}), jobs({action,id,...}), apply_patch({input,expectedObservations}), or skills({query}), each with one dict. Return the final expression. Read returns text and the live observation ID as observation; grep returns hits. Shell and patch return {ok,text,details}. Patches require observed existing files. Do not edit for review or advice. Shell effects cannot be undone.";
-pub(super) const MCP_DESCRIPTION: &str = "Stateless Monty Python. Default workspace scope supports grep, read, bash, jobs, apply_patch, and skills. Pass scope: mcp for one remote operation: mcp_describe({query}), read_skill({name,path?}), or mcp_read({server,name,revision,arguments}). Remote skills must be listed and approved. MCP scope has no workspace operations. Return the final expression. Patches require current observations. Shell effects cannot be undone.";
+pub(super) const DESCRIPTION: &str = "Stateless Monty Python. Pass one positional dict per host function, \
+    no keyword arguments. Use True, False, None. Return the final expression. \
+    Default workspace: grep({'pattern':'TODO'}), read({'path':'src/lib.rs'}), \
+    bash({'command':'git status', 'timeout':10, 'background':False}), \
+    jobs({'action':'wait','id':job_id}), apply_patch({'input':patch,'expectedObservations':[obs]}), \
+    skills({'query':'review'}). Bash timeout is in seconds. Shell and patch return {ok,text,details}. \
+    grep returns hits; read returns text and the current observation ID as observation for patches. \
+    Existing files require current observations. \
+    Do not edit for review or advice. Shell effects cannot be undone.";
+
+pub(super) static MCP_DESCRIPTION: LazyLock<String> = LazyLock::new(|| {
+    [
+        DESCRIPTION,
+        " For MCP, pass scope: mcp (no workspace operations). Use one host function per script: \
+         mcp_describe({'query':'issue'}), read_skill({'name':'mcp:tracker/review'}), or for granted reads \
+         mcp_read({'server':'tracker','name':'tracker_issue__...','revision':'abc','arguments':{'id':1}}). \
+         Replace example values from discovery; use python_name if present, otherwise name, \
+         as the mcp_read name string, never as a function. Remote skills must be listed and approved; \
+         read_skill accepts an optional path after activation.",
+    ]
+    .concat()
+});
+
 pub(super) const STUBS: &str = "
 from typing import Any
 def bash(args: dict[str, Any], /) -> dict[str, Any]: ...
 def jobs(args: dict[str, Any], /) -> dict[str, Any]: ...
 def apply_patch(args: dict[str, Any], /) -> dict[str, Any]: ...
 def skills(args: dict[str, str], /) -> list[dict[str, str]]: ...
+";
+pub(super) const MCP_STUBS: &str = "
+from typing import Any
 def mcp_describe(args: dict[str, Any], /) -> dict[str, Any]: ...
 def read_skill(args: dict[str, str], /) -> dict[str, Any]: ...
 def mcp_read(args: dict[str, Any], /) -> Any: ...
@@ -89,7 +113,7 @@ impl Actions {
                 }) {
                     return Err(RunError::Arguments);
                 }
-                args["operation"] = json!("describe");
+                args["operation"] = json!("describe_for_code");
                 "mcp"
             }
             "read_skill" => {

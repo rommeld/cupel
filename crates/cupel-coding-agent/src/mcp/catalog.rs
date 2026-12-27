@@ -161,10 +161,17 @@ pub(super) struct Description<'tool> {
     next_offset: Option<usize>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum View {
+    Native,
+    Code,
+}
+
 pub(super) fn describe<'tool>(
     tools: impl Iterator<Item = (&'tool str, &'tool CatalogTool, ToolAccess<'tool>)>,
     query: &str,
     offset: usize,
+    view: View,
 ) -> Description<'tool> {
     let query = query.to_lowercase();
     let words: Vec<&str> = query.split_whitespace().collect();
@@ -187,7 +194,8 @@ pub(super) fn describe<'tool>(
             skipped += 1;
             continue;
         }
-        let python = access.call.is_none() || access.revision.is_some();
+        // Only native `run` binds aliases as functions. `code` passes them as data to mcp_read.
+        let python = view == View::Native && (access.call.is_none() || access.revision.is_some());
         let schema = &tool.wire.input_schema;
         let (input_schema, input_schema_partial) =
             if access.call.is_some() || fits_input_hint(schema) {
@@ -223,7 +231,12 @@ pub(super) fn describe<'tool>(
             description,
             revision: access.revision,
             python_name: access.call.and(access.revision).map(|_| tool.alias()),
-            call: access.call,
+            call: match (view, access.call) {
+                (View::Code, Some(DirectCall::Local | DirectCall::Approval)) => {
+                    Some(DirectCall::Unavailable)
+                }
+                (_, call) => call,
+            },
             input_schema,
             input_schema_partial,
         });
