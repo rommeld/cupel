@@ -3912,6 +3912,7 @@ auth = "oauth"
                 failure_reason: None,
                 diff: None,
                 skill: None,
+                code: None,
                 took: None,
             }),
         });
@@ -4751,6 +4752,7 @@ auth = "oauth"
                     failure_reason: None,
                     diff: None,
                     skill: None,
+                    code: None,
                     took: None,
                 }),
             });
@@ -4768,6 +4770,7 @@ auth = "oauth"
                 failure_reason: None,
                 diff: Some("-1 old();\n+1 new();".into()),
                 skill: None,
+                code: None,
                 took: None,
             }),
         });

@@ -3312,28 +3312,17 @@ fn tool_outcome(
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let audit = cupel_coding_agent::modes::code_audit(details);
+    let code = details.and_then(crate::transcript::CodeSummary::from_details);
     let diff = details
-        .and_then(|d| d.get("diff"))
-        .and_then(serde_json::Value::as_str)
-        .map(|diff| {
-            if audit.is_empty() {
-                diff.to_owned()
-            } else {
-                format!("{audit}{text}\n{diff}")
-            }
-        });
+        .and_then(|d| d.get("diff")?.as_str())
+        .map(str::to_owned);
     let skill = details
         .filter(|_| !is_error)
-        .and_then(|d| d.get("skill"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string);
+        .and_then(|d| d.get("skill")?.as_str())
+        .map(Box::from);
     ToolOutcome {
-        text: if audit.is_empty() {
-            text
-        } else {
-            format!("{audit}{text}")
-        },
+        code,
+        text,
         is_error,
         failure_reason: details
             .filter(|_| is_error)
