@@ -45,6 +45,8 @@ pub(crate) enum RunError {
     Cancelled,
     #[error("MCP run timed out")]
     Timeout,
+    #[error("MCP read timed out; no result was confirmed")]
+    ReadTimeout,
     #[error("MCP Python script failed; check the declarations and execution limits")]
     Script,
     #[error("MCP {0}")]
@@ -77,8 +79,8 @@ pub(crate) enum RunError {
     InputSchema,
     #[error("MCP successful result does not match the output schema")]
     OutputSchema,
-    #[error("MCP server reported a tool error")]
-    RemoteTool,
+    #[error("MCP server reported a tool error; {0}")]
+    RemoteTool(&'static str),
     #[error("MCP server rejected the call (JSON-RPC code {0})")]
     RemoteRejected(i64),
     #[error("MCP tool request could not be prepared and was not sent")]
@@ -125,7 +127,7 @@ impl RunError {
             },
             Self::Script => "runtime",
             Self::Cancelled => "cancelled",
-            Self::Timeout => "timeout",
+            Self::Timeout | Self::ReadTimeout => "timeout",
             Self::WorkerUnavailable => "worker_unavailable",
             Self::CodeLimit
             | Self::CallLimit

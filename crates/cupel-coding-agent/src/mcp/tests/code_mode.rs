@@ -321,6 +321,48 @@ async fn conditional_catalog_verifies_every_page_and_guards_dispatch() {
 
 #[tokio::test]
 #[ignore = "requires the pinned Monty runtime binary in CUPEL_TEST_MONTY"]
+async fn scripted_reads_have_a_separate_bounded_deadline() {
+    use tokio::time::{self, Duration};
+
+    let (send, mut calls) = tokio::sync::mpsc::unbounded_channel();
+    let ((), requests) = with_fixture(&[("tracker", AuthMethod::None)], &["tracker"], |request| {
+        reply(request, match request.body()["method"].as_str().unwrap() {
+            "server/discover" => json!({"supportedVersions":["2026-07-28"], "capabilities":{"tools":{}}}),
+            "tools/list" => json!({"tools":[{"name":"lookup", "annotations":{"readOnlyHint":true}, "inputSchema":{"type":"object"}}]}),
+            "tools/call" => return FixtureReply::Stream(send.clone()),
+            method => panic!("unexpected MCP method {method}"),
+        })
+    }, async |registry| {
+        let session = start(registry, &["lookup"]).await;
+        let tool = &describe(&session, "lookup").await["tools"][0];
+        for seconds in [2, 31] {
+            let args = json!({"server":"tracker", "name":name(tool), "revision":tool["revision"], "arguments":{}});
+            let cancel = CancellationToken::new();
+            let read = session.scripted_read(args, &cancel);
+            tokio::pin!(read);
+            let (request, mut socket) = tokio::select! {
+                result = &mut read => panic!("read ended before dispatch: {result:?}"),
+                call = calls.recv() => call.unwrap(),
+            };
+            time::pause();
+            time::advance(Duration::from_secs(seconds)).await;
+            time::resume();
+            if seconds == 2 {
+                Reply::json(json!({"jsonrpc":"2.0", "id":request["id"], "result":{"content":[], "structuredContent":42}}))
+                    .write(&mut socket).await;
+                assert_eq!(read.await.unwrap()["data"], 42);
+            } else {
+                let error = time::timeout(Duration::from_secs(1), read).await.unwrap().unwrap_err();
+                assert_eq!(error.category(), "timeout");
+                assert!(error.to_string().contains("MCP read timed out"));
+            }
+        }
+    }).await;
+    assert_eq!(tool_calls(&requests).count(), 2);
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned Monty runtime binary in CUPEL_TEST_MONTY"]
 async fn script_diagnostics_preserve_call_counts_without_revealing_data() {
     let ((), requests) = with_fixture(&[("tracker", AuthMethod::None)], &["tracker"], |request| {
         reply(request, match request.body()["method"].as_str().unwrap() {

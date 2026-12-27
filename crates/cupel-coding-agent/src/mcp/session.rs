@@ -56,6 +56,7 @@ mod tests;
 const STARTUP_BUDGET: Duration = Duration::from_secs(3);
 const ATTEMPT_BUDGET: Duration = Duration::from_secs(1);
 const DIRECT_DISCOVERY_BUDGET: Duration = Duration::from_secs(30);
+const SCRIPTED_READ_BUDGET: Duration = Duration::from_secs(30);
 const PARALLEL_CONNECTIONS: usize = 4;
 const MAX_CONNECTIONS: usize = 32;
 const BROKER_REPLY_BUDGET: Duration = Duration::from_secs(40);
@@ -953,10 +954,13 @@ impl McpSession {
             .ok_or(RunError::Denied)?;
         let outcomes = CallOutcomes::default();
         let required = [tool];
+        let read = self.call_read(&id, server, &snapshot, &required, arguments, &outcomes);
         let result = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(RunError::Cancelled),
-            result = time::timeout(ATTEMPT_BUDGET, self.call_read(&id, server, &snapshot, &required, arguments, &outcomes)) => result.map_err(|_elapsed| RunError::Timeout)??,
+            result = time::timeout(SCRIPTED_READ_BUDGET, read) => {
+                result.map_err(|_elapsed| RunError::ReadTimeout)??
+            }
         };
         RunBlocks::new()?.project(result)
     }
@@ -1488,7 +1492,8 @@ impl AgentTool for McpSession {
          tools with a call field, use call with the exact server, name, and a JSON arguments object \
          matching inputSchema. The call field shows local execution, a granted read, required user \
          approval, or unavailable access. For tools with a revision, use run with the server, \
-         revision and Python code. Use python_name when provided, otherwise use name. The final \
+         revision and Python code. Use python_name when provided, otherwise use name. Prefer the \
+         result's data when present; blocks have type, handle and optional inline text. The final \
          expression selects JSON or a content block using \
          {'$block': handle}. For audio or resources, give the user the artifact ID for /mcp-export. \
          When mutate is available, pass the server, Python tool name and exact arguments for review."

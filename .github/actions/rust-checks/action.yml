@@ -49,6 +49,8 @@ runs:
         grep -Fxq 'test mcp::tests::skills::scripted_skill_rejections_never_fetch_from_a_server ... ok' "$log"
         grep -Fxq 'test workspace_worker::tests::cancellation_returns_the_completed_patch_and_keeps_undo ... ok' "$log"
         grep -Fxq 'test mcp::tests::code_mode_joins_dependent_reads_and_only_returns_the_selection ... ok' "$log"
+        grep -Fxq 'test mcp::tests::scripted_read_guidance_handles_optional_data_and_block_text ... ok' "$log"
+        grep -Fxq 'test mcp::tests::code_mode::scripted_reads_have_a_separate_bounded_deadline ... ok' "$log"
         grep -Fxq 'test mcp::tests::hosted_python_reads_follow_live_approvals ... ok' "$log"
         grep -Fxq 'test mcp::session::tests::code_mode_rechecks_read_permission_after_oauth_refresh ... ok' "$log"
         for test in output_types_work_for_open_and_closed_schemas schema_less_data_can_be_narrowed_before_use \

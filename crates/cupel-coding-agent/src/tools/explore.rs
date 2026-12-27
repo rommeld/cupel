@@ -213,7 +213,21 @@ impl AgentTool for ExploreTool {
 
     fn parameters(&self) -> Value {
         if self.actions.as_ref().is_some_and(Actions::has_mcp) {
-            return json!({"type":"object","properties":{"code":{"type":"string"},"scope":{"type":"string","enum":["workspace","mcp"]}},"required":["code"],"additionalProperties":false});
+            return json!({
+                "type":"object",
+                "properties":{
+                    "code":{
+                        "type":"string",
+                        "description":"Monty Python. For r = mcp_read(...), prefer structured data via r.get('data') when present. \
+                            r['blocks'] contains descriptors with type, handle and optional text. \
+                            Text over 1 KiB or beyond the inline budget is omitted. \
+                            Use b.get('text', '') for each block."
+                    },
+                    "scope":{"type":"string","enum":["workspace","mcp"]}
+                },
+                "required":["code"],
+                "additionalProperties":false
+            });
         }
         json!({"type":"object","properties":{"code":{"type":"string"}},"required":["code"],"additionalProperties":false})
     }

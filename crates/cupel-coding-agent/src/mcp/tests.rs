@@ -305,6 +305,70 @@ async fn scripted_read_requires_a_current_read_grant_and_catalog_revision() {
 }
 
 #[tokio::test]
+#[ignore = "requires the pinned Monty worker beside the test executable"]
+async fn scripted_read_guidance_handles_optional_data_and_block_text() {
+    let root = ExportDir::new();
+    let ((), requests) = with_fixture(&[("tracker", AuthMethod::None)], &["tracker"], |request| {
+        let result = match request.body["method"].as_str().unwrap() {
+            "server/discover" => json!({"supportedVersions":["2026-07-28"], "capabilities":{"tools":{}}}),
+            "tools/list" => json!({"tools":[{"name":"lookup", "annotations":{"readOnlyHint":true}, "inputSchema":{"type":"object"}}]}),
+            "tools/call" => match request.body["params"]["arguments"]["mode"].as_str().unwrap() {
+                "structured" => json!({"structuredContent":{"ok":true}, "content":[{"type":"text", "text":"x".repeat(1025)}]}),
+                "text" => json!({"content":[{"type":"text", "text":"short"}]}),
+                "error" => json!({"isError":true, "content":[{"type":"text", "text":"Unknown field: secret"}]}),
+                other => panic!("unexpected mode {other}"),
+            },
+            method => panic!("unexpected method {method}"),
+        };
+        FixtureReply::Send(Reply::json(json!({"jsonrpc":"2.0","id":request.body["id"],"result":result})))
+    }, async |mut registry| {
+        registry.servers.get_mut("tracker").unwrap().allow_read.insert("lookup".into());
+        let mut ingredients = bootstrap::load_with_mcp(
+            &root.0, None, &cupel_core::provider::Registry::new(), Frontend::Tui,
+            async |workspace, _defaults| {
+                let mut session = McpSession::discover(&registry, &root.0, &BTreeMap::new(), workspace).await?;
+                session.set_worker_path(worker::installed_path()).await;
+                Ok(session)
+            },
+        ).await;
+        let recorder = crate::session::SessionRecorder::new(None, &root.0, "read-guidance", "fixture");
+        ingredients.bind_session(&recorder, &root.0);
+        ingredients.use_freihaendig(&recorder, &root.0).await.unwrap();
+        let tool = &ingredients.tools[0];
+        let params = tool.parameters();
+        let guidance = params["properties"]["code"]["description"].as_str().unwrap();
+        assert!(guidance.contains("r.get('data')") && guidance.contains("b.get('text', '')"));
+        let exec = |code: &str| tool.execute("code", json!({"scope":"mcp", "code":code}), CancellationToken::new(), None);
+        let catalog = exec("mcp_describe({'query':'lookup'})['text']").await.unwrap();
+        let [ToolResultContent::Text(text)] = catalog.content.as_slice() else { panic!("expected catalog") };
+        let catalog: String = serde_json::from_str(&text.text).unwrap();
+        let entry = &serde_json::from_str::<Value>(&catalog).unwrap()["tools"][0];
+        for (mode, expected) in [
+            ("structured", json!([{"ok":true}, [""]])),
+            ("text", json!([null, ["short"]])),
+            ("error", Value::Null),
+        ] {
+            let args = json!({"server":"tracker", "name":entry["name"], "revision":entry["revision"], "arguments":{"mode":mode}});
+            let result = exec(&format!("r = mcp_read({args})\n[r.get('data'), [b.get('text', '') for b in r['blocks']]]")).await.unwrap();
+            let [ToolResultContent::Text(text)] = result.content.as_slice() else { panic!("expected script result") };
+            if mode == "error" {
+                assert!(text.text.contains("entity schema") && !text.text.contains("secret"), "{}", text.text);
+                assert_eq!(result.details.unwrap()["codeOperations"][0]["status"], "failed");
+            } else {
+                assert_eq!(serde_json::from_str::<Value>(&text.text).unwrap(), expected);
+            }
+        }
+    }).await;
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.body["method"] == "tools/call")
+            .count(),
+        3
+    );
+}
+
+#[tokio::test]
 #[ignore = "requires the pinned Monty runtime binary in CUPEL_TEST_MONTY"]
 async fn code_mode_joins_dependent_reads_and_only_returns_the_selection() {
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRH0AAAAASUVORK5CYII=";
