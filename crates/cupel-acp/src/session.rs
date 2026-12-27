@@ -162,6 +162,7 @@ impl Runtime {
         if config.freihaendig {
             ingredients
                 .use_freihaendig(&recorder, &cwd)
+                .await
                 .map_err(invalid)?;
         }
         let preset = ingredients.settings.presets.get(DEFAULT_PRESET);

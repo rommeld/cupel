@@ -4,6 +4,8 @@
 
 - Preserve provider-neutral behavior and existing safety boundaries.
 - Keep user configuration and tool execution out of `cupel-core`.
+- Create or edit Markdown files only when the user asks or the task requires it.
+  Keep progress updates and interim results in chat.
 - Use `mcp describe` to check tool availability and approval requirements. Do not
   infer upstream account permissions from the catalog.
 

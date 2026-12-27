@@ -18,6 +18,28 @@ mod tests {
     }
 
     #[test]
+    fn default_requires_monty_instead_of_falling_back_to_direct_tools() {
+        let root = tempfile::tempdir().unwrap();
+        let binary = root.path().join("cupel");
+        std::fs::copy(env!("CARGO_BIN_EXE_cupel"), &binary).unwrap();
+        let output = Command::new(binary)
+            .args(["--model", "gpt-6.1-sol"])
+            .current_dir(root.path())
+            .env_clear()
+            .env("CUPEL_HOME", root.path().join("home"))
+            .env("OLLAMA_HOST", "http://127.0.0.1:9")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("Monty") && stderr.contains("--direct-tools"),
+            "{stderr}"
+        );
+    }
+
+    #[test]
     fn failed_plain_request_exits_nonzero_and_reports_on_stderr() {
         let root = std::env::temp_dir().join(format!(
             "cupel-plain-exit-{}-{}",
@@ -30,7 +52,7 @@ mod tests {
         // No configured or exported key, the provider fails before any HTTP
         // request. A real agent turn still runs, exercising plain mode's exit.
         let mut child = Command::new(env!("CARGO_BIN_EXE_cupel"))
-            .args(["--plain", "--model", "gpt-6.1-sol"])
+            .args(["--plain", "--direct-tools", "--model", "gpt-6.1-sol"])
             .current_dir(&project)
             .env("CUPEL_HOME", root.join("home"))
             .env_remove("OPENAI_API_KEY")

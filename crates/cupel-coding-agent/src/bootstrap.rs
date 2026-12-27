@@ -75,11 +75,12 @@ impl Ingredients {
         system_prompt::with_skill_catalog(&self.base_system_prompt, &self.skills)
     }
 
-    pub fn use_freihaendig(
+    pub async fn use_freihaendig(
         &mut self,
         recorder: &crate::session::SessionRecorder,
         cwd: &Path,
     ) -> Result<(), &'static str> {
+        let worker = crate::mcp::worker::verified_path().await;
         let reader = ReadTool::new(cwd).with_instructions(Arc::clone(&self.instructions));
         let guard = Arc::clone(&self.hooks.guard);
         let mut actions = code_actions(
@@ -91,9 +92,15 @@ impl Ingredients {
         );
         actions.skills.clone_from(&self.skills);
         actions.skill_policy = Some(recorder.remote_skill_policy());
-        recorder.bind_code_plugins(self.plugins.clone());
         actions.plugins = Some(recorder.code_plugins());
-        let tool = workspace_code(cwd, reader, &recorder.source_observations(), actions)?;
+        let tool = workspace_code(
+            cwd,
+            reader,
+            &recorder.source_observations(),
+            actions,
+            worker,
+        )?;
+        recorder.bind_code_plugins(self.plugins.clone());
         let tool = match recorder.worker() {
             Some(worker) => worker.code_tool(
                 tool,
@@ -412,9 +419,11 @@ pub(crate) fn workspace_code(
     reader: ReadTool,
     observations: &Arc<SourceObservations>,
     actions: Actions,
+    worker: Option<PathBuf>,
 ) -> Result<Arc<dyn AgentTool>, &'static str> {
-    let worker = crate::mcp::worker::installed_path()
-        .ok_or("--freihaendig requires the pinned Monty worker beside the Cupel executable")?;
+    let worker = worker.ok_or(
+        "Freihaendig requires a working copy of the pinned Monty worker beside the Cupel executable",
+    )?;
     let grep = Arc::new(GrepTool::new(cwd, Arc::new(GrepSearch::new(cwd))).with_history_identity());
     let reader = Arc::new(reader.with_observations(Arc::clone(observations)));
     Ok(Arc::new(

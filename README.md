@@ -21,12 +21,16 @@ Learn how to [subscribe to MCP events](https://cupel.si/documentation/plugins.ht
 
 ### From source
 
-From the Cupel checkout, use the Rust toolchain pinned in `rust-toolchain.toml`:
+Use the Rust toolchain in `rust-toolchain.toml` and Python 3.11 or later with `pip`.
+On macOS, install the Xcode Command Line Tools for `lipo`. From the checkout, run:
 
 ```sh
-cargo install --locked --path crates/cupel-tui
-cargo install --locked --path crates/cupel-acp
+	sh install.sh --from-source
 ```
+
+The installer builds `cupel` and `cupel-acp` and installs the pinned Monty worker beside
+them in `~/.cupel/bin`. Continue with step 2 above. Running `cargo install` alone omits
+the worker. For a development build, see [Contributing](CONTRIBUTING.md#getting-started).
 
 ## Change a task while Cupel works
 

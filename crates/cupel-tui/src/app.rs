@@ -1422,7 +1422,7 @@ impl App {
         .await;
         ingredients.bind_session(&self.recorder, cwd);
         if self.freihaendig()
-            && let Err(reason) = ingredients.use_freihaendig(&self.recorder, cwd)
+            && let Err(reason) = ingredients.use_freihaendig(&self.recorder, cwd).await
         {
             self.notice(reason);
             return self;
@@ -1612,7 +1612,7 @@ impl App {
         );
         ingredients.bind_session(&recorder, cwd);
         if carry.freihaendig
-            && let Err(reason) = ingredients.use_freihaendig(&recorder, cwd)
+            && let Err(reason) = ingredients.use_freihaendig(&recorder, cwd).await
         {
             ingredients.block_freihaendig(cwd, reason);
         }

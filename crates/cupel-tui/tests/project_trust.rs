@@ -104,6 +104,7 @@ mod tests {
             String::from_utf8(request).unwrap()
         });
         let mut child = Command::new(env!("CARGO_BIN_EXE_cupel"))
+            .arg("--direct-tools")
             .args(["--plain", "--model", "gpt-6.1-sol", "--thinking", "off"])
             .current_dir(&cwd)
             .env("CUPEL_HOME", &home)

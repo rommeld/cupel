@@ -52,7 +52,7 @@ async fn scripted_skill_rejections_never_fetch_from_a_server() {
         let mut ingredients = ingredients(&root, &ProviderRegistry::new(), registry).await;
         let recorder = SessionRecorder::new(None, &root.0, "scripted-skill", "fixture");
         ingredients.bind_session(&recorder, &root.0);
-        ingredients.use_freihaendig(&recorder, &root.0).unwrap();
+        ingredients.use_freihaendig(&recorder, &root.0).await.unwrap();
         let tool = &ingredients.tools[0];
         for args in [
             json!({"code":"read_skill({'name':read({'path':'local.txt'})['text']})"}),
