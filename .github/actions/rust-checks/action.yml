@@ -9,6 +9,9 @@ runs:
     - name: Run Clippy
       shell: bash
       run: cargo clippy --workspace --all-targets --locked -- -D warnings
+    - name: Keep library diagnostics off the terminal and protocol streams
+      shell: bash
+      run: cargo clippy --workspace --lib --locked -- -D clippy::print_stdout -D clippy::print_stderr
     - name: Reject unwrap in production targets
       shell: bash
       run: cargo clippy --workspace --lib --bins --locked -- -D clippy::unwrap_used
@@ -45,7 +48,7 @@ runs:
         cp "$test_binary" "$suite/tests"
         cp "$CUPEL_TEST_MONTY" "$suite/cupel-monty-$expected"
         log="$RUNNER_TEMP/mcp-test.log"
-        "$suite/tests" --ignored --format pretty --color never tools::explore:: mcp:: workspace_worker:: | tee "$log"
+        "$suite/tests" --ignored --format pretty --color never | tee "$log"
         grep -Fxq 'test mcp::tests::skills::scripted_skill_rejections_never_fetch_from_a_server ... ok' "$log"
         grep -Fxq 'test workspace_worker::tests::cancellation_returns_the_completed_patch_and_keeps_undo ... ok' "$log"
         grep -Fxq 'test mcp::tests::code_mode_joins_dependent_reads_and_only_returns_the_selection ... ok' "$log"
@@ -59,3 +62,4 @@ runs:
           freihaendig_can_request_first_use_mcp_approval freihaendig_rejects_bad_calls_before_dispatch; do
           grep -Fxq "test mcp::tests::code_mode::$test ... ok" "$log"
         done
+        cargo nextest run --locked -p cupel-tui --test gateway --run-ignored only

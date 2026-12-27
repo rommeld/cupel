@@ -6,8 +6,12 @@ const PER_M: f64 = 1_000_000.0;
 
 /// Fill in `usage.cost` from a model's per million pricing.
 pub(crate) fn calculate_cost(model: &Model, usage: &mut Usage) {
-    let long_write = usage.cache_write1h.unwrap_or(0) as f64;
-    let short_write = usage.cache_write as f64 - long_write;
+    usage.cache_write1h = usage
+        .cache_write1h
+        .map(|tokens| tokens.min(usage.cache_write));
+    let hourly = usage.cache_write1h.unwrap_or_default();
+    let short_write = (usage.cache_write - hourly) as f64;
+    let long_write = hourly as f64;
 
     // Long context tiers, the highest
     // tier below the total prompt size reprices the whole request.
@@ -318,6 +322,25 @@ mod tests {
         // 200k input + 100k cache reads cross 272k together.
         assert_close(usage.cost.input, 4.0 * 200_000.0 / PER_M);
         assert_close(usage.cost.cache_read, 0.4 * 100_000.0 / PER_M);
+    }
+
+    #[test]
+    fn one_hour_writes_cannot_exceed_the_billed_total() {
+        let mut model = tiered_model();
+        model.cost.cached_write = 10.0;
+        for total in [0, 3, 10] {
+            let mut usage = Usage {
+                cache_write: total,
+                cache_write1h: Some(10),
+                ..Usage::default()
+            };
+            calculate_cost(&model, &mut usage);
+            assert_close(
+                usage.cost.cache_write,
+                2.0 * model.cost.input * total as f64 / PER_M,
+            );
+            assert_close(usage.cost.total, usage.cost.cache_write);
+        }
     }
 
     #[test]

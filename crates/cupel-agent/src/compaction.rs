@@ -921,6 +921,24 @@ mod tests {
     }
 
     #[test]
+    fn unicode_excerpts_mark_only_clipped_text_and_never_split_a_character() {
+        for text in ["abc", "aé文🦀", "e\u{301}"] {
+            let messages = [user(text)];
+            let full = format!("[User]\n{text}\n");
+            for limit in 0..=full.len() + 1 {
+                let (excerpt, covered) = serialize_conversation(&messages, limit, Some("…"));
+                let expected = if limit < full.len() {
+                    format!("{}…", &full[..full.floor_char_boundary(limit)])
+                } else {
+                    full.clone()
+                };
+                assert_eq!(excerpt, expected, "limit {limit}");
+                assert_eq!(covered, 1);
+            }
+        }
+    }
+
+    #[test]
     fn cut_index_zero_when_everything_fits_budget() {
         let messages = vec![user("short"), user("also short")];
         assert_eq!(find_cut_index(&messages, 20_000), 0);

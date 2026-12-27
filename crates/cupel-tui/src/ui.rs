@@ -3743,6 +3743,19 @@ events = true
     }
 
     #[test]
+    fn page_keys_move_at_least_one_line_and_are_symmetric() {
+        let mut app = test_app();
+        app.last_total_lines = 100;
+        for (height, step) in [(0, 1), (1, 1), (2, 1), (9, 4), (20, 10)] {
+            app.last_transcript_height = height;
+            press(&mut app, KeyCode::PageUp);
+            assert_eq!(app.scroll_from_bottom, step, "height {height}");
+            press(&mut app, KeyCode::PageDown);
+            assert_eq!(app.scroll_from_bottom, 0, "height {height}");
+        }
+    }
+
+    #[test]
     fn scroll_clamps_to_content() {
         let mut app = test_app();
         for i in 0..50 {

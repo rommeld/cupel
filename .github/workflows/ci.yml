@@ -77,6 +77,11 @@ jobs:
           fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
           persist-credentials: false
       - uses: ./.github/actions/rust-checks
+      - name: Test offline benchmark scoring and provenance
+        run: |
+          for suite in tools/freihaendig tools/tool-call-baseline; do
+            python3 -m unittest discover -s "$suite" -v
+          done
       - name: Validate headless trajectories with Harbor
         run: |
           venv="$RUNNER_TEMP/cupel-harbor-test"
