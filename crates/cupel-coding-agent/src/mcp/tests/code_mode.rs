@@ -8,10 +8,90 @@ use tokio_util::sync::CancellationToken;
 use cupel_agent::types::{AgentTool, ToolError};
 use cupel_core::types::ToolResultContent;
 
+use crate::bootstrap::{self, Frontend};
 use crate::mcp::http::CATALOG_REVISION_EXTENSION;
-use crate::mcp::tests::{FixtureReply, Reply, Request, describe, with_fixture};
+use crate::mcp::tests::{ExportDir, FixtureReply, Reply, Request, describe, with_fixture};
 use crate::mcp::{AuthMethod, McpSession, Registry};
+use crate::session::SessionRecorder;
 use crate::workspace_execution::WorkspaceExecution;
+
+#[tokio::test]
+#[ignore = "requires the pinned Monty worker beside the test executable"]
+async fn freihaendig_rejects_bad_calls_before_dispatch() {
+    let root = ExportDir::new();
+    let ((), requests) = with_fixture(&[("tracker", AuthMethod::None)], &["tracker"], |request| {
+        reply(request, match request.body()["method"].as_str().unwrap() {
+            "server/discover" => json!({"supportedVersions":["2026-07-28"], "capabilities":{"tools":{}}}),
+            "tools/list" => json!({"tools":[{"name":"issue", "annotations":{"readOnlyHint":true}, "inputSchema":{"type":"object"}}]}),
+            "tools/call" => json!({"content":[], "structuredContent":{"ok":true}}),
+            method => panic!("unexpected MCP method {method}"),
+        })
+    }, async |mut registry| {
+        let server = registry.servers.get_mut("tracker").unwrap();
+        server.all_tools = true;
+        server.allow_read.insert("issue".into());
+        let mut ingredients = bootstrap::load_with_mcp(
+            &root.0, None, &cupel_core::provider::Registry::new(), Frontend::Tui,
+            async |workspace, _defaults| {
+                let mut session = McpSession::discover(&registry, &root.0, &BTreeMap::new(), workspace).await?;
+                session.set_worker_path(crate::mcp::worker::installed_path()).await;
+                let native = describe(&session, "issue").await;
+                assert!(native["python"].as_str().unwrap().contains("def tracker_issue__"));
+                Ok(session)
+            },
+        ).await;
+        let recorder = SessionRecorder::new(None, &root.0, "code-contract", "fixture");
+        ingredients.bind_session(&recorder, &root.0);
+        ingredients.use_freihaendig(&recorder, &root.0).await.unwrap();
+        let tool = &ingredients.tools[0];
+        let description = tool.description();
+        for hint in ["one positional dict", "True, False, None", "bash({'command':", "mcp_read({'server':", "python_name"] {
+            assert!(description.contains(hint), "missing {hint}");
+        }
+        let exec = |scope: &str, code: &str| tool.execute("code", json!({"scope":scope,"code":code}), CancellationToken::new(), None);
+        let catalog = exec("mcp", "mcp_describe({'query':'issue'})['text']").await.unwrap();
+        let [ToolResultContent::Text(text)] = catalog.content.as_slice() else { panic!("expected catalog text") };
+        let catalog: String = serde_json::from_str(&text.text).unwrap();
+        let catalog: Value = serde_json::from_str(&catalog).unwrap();
+        assert_eq!(catalog["python"], "");
+        let entry = &catalog["tools"][0];
+        assert_eq!(entry["call"], "read");
+        assert_eq!(entry["name"], "issue");
+        let alias = entry["python_name"].as_str().unwrap();
+        let direct = format!("{alias}({{'key':'secret'}})");
+        // Reduced reproductions of the seven failures in the original two sessions.
+        for (scope, script, hint) in [
+            ("workspace", "bash({'command':'secret','background':true})", "True, False and None"),
+            ("workspace", "print(bash('secret'))", "one positional dict"),
+            ("workspace", "bash('secret', timeout_ms=10000)", "one positional dict"),
+            ("mcp", "mcp_read({'server':'tracker','name':'issue','revision':'secret','arguments':{'flag':true}})", "True, False and None"),
+            ("mcp", "mcp_read(server='tracker',name='issue',revision='secret',arguments={})", "one positional dict"),
+            ("mcp", &direct, "string to mcp_read"),
+            ("mcp", "mcp_read('tracker','issue','secret',{})", "one positional dict"),
+            // The checker must reject cross-scope references before a valid first operation runs.
+            ("workspace", "bash({'command':'echo secret'}); mcp_describe({'query':''})", "unresolved-reference"),
+            ("mcp", "mcp_describe({'query':''}); bash({'command':'echo secret'})", "unresolved-reference"),
+        ] {
+            let result = exec(scope, script).await.unwrap();
+            let details = result.details.unwrap();
+            assert_eq!(details["scriptFailureKind"], "type_check", "{script}");
+            assert_eq!(details["codeOperations"], json!([]));
+            let [ToolResultContent::Text(text)] = result.content.as_slice() else { panic!("expected diagnostic") };
+            let message = &text.text;
+            assert!(message.contains("type check failed at line 1") && message.contains(hint), "{message}");
+            assert!(!message.contains("secret") && !message.contains(alias), "{message}");
+        }
+        let bash = exec("workspace", "bash({'command':'echo ok','timeout':10,'background':False})['commandOk']").await.unwrap();
+        assert!(matches!(bash.content.as_slice(), [ToolResultContent::Text(text)] if text.text == "true"));
+        let script = format!("mcp_read({{'server':'tracker','name':'{alias}','revision':{},'arguments':{{'flag':True}}}})['data']['ok']", entry["revision"]);
+        let result = exec("mcp", &script).await.unwrap();
+        assert!(matches!(result.content.as_slice(), [ToolResultContent::Text(text)] if text.text == "true"), "{:?}", result.content);
+    }).await;
+    let sent: Vec<_> = tool_calls(&requests).collect();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["name"], "issue");
+    assert_eq!(sent[0]["arguments"], json!({"flag":true}));
+}
 
 async fn start(mut registry: Registry, reads: &[&str]) -> McpSession {
     registry.servers.get_mut("tracker").unwrap().allow_read =

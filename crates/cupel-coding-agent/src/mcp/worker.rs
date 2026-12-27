@@ -338,7 +338,7 @@ where
         .feed(code, inputs, Vec::new(), false, &mut quiet)
         .await;
     let mut remaining_calls = budget.calls;
-    let mut event = script_event(event, source_lines)?;
+    let mut event = script_event(event, source_lines, functions)?;
     loop {
         match event {
             TurnEvent::Complete(value) => {
@@ -378,6 +378,7 @@ where
                         .resume(ResumeValue::Return(value), &mut quiet)
                         .await,
                     source_lines,
+                    functions,
                 )?;
             }
             _ => return Err(RunError::Denied),
@@ -388,12 +389,14 @@ where
 fn script_event(
     event: Result<TurnEvent, PoolError>,
     source_lines: usize,
+    functions: &[&str],
 ) -> Result<TurnEvent, RunError> {
     let (kind, guidance, line) = match event {
         Ok(event) => return Ok(event),
         Err(PoolError::Typing(diagnostics)) => {
-            let syntax = diagnostic_location(&diagnostics, "error[invalid-syntax]: ");
-            let location = syntax.or_else(|| diagnostic_location(&diagnostics, "error["));
+            let (header, location) = diagnostic(&diagnostics, "error[invalid-syntax]: ")
+                .or_else(|| diagnostic(&diagnostics, "error["))
+                .unwrap_or_default();
             let line = location
                 .and_then(|location| location.trim_start().strip_prefix("--> "))
                 .and_then(|location| location.split_once(':'))
@@ -401,14 +404,10 @@ fn script_event(
                 .and_then(|(_, location)| location.split_once(':'))
                 .and_then(|(line, _)| line.parse().ok())
                 .filter(|line| (1..=source_lines).contains(line));
-            if syntax.is_some() {
+            if header.starts_with("error[invalid-syntax]: ") {
                 ("syntax error", "check the Python syntax", line)
             } else {
-                (
-                    "type check failed",
-                    "match the function declarations and narrow JSON values before use",
-                    line,
-                )
+                ("type check failed", type_guidance(header, functions), line)
             }
         }
         Err(PoolError::Timeout { .. } | PoolError::CpuLimit { .. }) => (
@@ -449,10 +448,42 @@ fn script_event(
     }))
 }
 
-fn diagnostic_location<'a>(diagnostics: &'a str, header: &str) -> Option<&'a str> {
+fn diagnostic<'a>(diagnostics: &'a str, prefix: &str) -> Option<(&'a str, Option<&'a str>)> {
     let mut lines = diagnostics.lines();
-    lines.find(|line| line.starts_with(header))?;
-    lines.next()
+    let header = lines.find(|line| line.starts_with(prefix))?;
+    Some((header, lines.next()))
+}
+
+// Diagnostic text can contain script literals, remote names and source excerpts.
+// Only return fixed messages, even for an unknown rule or a malformed header.
+fn type_guidance(header: &str, functions: &[&str]) -> &'static str {
+    let rule = header
+        .strip_prefix("error[")
+        .and_then(|s| s.split_once("]: "));
+    match rule {
+        Some(("unresolved-reference", message)) => {
+            if matches!(message.split('`').nth(1), Some("true" | "false" | "null")) {
+                "unresolved-reference: use Python True, False and None instead of JSON true, false and null"
+            } else if functions.contains(&"mcp_read") {
+                "unresolved-reference: check names in MCP scope; pass the tool name as a string to mcp_read, not as a function"
+            } else {
+                "unresolved-reference: define the name first or check the functions available in this scope"
+            }
+        }
+        Some(("invalid-argument-type", _)) => {
+            "invalid-argument-type: check argument types; host functions take one positional dict, not a string"
+        }
+        Some(("unknown-argument", _)) => {
+            "unknown-argument: put host arguments in one positional dict, not keyword arguments"
+        }
+        Some(("missing-argument", _)) => {
+            "missing-argument: pass one positional dict to the host function, not keyword arguments"
+        }
+        Some(("too-many-positional-arguments", _)) => {
+            "too-many-positional-arguments: combine host arguments into one positional dict"
+        }
+        _ => "match the function declarations and narrow JSON values before use",
+    }
 }
 
 fn json_value(

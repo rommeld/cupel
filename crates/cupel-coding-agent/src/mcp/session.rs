@@ -1436,13 +1436,18 @@ fn call_review(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Describe {
+    query: String,
+    #[serde(default)]
+    offset: usize,
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum Args {
-    Describe {
-        query: String,
-        #[serde(default)]
-        offset: usize,
-    },
+    Describe(Describe),
+    DescribeForCode(Describe),
     Run {
         server: String,
         revision: String,
@@ -1575,8 +1580,9 @@ impl AgentTool for McpSession {
         let Ok(args) = serde_json::from_value(args) else {
             return Err("invalid MCP tool arguments".into());
         };
-        let (query, offset) = match args {
-            Args::Describe { query, offset } => (query, offset),
+        let (Describe { query, offset }, view) = match args {
+            Args::Describe(args) => (args, catalog::View::Native),
+            Args::DescribeForCode(args) => (args, catalog::View::Code),
             Args::ReadListedSkill { name, path } => {
                 return self
                     .skills
@@ -1656,7 +1662,7 @@ impl AgentTool for McpSession {
                 (*id, tool, access)
             })
         });
-        let mut description = serde_json::to_value(catalog::describe(tools, &query, offset))?;
+        let mut description = serde_json::to_value(catalog::describe(tools, &query, offset, view))?;
         if self.has_skill_servers(&live) {
             let connected = self.connected(&live).map(|(id, server, _)| (id, server));
             let (skills, truncated) = self.skills.describe(connected, &query).await;
