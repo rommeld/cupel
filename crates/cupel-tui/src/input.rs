@@ -27,7 +27,7 @@ pub(crate) struct InputLayout {
 }
 
 impl InputLayout {
-    pub fn new(text: &str, width: usize) -> Self {
+    pub(crate) fn new(text: &str, width: usize) -> Self {
         let mut lines = Vec::new();
         let mut positions = Vec::new();
         for logical in text.split('\n') {
@@ -48,11 +48,11 @@ impl InputLayout {
         Self { lines, positions }
     }
 
-    pub fn lines(&self) -> &[String] {
+    pub(crate) fn lines(&self) -> &[String] {
         &self.lines
     }
 
-    pub fn cursor_position(&self, cursor: usize) -> (usize, usize) {
+    pub(crate) fn cursor_position(&self, cursor: usize) -> (usize, usize) {
         self.positions
             .get(cursor)
             .copied()
@@ -63,7 +63,7 @@ impl InputLayout {
     /// Snap to the nearest character boundary, never inside a wide character.
     /// Only positions belonging to this row are candidates, so clicking past a
     /// soft-wrapped row cannot accidentally jump to the next row.
-    pub fn cursor_at(&self, row: usize, column: usize) -> usize {
+    pub(crate) fn cursor_at(&self, row: usize, column: usize) -> usize {
         let row = row.min(self.lines.len().saturating_sub(1));
         self.positions
             .iter()

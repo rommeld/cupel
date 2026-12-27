@@ -170,22 +170,22 @@ impl SkillEntry {
         })
     }
 
-    pub fn name(&self) -> &str {
+    pub(super) fn name(&self) -> &str {
         self.frontmatter["name"].as_str().unwrap_or_default()
     }
 
-    pub fn uri(&self) -> &str {
+    pub(super) fn uri(&self) -> &str {
         &self.uri
     }
 
-    pub fn description(&self) -> String {
+    pub(super) fn description(&self) -> String {
         label(
             self.frontmatter["description"].as_str().unwrap_or_default(),
             192,
         )
     }
 
-    pub fn check_activation_size(&self) -> Result<(), SkillError> {
+    pub(super) fn check_activation_size(&self) -> Result<(), SkillError> {
         let size = self.resource(&self.uri)?.size;
         if size > MAX_TEXT_BYTES {
             return Err(SkillError::ContextLimit { size });
@@ -193,7 +193,7 @@ impl SkillEntry {
         Ok(())
     }
 
-    pub fn verify_frontmatter(&self, bytes: &[u8]) -> Result<(), SkillError> {
+    pub(super) fn verify_frontmatter(&self, bytes: &[u8]) -> Result<(), SkillError> {
         let parsed = skills::frontmatter(bytes).map_err(|_error| SkillError::Frontmatter)?;
         let declared =
             yaml_serde::to_value(&self.frontmatter).map_err(|_error| SkillError::Frontmatter)?;
@@ -203,7 +203,7 @@ impl SkillEntry {
         Ok(())
     }
 
-    pub fn resource_uri(&self, path: &str) -> Result<String, SkillError> {
+    pub(super) fn resource_uri(&self, path: &str) -> Result<String, SkillError> {
         let path = path.strip_prefix("./").unwrap_or(path);
         if path.len() > MAX_URI_BYTES || !valid_path(path) {
             return Err(SkillError::InvalidEntry);
@@ -212,7 +212,7 @@ impl SkillEntry {
         Ok(format!("{root}/{path}"))
     }
 
-    pub fn resource(&self, uri: &str) -> Result<&Resource, SkillError> {
+    pub(super) fn resource(&self, uri: &str) -> Result<&Resource, SkillError> {
         self.files.get(uri).ok_or(SkillError::NotInManifest)
     }
 }
@@ -326,7 +326,7 @@ struct CachedFile {
 }
 
 impl SkillCatalog {
-    pub async fn list(connection: &Connection, deadline: Instant) -> (Self, Option<String>) {
+    pub(super) async fn list(connection: &Connection, deadline: Instant) -> (Self, Option<String>) {
         let mut catalog = Self::default();
         let mut warning = None;
         let mut remaining_bytes = MAX_CATALOG_BYTES;
@@ -397,7 +397,7 @@ impl SkillCatalog {
         (self, Some(format!("partial MCP skill catalog: {reason}")))
     }
 
-    pub async fn get(connection: &Connection, uri: &str) -> Result<SkillEntry, SkillError> {
+    pub(super) async fn get(connection: &Connection, uri: &str) -> Result<SkillEntry, SkillError> {
         let mut result = connection
             .skill_request("skills/get", json!({"uri": uri}), MAX_CATALOG_BYTES)
             .await?;
@@ -408,7 +408,7 @@ impl SkillCatalog {
         Ok(entry)
     }
 
-    pub fn invalidate(&mut self, uri: &str) {
+    pub(super) fn invalidate(&mut self, uri: &str) {
         if let Some(skill) = self.entries.get_mut(uri) {
             skill.latest = None;
             if skill.activated.is_none() {
@@ -418,39 +418,39 @@ impl SkillCatalog {
         self.cache = None;
     }
 
-    pub fn latest_entries(&self) -> impl Iterator<Item = &SkillEntry> {
+    pub(super) fn latest_entries(&self) -> impl Iterator<Item = &SkillEntry> {
         self.entries
             .values()
             .filter_map(|skill| skill.latest.as_deref())
     }
 
-    pub fn latest_entry(&self, uri: &str) -> Option<Arc<SkillEntry>> {
+    pub(super) fn latest_entry(&self, uri: &str) -> Option<Arc<SkillEntry>> {
         self.entries.get(uri)?.latest.as_ref().map(Arc::clone)
     }
 
-    pub fn is_approved(&self, entry: &Arc<SkillEntry>) -> bool {
+    pub(super) fn is_approved(&self, entry: &Arc<SkillEntry>) -> bool {
         self.entries
             .get(entry.uri())
             .and_then(|skill| skill.activated.as_ref())
             .is_some_and(|held| Arc::ptr_eq(held, entry))
     }
 
-    pub fn approve(&mut self, entry: Arc<SkillEntry>) {
+    pub(super) fn approve(&mut self, entry: Arc<SkillEntry>) {
         let skill = self.entries.entry(entry.uri.clone()).or_default();
         skill.latest = Some(Arc::clone(&entry));
         skill.activated = Some(entry);
     }
 
-    pub fn insert(&mut self, entry: SkillEntry) {
+    pub(super) fn insert(&mut self, entry: SkillEntry) {
         let skill = self.entries.entry(entry.uri.clone()).or_default();
         skill.latest = Some(Arc::new(entry));
     }
 
-    pub fn can_hold(&self, uri: &str) -> bool {
+    pub(super) fn can_hold(&self, uri: &str) -> bool {
         self.entries.contains_key(uri) || self.entries.len() < MAX_HELD_ENTRIES
     }
 
-    pub fn cached(&self, resource: &Resource) -> Option<Vec<u8>> {
+    pub(super) fn cached(&self, resource: &Resource) -> Option<Vec<u8>> {
         if let Some(cached) = &self.cache
             && cached.uri == resource.uri
             && cached.digest == resource.digest
@@ -462,7 +462,7 @@ impl SkillCatalog {
         None
     }
 
-    pub fn cache(&mut self, resource: &Resource, bytes: &[u8], ttl: Duration) {
+    pub(super) fn cache(&mut self, resource: &Resource, bytes: &[u8], ttl: Duration) {
         if !ttl.is_zero() && bytes.len() <= MAX_TEXT_BYTES {
             self.cache = Some(CachedFile {
                 uri: resource.uri.clone(),
@@ -475,7 +475,10 @@ impl SkillCatalog {
 }
 
 impl Resource {
-    pub async fn read(&self, connection: &Connection) -> Result<(Vec<u8>, Duration), SkillError> {
+    pub(super) async fn read(
+        &self,
+        connection: &Connection,
+    ) -> Result<(Vec<u8>, Duration), SkillError> {
         let mut result = connection
             .skill_request(
                 "resources/read",

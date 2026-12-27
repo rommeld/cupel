@@ -5,13 +5,13 @@ use std::path::PathBuf;
 use cupel_coding_agent::startup::ThinkingChoice;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Worker {
+pub(crate) enum Worker {
     Read,
     Edit,
 }
 
 #[derive(Clone, Default)]
-pub struct Config {
+pub(crate) struct Config {
     pub model: Option<String>,
     pub thinking: ThinkingChoice,
     pub home: Option<PathBuf>,
@@ -19,9 +19,9 @@ pub struct Config {
     pub freihaendig: bool,
 }
 
-pub const HELP: &str = "usage: cupel-acp [--model <id>] [--thinking off|minimal|low|medium|high|xhigh|max] [--worker read|edit | --freihaendig]\n\nRuns ACP v1 over stdin/stdout. Configure credentials through Cupel's environment\nor home configuration. Session directories come from the ACP client.\nWorker mode omits shell, hooks, and MCP. Run it inside an external sandbox.\n";
+pub(crate) const HELP: &str = "usage: cupel-acp [--model <id>] [--thinking off|minimal|low|medium|high|xhigh|max] [--worker read|edit | --freihaendig]\n\nRuns ACP v1 over stdin/stdout. Configure credentials through Cupel's environment\nor home configuration. Session directories come from the ACP client.\nWorker mode omits shell, hooks, and MCP. Run it inside an external sandbox.\n";
 
-pub fn parse(args: impl Iterator<Item = String>) -> Result<Option<Config>, String> {
+pub(crate) fn parse(args: impl Iterator<Item = String>) -> Result<Option<Config>, String> {
     let mut config = Config::default();
     let mut args = args;
     while let Some(arg) = args.next() {

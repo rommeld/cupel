@@ -13,7 +13,7 @@ pub(crate) struct DraftEditor {
 }
 
 impl DraftEditor {
-    pub fn prepare(draft: &str) -> io::Result<Self> {
+    pub(crate) fn prepare(draft: &str) -> io::Result<Self> {
         let setting = ["VISUAL", "EDITOR"]
             .into_iter()
             .filter_map(|name| std::env::var(name).ok())
@@ -45,7 +45,10 @@ impl DraftEditor {
     }
 
     /// `None` means Cupel received a termination signal while the editor owned the terminal.
-    pub async fn run(mut self, signals: &mut TerminationSignals) -> io::Result<Option<String>> {
+    pub(crate) async fn run(
+        mut self,
+        signals: &mut TerminationSignals,
+    ) -> io::Result<Option<String>> {
         let mut child = self.command.spawn().map_err(|error| {
             io::Error::new(error.kind(), format!("could not launch editor: {error}"))
         })?;

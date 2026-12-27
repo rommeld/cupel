@@ -678,15 +678,15 @@ pub(crate) enum Reservation {
 }
 
 impl RunInput {
-    pub fn hooks(&self) -> &dyn AgentHooks {
+    pub(crate) fn hooks(&self) -> &dyn AgentHooks {
         self.hooks.as_ref()
     }
 
-    pub fn starts_idle(&self) -> bool {
+    pub(crate) fn starts_idle(&self) -> bool {
         self.idle
     }
 
-    pub fn new(hooks: Arc<dyn AgentHooks>) -> Self {
+    pub(crate) fn new(hooks: Arc<dyn AgentHooks>) -> Self {
         Self {
             hooks,
             idle: false,
@@ -695,7 +695,7 @@ impl RunInput {
         }
     }
 
-    pub fn snapshot(&self, idle: bool) -> Batch {
+    pub(crate) fn snapshot(&self, idle: bool) -> Batch {
         let pending = self.pending.lock().expect("queue lock poisoned");
         let follow_up = idle && pending.steering.is_empty() && !pending.follow_ups.is_empty();
         let messages = if follow_up {
@@ -710,7 +710,7 @@ impl RunInput {
         }
     }
 
-    pub fn dispatch<T, E>(
+    pub(crate) fn dispatch<T, E>(
         &self,
         batch: &Batch,
         start: impl FnOnce() -> Result<T, E>,
@@ -730,7 +730,7 @@ impl RunInput {
         Ok(Some((stream, reserved)))
     }
 
-    pub fn restore_unsent(&self, reserved: Reservation) {
+    pub(crate) fn restore_unsent(&self, reserved: Reservation) {
         let mut pending = self.pending.lock().expect("queue lock poisoned");
         match reserved {
             Reservation::FollowUp(message) => pending.follow_ups.push_front(*message),
@@ -741,7 +741,7 @@ impl RunInput {
         }
     }
 
-    pub async fn steering_arrived(&self) {
+    pub(crate) async fn steering_arrived(&self) {
         let own = async {
             loop {
                 self.steering_signal.notified().await;
