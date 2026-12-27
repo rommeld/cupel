@@ -459,10 +459,12 @@ fn diagnostic<'a>(diagnostics: &'a str, prefix: &str) -> Option<(&'a str, Option
 // Diagnostic text can contain script literals, remote names and source excerpts.
 // Only return fixed messages, even for an unknown rule or a malformed header.
 fn type_guidance(header: &str, functions: &[&str]) -> &'static str {
-    let (rule, message) = header
+    let Some((rule, message)) = header
         .strip_prefix("error[")
         .and_then(|s| s.split_once("]: "))
-        .unwrap_or_default();
+    else {
+        return "match the function declarations and narrow JSON values before use";
+    };
     let host_call = message
         .rsplit_once(" function `")
         .and_then(|(_, callee)| callee.split_once('`'))

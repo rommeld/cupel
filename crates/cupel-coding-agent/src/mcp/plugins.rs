@@ -8,7 +8,7 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value};
 
-use cupel_agent::types::AgentTool;
+use cupel_agent::types::{AgentTool, AgentToolResult, ToolError};
 
 use crate::mcp::events::{EventCatalog, EventError};
 use crate::mcp::grants::{Grant, Kind, Store};
@@ -384,6 +384,18 @@ impl Plugins {
             .as_ref()
             .ok_or(super::worker::RunError::Denied)?
             .scripted_read(args, cancel)
+            .await
+    }
+
+    pub(crate) async fn hosted_call(
+        &self,
+        args: serde_json::Value,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<AgentToolResult, ToolError> {
+        self.0
+            .as_ref()
+            .ok_or(super::worker::RunError::Denied)?
+            .hosted_call(args, cancel)
             .await
     }
 

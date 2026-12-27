@@ -56,6 +56,6 @@ runs:
         for test in output_types_work_for_open_and_closed_schemas schema_less_data_can_be_narrowed_before_use \
           discovery_explains_generic_input_declarations script_diagnostics_preserve_call_counts_without_revealing_data \
           conditional_catalog_verifies_every_page_and_guards_dispatch python_reads_require_one_positional_json_object \
-          freihaendig_rejects_bad_calls_before_dispatch; do
+          freihaendig_can_request_first_use_mcp_approval freihaendig_rejects_bad_calls_before_dispatch; do
           grep -Fxq "test mcp::tests::code_mode::$test ... ok" "$log"
         done

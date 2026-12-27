@@ -1,6 +1,8 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -13,7 +15,83 @@ use crate::mcp::http::CATALOG_REVISION_EXTENSION;
 use crate::mcp::tests::{ExportDir, FixtureReply, Reply, Request, describe, with_fixture};
 use crate::mcp::{AuthMethod, McpSession, Registry};
 use crate::session::SessionRecorder;
+use crate::tools::ask_user::Answer;
 use crate::workspace_execution::WorkspaceExecution;
+
+#[tokio::test]
+#[ignore = "requires the pinned Monty worker beside the test executable"]
+async fn freihaendig_can_request_first_use_mcp_approval() {
+    let root = ExportDir::new();
+    let dispatched = Cell::new(0);
+    let ((), requests) = with_fixture(&[("tracker", AuthMethod::None)], &["tracker"], |request| {
+        reply(request, match request.body()["method"].as_str().unwrap() {
+            "server/discover" => json!({"supportedVersions":["2026-07-28"], "capabilities":{"tools":{}}}),
+            "tools/list" => json!({"tools":[{"name":"ListTeams", "annotations":{"readOnlyHint":true}, "inputSchema":{"type":"object"}}]}),
+            "tools/call" => {
+                dispatched.set(dispatched.get() + 1);
+                json!({"content":[], "structuredContent":{"teams":["Cupel"]}})
+            }
+            method => panic!("unexpected MCP method {method}"),
+        })
+    }, async |mut registry| {
+        registry.servers.get_mut("tracker").unwrap().all_tools = true;
+        let mut ingredients = bootstrap::load_with_mcp(
+            &root.0, None, &cupel_core::provider::Registry::new(), Frontend::Tui,
+            async |workspace, _defaults| McpSession::discover(&registry, &root.0, &BTreeMap::new(), workspace).await,
+        ).await;
+        let recorder = SessionRecorder::new(None, &root.0, "mcp-approval", "fixture");
+        ingredients.bind_session(&recorder, &root.0);
+        ingredients.use_freihaendig(&recorder, &root.0).await.unwrap();
+        let [code] = ingredients.tools.as_slice() else { panic!("expected the single code tool") };
+        let tool = Arc::new(crate::workspace_worker::Client::default()).code_tool(
+            Arc::clone(code), Vec::new(), recorder.remote_skill_policy(),
+        );
+        assert_eq!(tool.parameters()["properties"]["call"]["required"], json!(["server", "name", "arguments"]));
+        let exec = |args| tool.execute("code", args, CancellationToken::new(), None);
+        let catalog = exec(json!({"scope":"mcp", "code":"mcp_describe({'query':'ListTeams'})['text']"})).await.unwrap();
+        let [ToolResultContent::Text(text)] = catalog.content.as_slice() else { panic!("expected catalog text") };
+        let catalog: String = serde_json::from_str(&text.text).unwrap();
+        let catalog: Value = serde_json::from_str(&catalog).unwrap();
+        let entry = &catalog["tools"][0];
+        assert_eq!(entry["call"], "approval");
+        assert!(entry.get("revision").is_none());
+        let arguments = json!({"limit":1});
+        let call = json!({"server":entry["server"], "name":entry["name"], "arguments":arguments});
+        let mut questions = ingredients.questions.take().unwrap();
+        let missing_revision = exec(json!({"scope":"mcp", "code":"mcp_read({'server':'tracker','name':'ListTeams','arguments':{}})"})).await.unwrap();
+        assert!(matches!(missing_revision.content.as_slice(), [ToolResultContent::Text(text)] if text.text.contains("use scope: mcp with call instead of code")));
+        let mixed = exec(json!({"scope":"mcp", "call":call, "code":"42"})).await.unwrap();
+        assert_eq!(mixed.details.unwrap()["scriptFailed"], true);
+        assert!(questions.is_empty());
+        for (choice, before) in [(0, 0), (1, 0), (0, 1)] {
+            let args = json!({"scope":"mcp", "call":call});
+            let submit = exec(args);
+            let review = async {
+                let question = questions.recv().await.unwrap();
+                assert!(question.is_host_approval());
+                let review = &question.question().question;
+                assert!(review.contains("Tool: \"ListTeams\""), "{review}");
+                let (_, payload) = review.rsplit_once("Arguments:\n").unwrap();
+                assert_eq!(serde_json::from_str::<Value>(payload).unwrap(), arguments);
+                assert_eq!(dispatched.get(), before, "approval must precede dispatch");
+                question.answer(Answer::Picked(choice));
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(submit, review)
+            }).await.expect("direct call must request host approval");
+            if choice == 1 {
+                let result = result.unwrap();
+                assert!(matches!(result.content.as_slice(), [ToolResultContent::Text(text)] if text.text.contains("Cupel")));
+            } else {
+                assert!(result.is_err());
+            }
+        }
+    }).await;
+    let sent: Vec<_> = tool_calls(&requests).collect();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["name"], "ListTeams");
+    assert_eq!(sent[0]["arguments"], json!({"limit":1}));
+}
 
 #[tokio::test]
 #[ignore = "requires the pinned Monty worker beside the test executable"]
@@ -61,7 +139,7 @@ async fn freihaendig_rejects_bad_calls_before_dispatch() {
         assert_eq!(catalog["python"], "");
         let ungranted = &catalog["tools"][1];
         assert_eq!(ungranted["name"], "private_issue");
-        assert_eq!(ungranted["call"], "unavailable");
+        assert_eq!(ungranted["call"], "approval");
         assert!(ungranted.get("revision").is_none() && ungranted.get("python_name").is_none());
         let entry = &catalog["tools"][0];
         assert_eq!(entry["call"], "read");

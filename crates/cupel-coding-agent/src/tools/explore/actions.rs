@@ -1,6 +1,6 @@
 use std::sync::{Arc, LazyLock};
 
-use cupel_agent::types::{AgentTool, AgentToolResult};
+use cupel_agent::types::{AgentTool, AgentToolResult, ToolError};
 use cupel_core::types::{TextContent, ToolResultContent};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -30,7 +30,9 @@ pub(super) static MCP_DESCRIPTION: LazyLock<String> = LazyLock::new(|| {
          mcp_read({'server':'tracker','name':'tracker_issue__...','revision':'abc','arguments':{'id':1}}). \
          Replace example values from discovery; use python_name if present, otherwise name, \
          as the mcp_read name string, never as a function. Remote skills must be listed and approved; \
-         read_skill accepts an optional path after activation.",
+         read_skill accepts an optional path after activation. \
+         For hosted tools marked call: approval or read, pass call: {server,name,arguments} \
+         with the exact discovered name and omit code. Cupel prompts for approval when required.",
     ]
     .concat()
 });
@@ -66,6 +68,21 @@ impl Actions {
         self.plugins.as_ref()?.read().ok()?.tool()
     }
 
+    fn current_plugins(&self) -> Result<crate::mcp::Plugins, RunError> {
+        self.plugins
+            .as_ref()
+            .and_then(|current| current.read().ok().map(|plugins| plugins.clone()))
+            .ok_or(RunError::Denied)
+    }
+
+    pub(super) async fn hosted_call(
+        &self,
+        args: Value,
+        cancel: &CancellationToken,
+    ) -> Result<AgentToolResult, ToolError> {
+        self.current_plugins()?.hosted_call(args, cancel).await
+    }
+
     pub(super) async fn dispatch(
         &self,
         sources: &Mutex<Sources>,
@@ -77,11 +94,7 @@ impl Actions {
             return Err(RunError::Cancelled);
         }
         if name == "mcp_read" {
-            let plugins = self
-                .plugins
-                .as_ref()
-                .and_then(|current| current.read().ok().map(|plugins| plugins.clone()))
-                .ok_or(RunError::Denied)?;
+            let plugins = self.current_plugins()?;
             sources
                 .lock()
                 .await
