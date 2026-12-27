@@ -90,14 +90,20 @@ enum ResumeTarget {
     Search(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToolProfile {
+    Freihaendig,
+    Direct,
+    BenchmarkBashOnly,
+}
+
 struct CliArgs {
     model: Option<String>,
     thinking: ThinkingChoice,
     plain: bool,
     resume: Option<ResumeTarget>,
     trajectory: Option<std::path::PathBuf>,
-    benchmark_bash_only: bool,
-    freihaendig: bool,
+    profile: Option<ToolProfile>,
 }
 
 /// Parameterized on the iterator (instead of reading `args`
@@ -109,8 +115,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<CliArgs, String> {
         plain: false,
         resume: None,
         trajectory: None,
-        benchmark_bash_only: false,
-        freihaendig: false,
+        profile: None,
     };
     let mut iter = args.peekable();
     while let Some(arg) = iter.next() {
@@ -123,8 +128,20 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<CliArgs, String> {
                 parsed.thinking = value.parse()?;
             }
             "--plain" => parsed.plain = true,
-            "--benchmark-bash-only" => parsed.benchmark_bash_only = true,
-            "--freihaendig" => parsed.freihaendig = true,
+            "--benchmark-bash-only" | "--direct-tools" | "--freihaendig" => {
+                let profile = match arg.as_str() {
+                    "--benchmark-bash-only" => ToolProfile::BenchmarkBashOnly,
+                    "--direct-tools" => ToolProfile::Direct,
+                    _ => ToolProfile::Freihaendig,
+                };
+                if parsed
+                    .profile
+                    .replace(profile)
+                    .is_some_and(|old| old != profile)
+                {
+                    return Err("--freihaendig, --direct-tools and --benchmark-bash-only are mutually exclusive".into());
+                }
+            }
             "--trajectory" => {
                 let path = iter
                     .next_if(|next| !next.is_empty() && !next.starts_with('-'))
@@ -145,7 +162,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<CliArgs, String> {
             }
             "--help" | "-h" => {
                 let mut help = String::from(
-                    "usage: cupel [--model <id>] [--thinking off|minimal|low|medium|high|xhigh|max (default: medium; high for codex/gpt-6-sol)] [--resume [\"prompt search\"]] [--plain] [--freihaendig] [--trajectory <path>]\n       cupel mcp add <name> -- <command> [args...]\n       cupel mcp add <name> --url <https-url> [options] (see cupel mcp add --help)\n\n--trajectory <path>  Export ATIF v1.7 to a new file. Requires non-terminal stdin.\n\navailable models:\n",
+                    "usage: cupel [--model <id>] [--thinking off|minimal|low|medium|high|xhigh|max (default: medium; high for codex/gpt-6-sol)] [--resume [\"prompt search\"]] [--plain] [--freihaendig | --direct-tools] [--trajectory <path>]\n       cupel mcp add <name> -- <command> [args...]\n       cupel mcp add <name> --url <https-url> [options] (see cupel mcp add --help)\n\n--freihaendig        Use the single code tool (default). Requires the pinned Monty worker.\n--direct-tools       Use the legacy standalone tools instead.\n--trajectory <path>  Export ATIF v1.7 to a new file. Requires non-terminal stdin.\n\navailable models:\n",
                 );
                 // Built ins + models.json layers, deliberately not the
                 // ollama probe because help must be instant and never touch the
@@ -260,12 +277,14 @@ async fn run() -> Result<Option<cupel_tui::sessions::Restart>, AppError> {
         ));
     }
     let use_plain = use_plain_mode(&args, stdin_is_terminal, std::io::stdout().is_terminal());
-    if args.freihaendig && args.benchmark_bash_only {
-        return Err(AppError::Arguments(
-            "--freihaendig and --benchmark-bash-only are mutually exclusive".into(),
-        ));
-    }
-    if args.benchmark_bash_only
+    let profile = args.profile.unwrap_or_else(|| {
+        if protected && std::env::var("CUPEL_BENCHMARK_BATCH").as_deref() == Ok("1") {
+            ToolProfile::Direct
+        } else {
+            ToolProfile::Freihaendig
+        }
+    });
+    if profile == ToolProfile::BenchmarkBashOnly
         && (!protected || args.trajectory.is_none() || args.resume.is_some())
     {
         return Err(AppError::Arguments(
@@ -431,15 +450,18 @@ async fn run() -> Result<Option<cupel_tui::sessions::Restart>, AppError> {
         &model.id,
     );
     ingredients.bind_session(&recorder, &cwd);
-    if args.freihaendig {
-        ingredients
-            .use_freihaendig(&recorder, &cwd)
-            .map_err(|error| AppError::Session(error.into()))?;
-    }
-    if args.benchmark_bash_only {
-        ingredients
+    match profile {
+        ToolProfile::Freihaendig => {
+            ingredients
+                .use_freihaendig(&recorder, &cwd)
+                .map_err(|error| {
+                    AppError::Session(format!("{error}. Reinstall Cupel or use --direct-tools."))
+                })?;
+        }
+        ToolProfile::Direct => (),
+        ToolProfile::BenchmarkBashOnly => ingredients
             .benchmark_bash_only(&cwd)
-            .map_err(|error| AppError::Session(error.into()))?;
+            .map_err(|error| AppError::Session(error.into()))?,
     }
     if args.trajectory.is_some() {
         ingredients.hooks.enable_request_metrics();

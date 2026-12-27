@@ -143,7 +143,7 @@ mod tests {
         run_binary(
             Path::new(env!("CARGO_BIN_EXE_cupel")),
             root,
-            args,
+            &[&["--direct-tools"][..], args].concat(),
             vars,
             prompt,
         )
@@ -189,7 +189,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires CUPEL_TEST_MONTY"]
-    fn freihaendig_sends_one_code_schema_and_keeps_project_instructions() {
+    fn default_sends_one_code_schema_and_keeps_project_instructions() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path();
         std::fs::create_dir_all(dir.join("project")).unwrap();
@@ -222,8 +222,6 @@ mod tests {
             ("ANTHROPIC_API_KEY", "gateway-key"),
         ];
         run_binary(&binary, dir, &[], &vars, "say hi\n");
-        let (_, stock) = requests.try_recv().unwrap();
-        run_binary(&binary, dir, &["--freihaendig"], &vars, "say hi\n");
         let (_, code) = requests.try_recv().unwrap();
         let wire: Value = serde_json::from_slice(&code).unwrap();
         let tools = wire["tools"].as_array().unwrap();
@@ -234,6 +232,8 @@ mod tests {
                 .to_string()
                 .contains("PRESERVE PROJECT INSTRUCTIONS")
         );
+        run_binary(&binary, dir, &["--direct-tools"], &vars, "say hi\n");
+        let (_, stock) = requests.try_recv().unwrap();
         assert!(
             code.len() < stock.len(),
             "code {} bytes, stock {} bytes",

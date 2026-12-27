@@ -176,7 +176,7 @@ def check_run(binary, scenario, *, export=True, collision=False):
         artifact = project / "trajectory.json"
         if collision:
             artifact.write_text("keep this file\n")
-        command = [binary, "--plain", "--model", "trajectory-fixture"]
+        command = [binary, "--plain", "--direct-tools", "--model", "trajectory-fixture"]
         if export:
             command += ["--trajectory", artifact.name]
         with task.open() as stdin, subprocess.Popen(
@@ -254,13 +254,15 @@ def check_code_audit(binary, worker):
         }]))
         (project / "greeting.txt").write_text("before\n")
         artifact = root / "code.json"
-        run = subprocess.run([installed, "--model", "trajectory-fixture", "--plain", "--freihaendig",
+        run = subprocess.run([installed, "--model", "trajectory-fixture", "--plain",
                               "--trajectory", artifact], cwd=project, input=TASK + "\n", text=True,
                              capture_output=True, timeout=30, check=True,
                              env={"CUPEL_HOME": str(home), "HOME": directory, "PATH": os.defpath,
                                   "OLLAMA_HOST": "http://127.0.0.1:9"})
         assert (project / "greeting.txt").read_text() == "after\n"
         assert all(text in run.stdout for text in ("+1 after", "audit-only-marker", "Python runtime error")), run.stdout
+        for request in requests:
+            assert [tool["function"]["name"] for tool in request["tools"]] == ["code"]
         for request in requests[2:]:
             assert "audit-only-marker" not in json.dumps([m for m in request["messages"] if m["role"] == "tool"])
         steps = json.loads(artifact.read_text())["steps"]

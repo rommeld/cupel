@@ -122,8 +122,8 @@ impl Sessions {
             "--thinking".to_string(),
             thinking.to_string(),
         ];
-        if self.app.freihaendig() {
-            args.push("--freihaendig".into());
+        if !self.app.freihaendig() {
+            args.push("--direct-tools".into());
         }
         let note = if state.messages.is_empty() {
             format!("cupel {version} is installed - restarting")
@@ -256,7 +256,10 @@ mod tests {
         let restart = sessions.restart(Path::new(BINARY), &version()).unwrap();
         assert_eq!(restart.binary, Path::new(BINARY));
         let model = model();
-        assert_eq!(restart.args, ["--model", &model, "--thinking", "off"]);
+        assert_eq!(
+            restart.args,
+            ["--model", &model, "--thinking", "off", "--direct-tools"]
+        );
         assert_eq!(restart.note, "cupel 99.0.0 is installed - restarting");
     }
 
@@ -271,6 +274,7 @@ mod tests {
             &model,
             "--thinking",
             "high",
+            "--direct-tools",
             "--resume",
             "cupel-7",
         ];
@@ -295,7 +299,6 @@ mod tests {
                 &model(),
                 "--thinking",
                 "high",
-                "--freihaendig",
                 "--resume",
                 "cupel-9"
             ]

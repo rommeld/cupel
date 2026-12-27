@@ -123,6 +123,10 @@ class Inference(probe.Inference):
 
     def check_request(self, body):
         self.server.arrivals.append(time.monotonic())
+        if self.server.default_profile:
+            tools = [tool["function"]["name"] for tool in body["tools"]]
+            probe.require(tools == ["code"], f"expected only code, got {tools}")
+            return
         probe.require(any(message["role"] in ("system", "developer") and SKILL in message["content"]
                           for message in body["messages"]), "first request is missing the configured skill")
 
@@ -166,6 +170,7 @@ def check(binary, root, scenario):
         for text, reply in [(prompt, REPLY), (second, "second fixture response")]:
             server.scripts[text.decode()] = ([], reply)
             server.operations[text.decode()] = ["describe", "call"]
+        server.default_profile = False
         server.arrivals = []
         gate.settimeout(5)
         if scenario == "reload":
@@ -181,7 +186,7 @@ def check(binary, root, scenario):
             hook.chmod(0o700)
         for dispatch in (True, False):
             screen = Screen()
-            with probe.open_terminal(binary, home, workspace, observe=screen.feed) as term:
+            with probe.open_terminal(binary, home, workspace, observe=screen.feed, direct_tools=True) as term:
                 child, pending, wait_for, write, editor_ready, _ = term
                 wait_for(editor_ready, "raw editor while MCP is blocked", timeout=4)
                 with gate.accept()[0] as connection:
@@ -232,7 +237,7 @@ def check_reload(binary, home, workspace, script, gate, delay):
     for finish in (True, False):
         configure_mcp(home, script, delay, "stale-fixture")
         screen = Screen(watch="stale-fixture")
-        with probe.open_terminal(binary, home, workspace, observe=screen.feed) as term:
+        with probe.open_terminal(binary, home, workspace, observe=screen.feed, direct_tools=True) as term:
             child, pending, wait_for, write, editor_ready, _ = term
             wait_for(editor_ready, "raw editor before reload", timeout=4)
             with gate.accept()[0] as stale:
@@ -257,9 +262,8 @@ def check_reload(binary, home, workspace, script, gate, delay):
         probe.require(not screen.seen_watch, "old MCP discovery result was installed")
 
 
-def measure(binary, home, workspace, server, marker, mcp, ollama):
+def measure(binary, home, workspace, server, marker, ollama):
     server.scripts[marker] = ([], REPLY)
-    server.operations[marker] = ["describe", "call"] if mcp else None
     server.arrivals = []
     server.ollama_delay = ollama
     env = {"OLLAMA_HOST": f"http://127.0.0.1:{server.server_port}"}
@@ -299,6 +303,7 @@ def run(args, root):
     print("Case                               Editor (ms)      Request (ms)      Submit → request (ms)")
     print("                                   median / p95     median / p95      median / p95")
     with probe.loopback(Inference) as server:
+        server.default_profile = True
         for case, (label, history, mcp, ollama) in enumerate(cases):
             home = root / f"home-{case}"
             workspace = root / f"workspace-{case}"
@@ -312,7 +317,7 @@ def run(args, root):
                 make_history(home, workspace, args.history_count, args.history_bytes)
             if mcp:
                 configure_mcp(home, script, mcp)
-            samples = [measure(args.binary, home, workspace, server, f"startup{case}mark{i}", mcp, ollama)
+            samples = [measure(args.binary, home, workspace, server, f"startup{case}mark{i}", ollama)
                        for i in range(args.runs + 1)][1:]  # One warm-up launch per case.
             columns = [f"{statistics.median(values):7.1f} / {sorted(values)[math.ceil(.95 * len(values)) - 1]:7.1f}"
                        for values in zip(*samples)]

@@ -127,11 +127,13 @@ def environment(home):
 
 
 @contextmanager
-def open_terminal(binary, home, workspace, *, plain=False, observe=None, env=None, model="fixture"):
+def open_terminal(binary, home, workspace, *, plain=False, observe=None, env=None, model="fixture", direct_tools=False):
     master, slave = pty.openpty()
     try:
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 35, 120, 0, 0))
         args = [binary] + (["--model", model] if model else []) + (["--plain"] if plain else [])
+        if direct_tools:
+            args.append("--direct-tools")
         started = time.monotonic()
         with subprocess.Popen(args, cwd=workspace, env=environment(home) | (env or {}), stdin=slave,
                               stdout=slave, stderr=slave) as child:
@@ -180,7 +182,7 @@ def open_terminal(binary, home, workspace, *, plain=False, observe=None, env=Non
 
 @contextmanager
 def terminal(binary, home, workspace, *, plain=False, observe=None):
-    with open_terminal(binary, home, workspace, plain=plain, observe=observe) as term:
+    with open_terminal(binary, home, workspace, plain=plain, observe=observe, direct_tools=True) as term:
         child, pending, wait_for, write, _, _ = term
 
         def send(text):
