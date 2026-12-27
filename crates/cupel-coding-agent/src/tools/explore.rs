@@ -199,7 +199,7 @@ impl AgentTool for ExploreTool {
     fn description(&self) -> &str {
         if let Some(actions) = &self.actions {
             return if actions.has_mcp() {
-                actions::MCP_DESCRIPTION
+                &actions::MCP_DESCRIPTION
             } else {
                 actions::DESCRIPTION
             };
@@ -254,13 +254,15 @@ impl AgentTool for ExploreTool {
         let sources = Mutex::new(Sources::default());
         let token = cancel.child_token();
         let _guard = token.drop_guard_ref();
-        let (names, declarations, limit): (&[&str], _, _) = if self.actions.is_some() {
+        let (names, declarations, limit): (&[&str], _, _) = if remote {
             (
-                if remote {
-                    actions::MCP_NAMES
-                } else {
-                    actions::WORKSPACE_NAMES
-                },
+                actions::MCP_NAMES,
+                actions::MCP_STUBS.to_owned(),
+                Duration::from_secs(240),
+            )
+        } else if self.actions.is_some() {
+            (
+                actions::WORKSPACE_NAMES,
                 format!(
                     "{}{extra}",
                     STUBS.replace(
