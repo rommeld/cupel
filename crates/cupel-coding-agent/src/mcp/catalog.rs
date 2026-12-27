@@ -232,9 +232,7 @@ pub(super) fn describe<'tool>(
             revision: access.revision,
             python_name: access.call.and(access.revision).map(|_| tool.alias()),
             call: match (view, access.call) {
-                (View::Code, Some(DirectCall::Local | DirectCall::Approval)) => {
-                    Some(DirectCall::Unavailable)
-                }
+                (View::Code, Some(DirectCall::Local)) => Some(DirectCall::Unavailable),
                 (_, call) => call,
             },
             input_schema,

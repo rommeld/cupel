@@ -45,6 +45,8 @@ pub(crate) enum RunError {
     Cancelled,
     #[error("MCP run timed out")]
     Timeout,
+    #[error("MCP read timed out; no result was confirmed")]
+    ReadTimeout,
     #[error("MCP Python script failed; check the declarations and execution limits")]
     Script,
     #[error("MCP {0}")]
@@ -77,8 +79,8 @@ pub(crate) enum RunError {
     InputSchema,
     #[error("MCP successful result does not match the output schema")]
     OutputSchema,
-    #[error("MCP server reported a tool error")]
-    RemoteTool,
+    #[error("MCP server reported a tool error; {0}")]
+    RemoteTool(&'static str),
     #[error("MCP server rejected the call (JSON-RPC code {0})")]
     RemoteRejected(i64),
     #[error("MCP tool request could not be prepared and was not sent")]
@@ -125,7 +127,7 @@ impl RunError {
             },
             Self::Script => "runtime",
             Self::Cancelled => "cancelled",
-            Self::Timeout => "timeout",
+            Self::Timeout | Self::ReadTimeout => "timeout",
             Self::WorkerUnavailable => "worker_unavailable",
             Self::CodeLimit
             | Self::CallLimit
@@ -457,10 +459,12 @@ fn diagnostic<'a>(diagnostics: &'a str, prefix: &str) -> Option<(&'a str, Option
 // Diagnostic text can contain script literals, remote names and source excerpts.
 // Only return fixed messages, even for an unknown rule or a malformed header.
 fn type_guidance(header: &str, functions: &[&str]) -> &'static str {
-    let (rule, message) = header
+    let Some((rule, message)) = header
         .strip_prefix("error[")
         .and_then(|s| s.split_once("]: "))
-        .unwrap_or_default();
+    else {
+        return "match the function declarations and narrow JSON values before use";
+    };
     let host_call = message
         .rsplit_once(" function `")
         .and_then(|(_, callee)| callee.split_once('`'))

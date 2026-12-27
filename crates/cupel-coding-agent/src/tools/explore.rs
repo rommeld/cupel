@@ -29,7 +29,8 @@ def read(window: Window, /) -> Source: ...
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Args {
-    code: String,
+    code: Option<String>,
+    call: Option<Value>,
     #[serde(default)]
     scope: Scope,
 }
@@ -213,7 +214,31 @@ impl AgentTool for ExploreTool {
 
     fn parameters(&self) -> Value {
         if self.actions.as_ref().is_some_and(Actions::has_mcp) {
-            return json!({"type":"object","properties":{"code":{"type":"string"},"scope":{"type":"string","enum":["workspace","mcp"]}},"required":["code"],"additionalProperties":false});
+            return json!({
+                "type":"object",
+                "properties":{
+                    "scope":{"type":"string","enum":["workspace","mcp"]},
+                    "code":{
+                        "type":"string",
+                        "description":"Monty Python; omit when passing call. For r = mcp_read(...), prefer structured data via r.get('data') when present. \
+                            r['blocks'] contains descriptors with type, handle and optional text. \
+                            Text over 1 KiB or beyond the inline budget is omitted. \
+                            Use b.get('text', '') for each block."
+                    },
+                    "call":{
+                        "type":"object",
+                        "description":"One direct hosted MCP call; requires scope: mcp, without code",
+                        "properties":{
+                            "server":{"type":"string"},
+                            "name":{"type":"string","description":"Exact name from mcp_describe"},
+                            "arguments":{"type":"object"},
+                        },
+                        "required":["server","name","arguments"],
+                        "additionalProperties":false,
+                    },
+                },
+                "additionalProperties":false,
+            });
         }
         json!({"type":"object","properties":{"code":{"type":"string"}},"required":["code"],"additionalProperties":false})
     }
@@ -229,7 +254,7 @@ impl AgentTool for ExploreTool {
         cancel: CancellationToken,
         on_update: Option<ToolUpdateFn>,
     ) -> Result<AgentToolResult, ToolError> {
-        let Args { code, scope } = match serde_json::from_value::<Args>(args) {
+        let Args { code, call, scope } = match serde_json::from_value::<Args>(args) {
             Ok(args) => args,
             Err(error) if self.code => {
                 return Ok(actions::attach(
@@ -240,12 +265,28 @@ impl AgentTool for ExploreTool {
             Err(error) => return Err(error.into()),
         };
         let remote = scope == Scope::Mcp;
-        if remote && !self.actions.as_ref().is_some_and(Actions::has_mcp) {
+        let mcp = self
+            .actions
+            .as_ref()
+            .filter(|actions| remote && actions.has_mcp());
+        if remote && mcp.is_none() {
             return Ok(actions::attach(
                 Err(("MCP scope is unavailable".into(), "host_operation")),
                 Vec::new(),
             ));
         }
+        let code = match (code, call, mcp) {
+            (Some(code), None, _) => code,
+            (None, Some(call), Some(actions)) => return actions.hosted_call(call, &cancel).await,
+            _ if self.code => {
+                let message = "Provide either code or call, not both. call requires scope: mcp";
+                return Ok(actions::attach(
+                    Err((message.into(), "arguments")),
+                    Vec::new(),
+                ));
+            }
+            _ => return Err("explore requires code".into()),
+        };
         let root = if remote {
             self.cwd.clone()
         } else {

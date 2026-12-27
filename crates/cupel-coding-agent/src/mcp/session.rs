@@ -56,6 +56,7 @@ mod tests;
 const STARTUP_BUDGET: Duration = Duration::from_secs(3);
 const ATTEMPT_BUDGET: Duration = Duration::from_secs(1);
 const DIRECT_DISCOVERY_BUDGET: Duration = Duration::from_secs(30);
+const SCRIPTED_READ_BUDGET: Duration = Duration::from_secs(30);
 const PARALLEL_CONNECTIONS: usize = 4;
 const MAX_CONNECTIONS: usize = 32;
 const BROKER_REPLY_BUDGET: Duration = Duration::from_secs(40);
@@ -929,7 +930,11 @@ impl McpSession {
             revision,
             name,
             arguments,
-        } = serde_json::from_value(args).map_err(|_error| RunError::Arguments)?;
+        } = serde_json::from_value(args).map_err(|_error| {
+            RunError::Workspace(
+                "mcp_read requires server, name, revision and arguments. For tools marked call: approval, use scope: mcp with call instead of code.",
+            )
+        })?;
         let Some(ServerState::Ready(server)) = self.servers.get(&id).map(Arc::as_ref) else {
             return Err(RunError::Denied);
         };
@@ -953,10 +958,13 @@ impl McpSession {
             .ok_or(RunError::Denied)?;
         let outcomes = CallOutcomes::default();
         let required = [tool];
+        let read = self.call_read(&id, server, &snapshot, &required, arguments, &outcomes);
         let result = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(RunError::Cancelled),
-            result = time::timeout(ATTEMPT_BUDGET, self.call_read(&id, server, &snapshot, &required, arguments, &outcomes)) => result.map_err(|_elapsed| RunError::Timeout)??,
+            result = time::timeout(SCRIPTED_READ_BUDGET, read) => {
+                result.map_err(|_elapsed| RunError::ReadTimeout)??
+            }
         };
         RunBlocks::new()?.project(result)
     }
@@ -1144,6 +1152,30 @@ impl McpSession {
         }
     }
 
+    pub(super) async fn hosted_call(
+        &self,
+        args: Value,
+        cancel: &CancellationToken,
+    ) -> Result<AgentToolResult, ToolError> {
+        let call = serde_json::from_value::<ToolCall>(args)?;
+        self.call_direct(call, true, cancel).await
+    }
+
+    async fn call_direct(
+        &self,
+        call: ToolCall,
+        hosted_only: bool,
+        cancel: &CancellationToken,
+    ) -> Result<AgentToolResult, ToolError> {
+        if cancel.is_cancelled() {
+            return Err(RunError::Cancelled.into());
+        }
+        let outcomes = CallOutcomes::default();
+        self.invoke(call, CallMode::Direct { hosted_only }, cancel, &outcomes)
+            .await
+            .map_err(|error| outcomes.failure(error).into())
+    }
+
     async fn invoke(
         &self,
         call: ToolCall,
@@ -1168,7 +1200,10 @@ impl McpSession {
         );
         let snapshot = server.snapshot()?;
         let (tool, review, required_read) = match mode {
-            CallMode::Direct if server.registration.all_tools() => {
+            CallMode::Direct { hosted_only }
+                if server.registration.all_tools()
+                    && (!hosted_only || server.registration.url().is_some()) =>
+            {
                 let tool = snapshot
                     .tools
                     .iter()
@@ -1205,7 +1240,7 @@ impl McpSession {
         // legacy mutations also enforce Cupel's offline validators.
         let mutation_validators = match mode {
             CallMode::Mutate => Some(WireValidators::new(tool.wire())?),
-            CallMode::Direct => None,
+            CallMode::Direct { .. } => None,
         };
         if let Some(validators) = &mutation_validators {
             validators.arguments(&args)?;
@@ -1350,7 +1385,7 @@ impl McpSession {
             .and_then(Value::as_array_mut)
             .ok_or(RunError::MalformedResult)?;
         let mut images = Vec::new();
-        if matches!(mode, CallMode::Direct) {
+        if matches!(mode, CallMode::Direct { .. }) {
             for block in content.iter_mut().filter(|block| block["type"] == "image") {
                 images.push(ToolResultContent::Image(crate::mcp::dispatch::take_image(
                     block,
@@ -1478,7 +1513,7 @@ struct ToolCall {
 #[derive(Clone, Copy)]
 enum CallMode {
     Mutate,
-    Direct,
+    Direct { hosted_only: bool },
 }
 
 #[async_trait::async_trait]
@@ -1493,7 +1528,8 @@ impl AgentTool for McpSession {
          tools with a call field, use call with the exact server, name, and a JSON arguments object \
          matching inputSchema. The call field shows local execution, a granted read, required user \
          approval, or unavailable access. For tools with a revision, use run with the server, \
-         revision and Python code. Use python_name when provided, otherwise use name. The final \
+         revision and Python code. Use python_name when provided, otherwise use name. Prefer the \
+         result's data when present; blocks have type, handle and optional inline text. The final \
          expression selects JSON or a content block using \
          {'$block': handle}. For audio or resources, give the user the artifact ID for /mcp-export. \
          When mutate is available, pass the server, Python tool name and exact arguments for review."
@@ -1620,11 +1656,7 @@ impl AgentTool for McpSession {
                 return Ok(result);
             }
             Args::Call(call) => {
-                let outcomes = CallOutcomes::default();
-                return self
-                    .invoke(call, CallMode::Direct, &cancel, &outcomes)
-                    .await
-                    .map_err(|error| outcomes.failure(error).into());
+                return self.call_direct(call, false, &cancel).await;
             }
             Args::Mutate(call) => {
                 let outcomes = CallOutcomes::default();

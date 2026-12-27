@@ -352,7 +352,7 @@ impl Broker {
             Err(RunError::RemoteRejected(code)) => {
                 return Err(CallError::Rejected(code, "upstream rejected the request"));
             }
-            Err(RunError::RemoteTool) => return Ok(json!({"content": [], "isError": true})),
+            Err(RunError::RemoteTool(_)) => return Ok(json!({"content": [], "isError": true})),
             Err(_) => return Err(CallError::Unknown),
         };
         if !self.current() || validators.output(&reply).is_err() || !reply["content"].is_array() {
