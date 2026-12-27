@@ -454,6 +454,7 @@ async fn run() -> Result<Option<cupel_tui::sessions::Restart>, AppError> {
         ToolProfile::Freihaendig => {
             ingredients
                 .use_freihaendig(&recorder, &cwd)
+                .await
                 .map_err(|error| {
                     AppError::Session(format!("{error}. Reinstall Cupel or use --direct-tools."))
                 })?;

@@ -21,12 +21,23 @@ Learn how to [subscribe to MCP events](https://cupel.si/documentation/plugins.ht
 
 ### From source
 
-From the Cupel checkout, use the Rust toolchain pinned in `rust-toolchain.toml`:
+The default `cupel` profile requires the pinned Monty worker beside the executable.
+Cargo installs the Rust binaries but not the worker. From the checkout, use the Rust
+toolchain in `rust-toolchain.toml` and Python 3 with `venv` and `pip`:
 
 ```sh
-cargo install --locked --path crates/cupel-tui
-cargo install --locked --path crates/cupel-acp
+	root=${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}
+	cargo install --locked --root "$root" --path crates/cupel-tui
+	cargo install --locked --root "$root" --path crates/cupel-acp
+	python3 -m venv target/monty
+	target/monty/bin/python -m pip --isolated install --require-hashes --only-binary=:all: --no-deps \
+		-r .github/requirements/mcp-worker.txt
+	version=$(target/monty/bin/monty --version)
+	install -m 755 target/monty/bin/monty "$root/bin/cupel-monty-${version#monty-runtime }"
+	export PATH="$root/bin:$PATH"
 ```
+
+To run without Monty, use `cupel --direct-tools`.
 
 ## Change a task while Cupel works
 

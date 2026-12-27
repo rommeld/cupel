@@ -147,6 +147,11 @@ pub(crate) fn installed_path() -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
+pub(crate) async fn verified_path() -> Option<PathBuf> {
+    let worker = VerifiedWorker::probe(installed_path()?).await.ok()?;
+    Some(worker.0)
+}
+
 #[derive(Clone)]
 pub(super) struct VerifiedWorker(PathBuf);
 

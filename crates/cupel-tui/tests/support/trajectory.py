@@ -236,7 +236,7 @@ def check_code_audit(binary, worker):
         installed = root / "cupel"
         shutil.copy2(binary, installed)
         version = subprocess.check_output([worker, "--version"], text=True).strip().split()[-1]
-        shutil.copy2(worker, root / f"cupel-monty-{version}")
+        runtime = root / f"cupel-monty-{version}"
         home = root / "home"
         home.mkdir()
         project = root / "project"
@@ -254,11 +254,19 @@ def check_code_audit(binary, worker):
         }]))
         (project / "greeting.txt").write_text("before\n")
         artifact = root / "code.json"
-        run = subprocess.run([installed, "--model", "trajectory-fixture", "--plain",
-                              "--trajectory", artifact], cwd=project, input=TASK + "\n", text=True,
-                             capture_output=True, timeout=30, check=True,
-                             env={"CUPEL_HOME": str(home), "HOME": directory, "PATH": os.defpath,
-                                  "OLLAMA_HOST": "http://127.0.0.1:9"})
+        command = [installed, "--model", "trajectory-fixture", "--plain", "--trajectory", artifact]
+        env = {"CUPEL_HOME": str(home), "HOME": directory, "PATH": os.defpath,
+               "OLLAMA_HOST": "http://127.0.0.1:9"}
+        for mode, reported in [(0o600, version), (0o700, "0.0.0"), (0o700, version)]:
+            runtime.write_text(f'#!/bin/sh\n[ "$1" = --version ] && echo monty-runtime {reported}\n')
+            runtime.chmod(mode)
+            failed = subprocess.run(command, cwd=project, input=TASK, text=True, capture_output=True,
+                                    timeout=10, env=env)
+            assert not requests, f"sent {len(requests)} requests with an unusable Monty worker"
+            assert failed.returncode == 1 and "Monty" in failed.stderr and "--direct-tools" in failed.stderr, failed
+        shutil.copy2(worker, runtime)
+        run = subprocess.run(command, cwd=project, input=TASK + "\n", text=True,
+                             capture_output=True, timeout=30, check=True, env=env)
         assert (project / "greeting.txt").read_text() == "after\n"
         assert all(text in run.stdout for text in ("+1 after", "audit-only-marker", "Python runtime error")), run.stdout
         for request in requests:

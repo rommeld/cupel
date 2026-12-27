@@ -319,6 +319,7 @@ impl Worker {
                     reader,
                     &self.observations,
                     actions,
+                    crate::mcp::worker::installed_path(),
                 )?;
                 let result = tool.execute(&id, args, cancel, None).await?;
                 Ok(serde_json::to_value(result)?)

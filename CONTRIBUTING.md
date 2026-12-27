@@ -11,13 +11,22 @@ well-explained improvements are a great starting point.
 1. Fork the repository and create a branch for your change.
 2. Install Rust with rustup; the repository pins its toolchain, rustfmt, and Clippy.
 
-Build and run locally:
+For `cargo run`, place the pinned Monty worker beside the debug binary. Use Python 3
+with `venv` and `pip`. Run these commands from the checkout:
 
 ```sh
-cargo check --workspace
-cargo run -p cupel-tui
+	cargo check --workspace
+	python3 -m venv target/monty
+	target/monty/bin/python -m pip --isolated install --require-hashes --only-binary=:all: --no-deps \
+		-r .github/requirements/mcp-worker.txt
+	version=$(target/monty/bin/monty --version)
+	debug=${CARGO_TARGET_DIR:-target}/debug
+	mkdir -p "$debug"
+	install -m 755 target/monty/bin/monty "$debug/cupel-monty-${version#monty-runtime }"
+	cargo run --locked -p cupel-tui
 ```
 
+To run without Monty, use `cargo run --locked -p cupel-tui -- --direct-tools`.
 Running an actual agent requires a configured provider or local model.
 
 ## Making a change
