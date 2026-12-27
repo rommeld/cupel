@@ -4,8 +4,9 @@ Notable user-facing changes by release.
 
 ## [Unreleased]
 
-- Updated OpenRouter pricing and token limits and Fireworks context windows. OpenRouter now includes `moonshotai/kimi-k3.2-flash`.
-- Removed `ricursiveai/ripple-65b-preview` because its OpenRouter endpoint does not advertise tool calling. If you saved that ID, switch to a tool-capable model such as `moonshotai/kimi-k3.2-flash`.
+- The OpenRouter catalog adds `moonshotai/kimi-k3.2-flash` and updates prices and token limits.
+- The Fireworks catalog updates model context windows.
+- Cupel removed `ricursiveai/ripple-65b-preview` because its OpenRouter endpoint does not advertise tool calling. If you saved that model ID, switch to a model that supports tools, such as `moonshotai/kimi-k3.2-flash`.
 
 ## [v0.62.2] - 2026-12-25
 

@@ -1,60 +1,84 @@
 # Cupel
 
-Cupel is a terminal coding agent that reads, searches, and edits files and runs shell commands in
-your project. Use a ChatGPT subscription, an API key, or a local model.
+Cupel is a terminal coding agent. It can search your project, edit files, and run
+shell commands with your account's permissions.
 
 ## Get started
 
-1. On macOS or Linux, run `sh install.sh` from the Cupel checkout.
-2. With the default install location, run `export PATH="$HOME/.cupel/bin:$PATH"`. Add the same line
-   to your shell startup file if you want `cupel` available in new terminals.
-3. Change to the project you want to work on and run `cupel`.
-4. If you have a ChatGPT subscription, type `/login openai-codex` and follow the sign-in prompts.
-   For an OpenAI API key, set `OPENAI_API_KEY` before starting Cupel, then run `/provider openai`.
-   For a downloaded Ollama model, start `ollama serve`, then select the model in `/model`.
-5. Type `Explain how this project is organized. Do not edit any files.` and press **Enter**.
-   Cupel shows which files it reads and reports what it finds.
+### Install Cupel
 
-Run `/help` for commands and shortcuts. Cupel can run shell commands with your account's permissions.
+On macOS or Linux, install the latest release from a Cupel checkout:
 
-Learn how to [subscribe to MCP events](https://cupel.si/documentation/plugins.html#mcp-event-notifications).
+```sh
+	sh install.sh
+```
 
-### From source
+You can also [build from source](#build-from-source). Both installers put
+`cupel`, `cupel-acp`, and the Monty worker in `~/.cupel/bin` by default.
+Add that directory to your `PATH`:
 
-Use the Rust toolchain in `rust-toolchain.toml` and Python 3.11 or later with `pip`.
-On macOS, install the Xcode Command Line Tools for `lipo`. From the checkout, run:
+```sh
+	export PATH="$HOME/.cupel/bin:$PATH"
+```
+
+For new terminals, add the same line to your shell startup file.
+
+### Run your first task
+
+Change to your project directory. Choose how to connect to a model:
+
+| Provider | In your terminal | In Cupel |
+| --- | --- | --- |
+| ChatGPT subscription | Run `cupel`. | Run `/login openai-codex`. After you sign in, run `/provider openai-codex`. |
+| OpenAI API | Export `OPENAI_API_KEY`, then run `cupel`. | Run `/provider openai`. |
+| Ollama | Start `ollama serve` in another terminal, then run `cupel`. | Run `/model` and select a downloaded model. |
+
+Type `Explain how this project is organized. Do not edit any files.` and press
+**Enter**. Cupel lists the files it reads and summarizes the project.
+
+Run `/help` for commands and shortcuts. For server notifications, see
+[Subscribe to MCP events](https://cupel.si/documentation/plugins.html#mcp-event-notifications).
+
+### Build from source
+
+Use the Rust toolchain in `rust-toolchain.toml` and Python 3.11 or later with
+`pip`. On macOS, install the Xcode Command Line Tools for `lipo`.
+
+Run the installer from the checkout. `cargo install` alone omits the Monty
+worker that Cupel's default `code` tool requires.
 
 ```sh
 	sh install.sh --from-source
 ```
 
-The installer builds `cupel` and `cupel-acp` and installs the pinned Monty worker beside
-them in `~/.cupel/bin`. Continue with step 2 above. Running `cargo install` alone omits
-the worker. For a development build, see [Contributing](CONTRIBUTING.md#getting-started).
+For a development build, see [Run Cupel from a checkout](CONTRIBUTING.md#run-cupel-from-a-checkout).
 
 ## Change a task while Cupel works
 
-Type a clarification such as `Also test empty input.` Choose when Cupel sends it:
+Type a clarification such as `Also test empty input.` Choose when to send it:
 
-- **Ctrl+N** steers the next request. Cupel keeps the current reply and finishes its tool calls first.
-  The reply can still run commands before the clarification takes effect.
-- **Ctrl+Enter** or **Ctrl+J** steers now. Cupel can redirect sooner by interrupting a streaming reply.
-  Tools already running still finish.
-- **Enter** queues a follow-up for when the task ends, even if the reply fails.
+| Shortcut | What Cupel does |
+| --- | --- |
+| **Ctrl+N** | Finishes the reply and its tool calls before sending your message. The current reply can still run commands. |
+| **Ctrl+Enter** or **Ctrl+J** | Interrupts the reply to send your message sooner. Tools already running still finish. |
+| **Enter** | Queues your message until the task ends, even if the reply fails. |
 
-If a configuration error prevents sending a request, Cupel returns the unsent messages to the editor.
-Fix the configuration before you submit them again.
+Press **Alt+Up** to edit pending messages without stopping the task. Press **Esc**
+to stop the task and recover pending messages. Cupel restores steering messages in
+submission order, then queued follow-ups, then your draft.
 
-Press **Alt+Up** to edit pending messages or **Esc** to abort and recover them.
-Cupel restores steering messages in submission order, then queued follow-ups, then your draft.
+If a configuration error blocks a request, Cupel returns unsent messages to the
+editor. Fix the error before you send them again.
 
-To rebind **Steer next**, set `"steerNextKey": "Ctrl+P"` in `~/.cupel/settings.json` and restart Cupel.
-Choose **Ctrl+N**, **Ctrl+B**, **Ctrl+K**, **Ctrl+P**, or **Ctrl+X**. None requires modified Enter support.
+To change **Steer next**, set `"steerNextKey": "Ctrl+P"` in `~/.cupel/settings.json`
+and restart Cupel. You can use **Ctrl+N**, **Ctrl+B**, **Ctrl+K**, **Ctrl+P**, or
+**Ctrl+X**. These shortcuts work even if your terminal cannot distinguish
+**Ctrl+Enter** from **Enter**.
 
 ## Export a headless run for Harbor
 
-On Linux, run these commands from your project. Set `MODEL_ID` to a model available in
-`cupel --help`, and configure its credentials if needed.
+On Linux, choose a model ID from `cupel --help` and configure its credentials.
+In your project directory, run this example with your model ID:
 
 ```sh
 	MODEL_ID=gpt-6.1-sol
@@ -63,25 +87,23 @@ On Linux, run these commands from your project. Set `MODEL_ID` to a model availa
 	cupel --plain --model "$MODEL_ID" --trajectory "$logs/trajectory.json" < "$logs/task.txt"
 ```
 
-`--trajectory` requires redirected or piped standard input. The output directory must exist, and
-the output file must not exist. Cupel writes one [ATIF v1.7 JSON document](https://github.com/harbor-framework/harbor/blob/main/rfcs/0001-trajectory-format.md)
-at shutdown, even after a handled error or `SIGTERM`. Existing JSONL sessions and standard output
-are unchanged. With `--resume`, the export records only new steps.
+`--trajectory` requires piped or redirected input. The output directory must
+exist. Cupel refuses to overwrite an existing file.
 
-The export does not copy configured credentials, request headers, or private provider metadata.
-It does contain task text, assistant replies, tool arguments, and tool output. Those fields can
-contain sensitive data. Review the file before sharing it. Images and model reasoning are omitted.
+At shutdown, Cupel writes one [ATIF v1.7 JSON document](https://github.com/harbor-framework/harbor/blob/main/rfcs/0001-trajectory-format.md)
+to `$logs/trajectory.json`, even after a handled error or `SIGTERM`. With
+`--resume`, the export includes only new steps. The export does not change
+standard output or the JSONL session log.
 
-To validate the file in an environment with Harbor installed, run:
+Review the file before you share it. The task, replies, tool arguments, and tool
+output can contain secrets. Cupel omits configured credentials, request headers,
+private provider metadata, images, and model reasoning.
+
+If you have Harbor installed, validate the export in the same shell:
 
 ```sh
 	python -m harbor.utils.trajectory_validator "$logs/trajectory.json"
 ```
 
-To verify export without a provider account, run the loopback integration test from the Cupel
-checkout. Harbor is only a test dependency, and the test does not contact a model provider.
-
-```sh
-	cargo build --locked -p cupel-tui
-	uvx --from harbor==0.29.0 python crates/cupel-tui/tests/support/trajectory.py target/debug/cupel
-```
+To test the export without a provider account, run the
+[Harbor integration test](CONTRIBUTING.md#test-harbor-exports).
