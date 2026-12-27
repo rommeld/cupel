@@ -4,11 +4,45 @@ Notable user-facing changes by release.
 
 ## [Unreleased]
 
+## [v0.63.0] - 2026-12-27
+
 - The OpenRouter catalog adds `moonshotai/kimi-k3.2-flash` and updates prices and token limits.
 - The Fireworks catalog updates model context windows.
 - Cupel removed `ricursiveai/ripple-65b-preview` because its OpenRouter endpoint does not advertise tool calling. If you saved that model ID, switch to a model that supports tools, such as `moonshotai/kimi-k3.2-flash`.
 
 - Run `/mcp add` for guided HTTPS setup or `/mcp add-local` for a trusted command. Choose Read only, Read & write, or Custom and where to enable the server. Cupel lists tools after connecting. Use `/mcp permissions <id>` to change access later, or `cupel mcp list` to check project defaults offline. `/plugin` still works.
+
+- Keep code previews compact and surface command status before output
+- Guide MCP connection, discover tools and enforce permission presets
+- Simplify MCP setup with a searchable server manager and offline CLI listing
+- Clarify Cupel setup and document how to run the Monty tests
+- Gate terminal output, tool schemas, cache billing and previously skipped regression suites
+- Remove seven public methods with no in-tree callers
+- Restrict 98 unreachable pub declarations to their crate or parent module
+- Support approved hosted MCP calls in Freihaendig
+- Give scripted MCP reads a separate deadline and safer result guidance
+- Limit dict hints to host calls and hide native approval in code discovery
+- Clarify Freihaendig host calls and report actionable Monty type errors
+- Update the Rust toolchain to 1.101.0
+- Install Cupel and its pinned Monty worker together from source
+- Verify Monty before inference and document the pinned source install
+- Default cupel to Freihaendig and make direct tools explicit
+- Name the benchmark profile freihaendig
+- Record the first live Freihaendig Phase 2 comparison
+- Record the decision to prefer Bash over stateful Freihaendig
+- Stage the pinned Monty worker beside the test binary in CI
+- Preserve command outcomes and Freihaendig session settings
+- Isolate scripted MCP requests and preserve tool audit evidence
+- Add the opt-in Freihaendig code profile
+- Support Codex subscription benchmark trials and token scoring
+- Keep tool rejections in benchmark scores and verify run provenance
+- Protect trajectory privacy and validate benchmark trials
+- Add the Freihaendig benchmark variants and offline scorer
+- Recover unsent input when Codex or Bedrock rejects a request locally
+- Recover input rejected by provider setup and continue queued follow-ups
+- Keep queued input recoverable until provider dispatch
+- Let users steer the next request without interrupting the reply
+- Add Kimi K3.2 Flash and refresh OpenRouter and Fireworks metadata
 
 ## [v0.62.2] - 2026-12-25
 
