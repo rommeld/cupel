@@ -106,6 +106,14 @@ pub(super) struct WireTool {
 }
 
 impl WireTool {
+    pub(super) fn declared_read(&self) -> bool {
+        self.read_only()
+            && self
+                .annotations
+                .get("destructiveHint")
+                .is_none_or(|value| value == false)
+    }
+
     pub(super) fn read_only(&self) -> bool {
         self.annotations["readOnlyHint"] == true
             && self.name.bytes().all(|byte| byte.is_ascii_graphic())

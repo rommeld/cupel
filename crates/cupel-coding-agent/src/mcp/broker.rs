@@ -58,6 +58,10 @@ pub enum BrokerError {
     Registration(String),
     #[error("a broker cannot use a broker registration as its upstream")]
     NestedBroker,
+    #[error(
+        "a registration requiring interactive permission checks cannot be an unattended broker upstream"
+    )]
+    InteractiveUpstream,
     #[error("a broker upstream requires an HTTPS registration")]
     LocalUpstream,
     #[error(transparent)]
@@ -90,6 +94,9 @@ pub async fn serve_broker(
         .ok_or_else(|| BrokerError::Registration(id.to_owned()))?;
     if upstream.auth() == AuthMethod::Broker {
         return Err(BrokerError::NestedBroker);
+    }
+    if upstream.permissions().is_some() {
+        return Err(BrokerError::InteractiveUpstream);
     }
     let url = upstream.url().ok_or(BrokerError::LocalUpstream)?;
     let upstream_error = |error: &dyn std::fmt::Display| BrokerError::Upstream(error.to_string());

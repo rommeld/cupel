@@ -588,15 +588,28 @@ impl App {
         let Some((id, change)) = self.pending_plugin.take() else {
             return;
         };
+        let registered = matches!(change, PluginEdit::Register(_));
+        let setup = matches!(change, PluginEdit::Setup(_, _));
+        let permissions = matches!(change, PluginEdit::Permissions(_));
         let result = self
             .meta
             .plugins
-            .apply(id, change, &mut self.meta.skills, &self.recorder)
+            .apply(id.clone(), change, &mut self.meta.skills, &self.recorder)
             .await;
         match result {
             Ok((plugins, overrides, warnings)) => {
                 self.plugin_overrides = overrides;
                 self.install_plugins(plugins);
+                if setup {
+                    self.plugin_popup = Some(Popup::tools(&id, &self.meta.plugins, true));
+                } else if permissions {
+                    self.notice(format!(
+                        "Saved tool permissions for {}.",
+                        crate::plugins::label(&id)
+                    ));
+                } else if registered {
+                    self.notice(format!("Registered {id}. Open /mcp {id} to sign in if needed and choose Session → On."));
+                }
                 for warning in warnings {
                     self.notice(warning);
                 }
@@ -885,7 +898,7 @@ impl App {
                         }
                     } else {
                         self.plugin_popup = None;
-                        self.pending_plugin = Some((id, change));
+                        self.pending_plugin = Some((id, *change));
                         if self.is_running() {
                             self.abort_run();
                         }
@@ -2475,15 +2488,17 @@ impl App {
                     });
                 }
             }
-            "plugin" => {
-                if args.is_empty() && self.startup.connecting_mcp() {
-                    self.notice("Connecting MCP servers; retry /plugin when discovery finishes.");
-                } else if args.is_empty() && self.pending_plugin.is_none() {
+            "mcp" | "plugin" => {
+                if self.startup.connecting_mcp() {
+                    self.notice("Connecting MCP servers; retry /mcp when discovery finishes.");
+                } else if self.pending_plugin.is_none() {
                     self.cancel_mouse_drag();
                     self.last_esc = None;
-                    self.plugin_popup = Some(Popup::default());
-                } else if !args.is_empty() {
-                    self.notice("usage: /plugin (no arguments)");
+                    self.plugin_popup = Some(if name == "mcp" {
+                        Popup::command(args, &self.meta.plugins)
+                    } else {
+                        Popup::search(args)
+                    });
                 }
             }
             "mcp-export" => {
@@ -2972,6 +2987,11 @@ impl App {
                             .await;
                         self.install_plugins(plugins);
                         self.notice(notice);
+                        if self.meta.plugins.rows().any(|row| {
+                            row.id == id && matches!(row.connection, ServerStatus::Ready { .. })
+                        }) {
+                            self.plugin_popup = Some(Popup::tools(&id, &self.meta.plugins, false));
+                        }
                     }
                     Ok(PluginAccountResult {
                         result: Err(error), ..
@@ -3292,28 +3312,17 @@ fn tool_outcome(
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let audit = cupel_coding_agent::modes::code_audit(details);
+    let code = details.and_then(crate::transcript::CodeSummary::from_details);
     let diff = details
-        .and_then(|d| d.get("diff"))
-        .and_then(serde_json::Value::as_str)
-        .map(|diff| {
-            if audit.is_empty() {
-                diff.to_owned()
-            } else {
-                format!("{audit}{text}\n{diff}")
-            }
-        });
+        .and_then(|d| d.get("diff")?.as_str())
+        .map(str::to_owned);
     let skill = details
         .filter(|_| !is_error)
-        .and_then(|d| d.get("skill"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string);
+        .and_then(|d| d.get("skill")?.as_str())
+        .map(Box::from);
     ToolOutcome {
-        text: if audit.is_empty() {
-            text
-        } else {
-            format!("{audit}{text}")
-        },
+        code,
+        text,
         is_error,
         failure_reason: details
             .filter(|_| is_error)

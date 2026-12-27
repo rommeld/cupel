@@ -140,6 +140,7 @@ pub(super) async fn with_fixture<T>(
                             format!("http://{addr}/{id}").parse().unwrap(),
                         ),
                         all_tools: false,
+                        permissions: None,
                         events: false,
                         auth,
                         allow_read: BTreeSet::new(),

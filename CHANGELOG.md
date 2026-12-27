@@ -8,6 +8,8 @@ Notable user-facing changes by release.
 - The Fireworks catalog updates model context windows.
 - Cupel removed `ricursiveai/ripple-65b-preview` because its OpenRouter endpoint does not advertise tool calling. If you saved that model ID, switch to a model that supports tools, such as `moonshotai/kimi-k3.2-flash`.
 
+- Run `/mcp add` for guided HTTPS setup or `/mcp add-local` for a trusted command. Choose Read only, Read & write, or Custom and where to enable the server. Cupel lists tools after connecting. Use `/mcp permissions <id>` to change access later, or `cupel mcp list` to check project defaults offline. `/plugin` still works.
+
 ## [v0.62.2] - 2026-12-25
 
 - The catalog adds Hy4.1 Flash on OpenRouter, Qwen4 Max on Fireworks, Claude Sonnet 5.6 in the US and India on Bedrock, and Claude Opus 5.6 in the US on Bedrock.

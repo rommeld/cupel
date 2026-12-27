@@ -162,7 +162,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<CliArgs, String> {
             }
             "--help" | "-h" => {
                 let mut help = String::from(
-                    "usage: cupel [--model <id>] [--thinking off|minimal|low|medium|high|xhigh|max (default: medium; high for codex/gpt-6-sol)] [--resume [\"prompt search\"]] [--plain] [--freihaendig | --direct-tools] [--trajectory <path>]\n       cupel mcp add <name> -- <command> [args...]\n       cupel mcp add <name> --url <https-url> [options] (see cupel mcp add --help)\n\n--freihaendig        Use the single code tool (default). Requires the pinned Monty worker.\n--direct-tools       Use the legacy standalone tools instead.\n--trajectory <path>  Export ATIF v1.7 to a new file. Requires non-terminal stdin.\n\navailable models:\n",
+                    "usage: cupel [--model <id>] [--thinking off|minimal|low|medium|high|xhigh|max (default: medium; high for codex/gpt-6-sol)] [--resume [\"prompt search\"]] [--plain] [--freihaendig | --direct-tools] [--trajectory <path>]\n       cupel mcp [list]\n       cupel mcp add <name> <https-url> [options]\n       cupel mcp add <name> -- <command> [args...]\n       cupel mcp --help  (examples and authentication options)\n\n--freihaendig        Use the single code tool (default). Requires the pinned Monty worker.\n--direct-tools       Use the legacy standalone tools instead.\n--trajectory <path>  Export ATIF v1.7 to a new file. Requires non-terminal stdin.\n\navailable models:\n",
                 );
                 // Built ins + models.json layers, deliberately not the
                 // ollama probe because help must be instant and never touch the

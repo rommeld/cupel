@@ -26,6 +26,9 @@ use crate::theme::Theme;
 
 use std::time::{Duration, Instant};
 
+mod code;
+pub use code::CodeSummary;
+
 const TOOL_PREVIEW_LINES: usize = 6;
 /// The live prompt and submitted requests share a gutter. `$` denotes shell calls.
 pub(crate) const PROMPT: &str = " ❯ ";
@@ -93,11 +96,12 @@ pub enum Cell {
 }
 
 pub struct ToolOutcome {
+    pub code: Option<Box<CodeSummary>>,
     pub text: String,
     pub is_error: bool,
     pub failure_reason: Option<String>,
     pub diff: Option<String>,
-    pub skill: Option<String>,
+    pub skill: Option<Box<str>>,
     pub took: Option<Duration>,
 }
 
@@ -1041,6 +1045,13 @@ fn tool_lines(cell: &Cell, width: usize, theme: &Theme) -> Vec<Line<'static>> {
         out.push(plain_header(skill, width, theme.reasoning_header));
     }
     let has_diff = matches!(result, Some(ToolOutcome { diff: Some(_), .. }));
+    if name == "code"
+        && *display != ToolDisplay::Full
+        && let Some(outcome) = result
+    {
+        code::preview(&mut out, outcome, width, *display, theme);
+        return out;
+    }
     let collapsed = *display == ToolDisplay::Collapsed && !has_diff;
     let header_start = out.len();
     let gutter = if width >= 4 { 2 } else { 0 };
@@ -1062,7 +1073,11 @@ fn tool_lines(cell: &Cell, width: usize, theme: &Theme) -> Vec<Line<'static>> {
     }
     if gutter > 0 {
         let (mark, accent) = match result {
-            Some(outcome) if outcome.is_error => ("× ", theme.error),
+            Some(outcome)
+                if outcome.is_error || outcome.code.as_ref().is_some_and(|c| c.failed()) =>
+            {
+                ("× ", theme.error)
+            }
             Some(_) => ("✓ ", theme.diff_add),
             None if started_at.is_some() => ("◌ ", theme.notice),
             None => ("· ", theme.chrome),
@@ -1075,8 +1090,28 @@ fn tool_lines(cell: &Cell, width: usize, theme: &Theme) -> Vec<Line<'static>> {
     if collapsed {
         return out;
     }
+    if let Some(outcome) = result
+        && let Some(code) = &outcome.code
+    {
+        code.expand(&mut out, outcome, width, theme);
+        return out;
+    }
     match result {
         None => {
+            let waiting = match started_at {
+                Some(started) => format!("... running {}", format_seconds(started.elapsed())),
+                None => "...".to_string(),
+            };
+            if name == "code" && *display == ToolDisplay::Preview {
+                code::live_preview(
+                    &mut out,
+                    live.as_deref().unwrap_or_default(),
+                    &waiting,
+                    width,
+                    theme,
+                );
+                return out;
+            }
             if let Some(live) = live {
                 let live = sanitize(live);
                 let lines: Vec<&str> = live.lines().collect();
@@ -1089,10 +1124,6 @@ fn tool_lines(cell: &Cell, width: usize, theme: &Theme) -> Vec<Line<'static>> {
                     push_tool_detail(&mut out, line, width, theme.detail);
                 }
             }
-            let waiting = match started_at {
-                Some(started) => format!("... running {}", format_seconds(started.elapsed())),
-                None => "...".to_string(),
-            };
             push_tool_detail(&mut out, &waiting, width, theme.detail);
         }
         Some(ToolOutcome {
@@ -1688,6 +1719,7 @@ mod tests {
                 failure_reason: None,
                 diff: None,
                 skill: None,
+                code: None,
                 took: None,
             },
         );
@@ -1719,6 +1751,7 @@ mod tests {
                 failure_reason: None,
                 diff: None,
                 skill: None,
+                code: None,
                 took: None,
             }),
         }
@@ -1764,6 +1797,7 @@ mod tests {
                             failure_reason: None,
                             diff: None,
                             skill: None,
+                            code: None,
                             took: Some(Duration::from_secs(1)),
                         }),
                     ),
@@ -1776,6 +1810,7 @@ mod tests {
                             failure_reason: None,
                             diff: Some(format!("+1 {output}")),
                             skill: None,
+                            code: None,
                             took: None,
                         }),
                     ),
@@ -1838,6 +1873,7 @@ mod tests {
                 failure_reason: None,
                 diff: None,
                 skill: None,
+                code: None,
                 took: None,
             },
         );
@@ -1909,6 +1945,7 @@ mod tests {
                 failure_reason: None,
                 diff: Some(" 1 fn main() {\n-2     old();\n+2     new();\n 3 }".into()),
                 skill: None,
+                code: None,
                 took: None,
             }),
         };
@@ -1965,6 +2002,7 @@ mod tests {
                 failure_reason: None,
                 diff: None,
                 skill: None,
+                code: None,
                 took: Some(Duration::from_secs(1)),
             }),
         ] {
@@ -2200,6 +2238,7 @@ mod tests {
                         failure_reason: None,
                         diff: None,
                         skill: None,
+                        code: None,
                         took: None,
                     }),
                 };
@@ -2280,6 +2319,7 @@ mod tests {
                 failure_reason: None,
                 diff: None,
                 skill: None,
+                code: None,
                 took: None,
             },
         );
@@ -2358,6 +2398,7 @@ mod tests {
             failure_reason: None,
             diff: None,
             skill: None,
+            code: None,
             took: None,
         });
         let mut bytes = Vec::new();
@@ -2468,6 +2509,7 @@ mod tests {
                 failure_reason: None,
                 diff: None,
                 skill: None,
+                code: None,
                 took: None,
             },
         );

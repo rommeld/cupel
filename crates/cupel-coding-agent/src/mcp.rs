@@ -73,9 +73,43 @@ impl AuthMethod {
     }
 }
 
+pub struct DiscoveredTool {
+    pub name: String,
+    pub declared_read: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ToolPolicy {
+    ReadOnly,
+    ReadWrite,
+    Custom(BTreeSet<String>),
+}
+
+impl ToolPolicy {
+    #[must_use]
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::ReadOnly => "Read only",
+            Self::ReadWrite => "Read & write",
+            Self::Custom(_) => "Custom",
+        }
+    }
+
+    #[must_use]
+    pub fn permits(&self, name: &str, read: bool) -> bool {
+        match self {
+            Self::ReadOnly => read,
+            Self::ReadWrite => true,
+            Self::Custom(names) => names.contains(name),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Server {
     transport: Transport,
+    permissions: Option<ToolPolicy>,
     auth: AuthMethod,
     all_tools: bool,
     events: bool,
@@ -101,6 +135,7 @@ impl Server {
     fn new(transport: Transport, auth: AuthMethod) -> Self {
         Self {
             transport,
+            permissions: None,
             auth,
             all_tools: false,
             events: false,
@@ -123,6 +158,29 @@ impl Server {
             Transport::Stdio { command, args },
             AuthMethod::None,
         ))
+    }
+
+    pub fn with_permissions(mut self, policy: ToolPolicy) -> Result<Self, PluginEditError> {
+        if self.auth == AuthMethod::Broker {
+            return Err(PluginEditError::BrokerAllTools);
+        }
+        self.permissions = Some(policy);
+        Ok(self)
+    }
+
+    #[must_use]
+    pub fn permissions(&self) -> Option<&ToolPolicy> {
+        self.permissions.as_ref()
+    }
+
+    fn direct_tools(&self) -> bool {
+        self.permissions.is_some() || self.all_tools()
+    }
+
+    fn permits(&self, tool: &http::WireTool) -> bool {
+        self.permissions
+            .as_ref()
+            .is_none_or(|policy| policy.permits(&tool.name, tool.declared_read()))
     }
 
     pub fn with_all_tools(mut self) -> Result<Self, PluginEditError> {
@@ -208,6 +266,7 @@ impl Server {
 
     fn same_binding(&self, other: &Self) -> bool {
         self.binding_revision == other.binding_revision
+            && self.permissions == other.permissions
             && self.all_tools == other.all_tools
             && self.events == other.events
             && self.same_destination(other)
@@ -347,6 +406,7 @@ enum ServerConfig {
 #[serde(deny_unknown_fields)]
 struct StdioConfig {
     command: String,
+    permissions: Option<ToolPolicy>,
     #[serde(default)]
     args: Vec<String>,
     #[serde(default)]
@@ -358,6 +418,7 @@ struct StdioConfig {
 #[serde(deny_unknown_fields)]
 struct HttpsConfig {
     url: String,
+    permissions: Option<ToolPolicy>,
     auth: AuthMethod,
     bearer_token_env_var: Option<String>,
     binding_revision: Option<String>,
@@ -451,6 +512,17 @@ impl Registry {
         self.resolve_with_project_settings(canonical_project, session, None)
     }
 
+    /// Preview startup defaults without opening a session or contacting any server.
+    pub fn defaults_for_project(
+        &self,
+        canonical_project: &Path,
+    ) -> Result<Vec<Selection<'_>>, ConfigError> {
+        let (settings, _) = crate::settings::load_project_settings(canonical_project);
+        // As at startup, malformed project settings do not override the registry.
+        let defaults = settings.project_mcp_defaults().ok().flatten();
+        self.resolve_with_project_settings(canonical_project, &BTreeMap::new(), defaults.as_ref())
+    }
+
     fn resolve_with_project_settings<'registry>(
         &'registry self,
         canonical_project: &Path,
@@ -538,6 +610,7 @@ impl Registry {
                     let mut server = Server::stdio_registration(local.command, local.args)
                         .map_err(|_invalid| ConfigError::InvalidCommand { id: id.clone() })?;
                     server.binding_revision = local.binding_revision;
+                    server.permissions = local.permissions;
                     server.events = local.events;
                     server
                 }
@@ -548,11 +621,14 @@ impl Registry {
                             reason,
                         }
                     })?;
-                    if remote.all_tools && remote.auth == AuthMethod::Broker {
+                    if (remote.all_tools || remote.permissions.is_some())
+                        && remote.auth == AuthMethod::Broker
+                    {
                         return Err(ConfigError::BrokerAllTools { id });
                     }
                     Server {
                         transport: Transport::Https(url),
+                        permissions: remote.permissions,
                         auth: remote.auth,
                         all_tools: remote.all_tools,
                         events: remote.events && remote.auth != AuthMethod::Broker,

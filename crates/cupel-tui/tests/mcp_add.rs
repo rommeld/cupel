@@ -25,17 +25,130 @@ mod tests {
         }
     }
 
-    fn add(home: &Path, args: &[&str]) -> Output {
+    fn mcp(home: &Path, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_cupel"))
             .env("CUPEL_HOME", home)
-            .args(["mcp", "add", "example"])
+            .current_dir(home)
+            .arg("mcp")
             .args(args)
             .output()
             .unwrap()
     }
 
+    fn add(home: &Path, args: &[&str]) -> Output {
+        mcp(home, &[&["add", "example"], args].concat())
+    }
+
     fn add_remote(home: &Path, flags: &[&str]) -> Output {
         add(home, &[&["--url", "https://mcp.invalid"], flags].concat())
+    }
+
+    #[test]
+    fn list_previews_project_defaults_without_running_commands_or_showing_secrets() {
+        let home = Home::new("list");
+        let empty = mcp(&home.0, &[]);
+        assert!(empty.status.success());
+        assert!(String::from_utf8_lossy(&empty.stdout).contains("cupel mcp add --help"));
+        assert!(!home.0.join("config.toml").exists());
+
+        let added = add(
+            &home.0,
+            &[
+                "https://example.invalid/private-path",
+                "--oauth-client-id",
+                "client",
+                "--oauth-client-secret",
+                "secret-value",
+            ],
+        );
+        assert!(added.status.success());
+        assert!(String::from_utf8_lossy(&added.stdout).contains("/mcp example"));
+        assert!(
+            mcp(
+                &home.0,
+                &["add", "local", "--", "touch", "private-argument"]
+            )
+            .status
+            .success()
+        );
+        fs::create_dir_all(home.0.join(".cupel")).unwrap();
+        fs::write(home.0.join(".cupel/settings.json"), r#"{"mcp":["local"]}"#).unwrap();
+        let list = mcp(&home.0, &["list"]);
+        assert!(list.status.success());
+        assert_eq!(list.stdout, mcp(&home.0, &[]).stdout);
+        let text = String::from_utf8(list.stdout).unwrap();
+        assert!(
+            text.contains("Off  example · HTTPS · auth: oauth"),
+            "{text}"
+        );
+        assert!(text.contains("On   local · local command"), "{text}");
+        for value in ["private-path", "secret-value", "private-argument"] {
+            assert!(!text.contains(value));
+        }
+        assert!(!home.0.join("private-argument").exists());
+        assert!(!home.0.join("auth.json").exists());
+    }
+
+    #[test]
+    fn url_shorthand_requires_one_https_url_and_explicit_local_separator() {
+        let home = Home::new("url");
+        let url = "https://example.invalid/mcp";
+        for args in [
+            &[url, "--url", url][..],
+            &["http://example.invalid"],
+            &["my-server", "--stdio"],
+        ] {
+            assert!(!add(&home.0, args).status.success());
+            assert!(!home.0.join("config.toml").exists());
+        }
+        assert!(add(&home.0, &[url, "--anonymous"]).status.success());
+        let registry = Registry::load(Some(&home.0)).unwrap();
+        let rows = registry.resolve(&home.0, &BTreeMap::new()).unwrap();
+        assert_eq!(rows[0].server.auth(), AuthMethod::None);
+        assert!(!rows[0].enabled);
+    }
+
+    #[test]
+    fn presets_round_trip_and_conflicting_modes_do_not_register() {
+        use cupel_coding_agent::mcp::ToolPolicy;
+        let home = Home::new("presets");
+        for conflict in ["--read-write", "--custom", "--all-tools", "--broker"] {
+            assert!(
+                !add_remote(&home.0, &["--read-only", conflict])
+                    .status
+                    .success()
+            );
+            assert!(!home.0.join("config.toml").exists());
+        }
+        for (flag, expected) in [
+            ("--read-only", ToolPolicy::ReadOnly),
+            ("--read-write", ToolPolicy::ReadWrite),
+            (
+                "--custom",
+                ToolPolicy::Custom(std::collections::BTreeSet::new()),
+            ),
+        ] {
+            let home = Home::new(flag);
+            let out = add_remote(&home.0, &[flag]);
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let registry = Registry::load(Some(&home.0)).unwrap();
+            let rows = registry.resolve(&home.0, &BTreeMap::new()).unwrap();
+            assert_eq!(rows[0].server.permissions(), Some(&expected));
+            assert!(!rows[0].enabled);
+        }
+        assert!(
+            add(&home.0, &["--read-only", "--", "example", "--read-write"])
+                .status
+                .success()
+        );
+        let registry = Registry::load(Some(&home.0)).unwrap();
+        let rows = registry.resolve(&home.0, &BTreeMap::new()).unwrap();
+        assert_eq!(rows[0].server.permissions(), Some(&ToolPolicy::ReadOnly));
+        assert_eq!(rows[0].server.stdio().unwrap().1, &["--read-write"]);
     }
 
     #[test]
