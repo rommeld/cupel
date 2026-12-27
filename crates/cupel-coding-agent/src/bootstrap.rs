@@ -814,6 +814,14 @@ mod tests {
             "job must outlive its start call"
         );
 
+        let snapshot = call(jobs.as_ref(), json!({"action":"status", "id":id})).await;
+        let cupel_core::types::ToolResultContent::Text(body) = &snapshot.content[0] else {
+            panic!("expected a JSON status response");
+        };
+        let parsed: serde_json::Value = serde_json::from_str(&body.text).unwrap();
+        assert_eq!(parsed["state"], "running");
+        assert_eq!(Some(parsed), snapshot.details);
+
         let args = json!({"action":"wait", "id":id});
         let cancel = CancellationToken::new();
         let mut waiting = pin!(jobs.execute("wait", args.clone(), cancel.clone(), None));

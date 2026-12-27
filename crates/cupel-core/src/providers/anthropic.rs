@@ -279,12 +279,9 @@ async fn run(
                         output.usage.input = usage_u64(u, "input_tokens");
                         output.usage.output = usage_u64(u, "output_tokens");
                         output.usage.cache_read = usage_u64(u, "cache_read_input_tokens");
-                        output.usage.cache_write = usage_u64(u, "cache_creation_input_tokens");
-                        let write_1h = u
-                            .and_then(|u| u.get("cache_creation"))
-                            .and_then(|c| c.get("ephemeral_1h_input_tokens"))
-                            .and_then(Value::as_u64);
-                        output.usage.cache_write1h = write_1h;
+                        if let Some(usage) = u {
+                            update_cache_writes(usage, &mut output.usage);
+                        }
                         finalize_usage(model, &mut output);
                     }
                 }
@@ -516,11 +513,7 @@ async fn run(
                         if let Some(v) = u.get("cache_read_input_tokens").and_then(Value::as_u64) {
                             output.usage.cache_read = v;
                         }
-                        if let Some(v) =
-                            u.get("cache_creation_input_tokens").and_then(Value::as_u64)
-                        {
-                            output.usage.cache_write = v;
-                        }
+                        update_cache_writes(u, &mut output.usage);
                         // Reasoning tokens appear in output_tokens_details on
                         // the final delta (subset of output_tokens).
                         if let Some(v) = u
@@ -584,6 +577,21 @@ fn request_betas(compat: &AnthropicCompat, context: &Context, body: &Value) -> V
         betas.push(THINKING_BINDING_BETA);
     }
     betas
+}
+
+fn update_cache_writes(data: &Value, usage: &mut crate::types::Usage) {
+    if let Some(total) = data
+        .get("cache_creation_input_tokens")
+        .and_then(Value::as_u64)
+    {
+        usage.cache_write = total;
+    }
+    if let Some(hourly) = data
+        .pointer("/cache_creation/ephemeral_1h_input_tokens")
+        .and_then(Value::as_u64)
+    {
+        usage.cache_write1h = Some(hourly);
+    }
 }
 
 /// Anthropic doesn't send `total_tokens`, compute it from the components,
@@ -1216,6 +1224,36 @@ mod tests {
             Some("Anthropic stream ended before message_stop")
         );
         assert!(is_retryable_assistant_error(&message));
+    }
+
+    #[tokio::test]
+    async fn cache_write_deltas_preserve_absent_counts_and_bound_the_hourly_subset() {
+        for (delta, total, hourly) in [
+            (json!({"output_tokens": 1}), 10, 8),
+            (json!({"cache_creation_input_tokens": 3}), 3, 3),
+            (json!({"cache_creation_input_tokens": 0}), 0, 0),
+            (
+                json!({"cache_creation": {"ephemeral_1h_input_tokens": 2}}),
+                10,
+                2,
+            ),
+            (
+                json!({"cache_creation_input_tokens": 5, "cache_creation": {"ephemeral_1h_input_tokens": 0}}),
+                5,
+                0,
+            ),
+        ] {
+            let start = json!({"type": "message_start", "message": {"usage": {
+                "cache_creation_input_tokens": 10,
+                "cache_creation": {"ephemeral_1h_input_tokens": 8}
+            }}});
+            let update = json!({"type": "message_delta", "usage": delta});
+            let stop = json!({"type": "message_stop"});
+            let body = format!("data: {start}\n\ndata: {update}\n\ndata: {stop}\n\n");
+            let usage = stream_body(&body, "text/event-stream").await.unwrap().usage;
+            assert_eq!(usage.cache_write, total, "{delta}");
+            assert_eq!(usage.cache_write1h, Some(hourly), "{delta}");
+        }
     }
 
     #[tokio::test]

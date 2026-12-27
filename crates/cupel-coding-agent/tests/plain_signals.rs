@@ -251,6 +251,7 @@ mod tests {
         };
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", test_name, "--nocapture"])
+            .env("SHELL", "/bin/false")
             .env("CUPEL_SIGNAL_CHILD", "1")
             .env("CUPEL_TEST_ROOT", &root)
             .env("CUPEL_PID_FILE", &pid_file)

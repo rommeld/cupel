@@ -246,8 +246,14 @@ async fn run_session(
         "cupel - {} ({})\n",
         meta.model_name, meta.provider
     ))?;
+    let tools = agent
+        .tools()
+        .iter()
+        .map(|tool| tool.name())
+        .collect::<Vec<_>>()
+        .join(", ");
     output(format_args!(
-        "tools: read, grep, apply_patch, bash, jobs | cwd: {} | 'exit' to quit\n\n",
+        "tools: {tools} | cwd: {} | 'exit' to quit\n\n",
         meta.cwd
     ))?;
     // Non empty history at startup = a resumed session (seeded via

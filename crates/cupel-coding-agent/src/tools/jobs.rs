@@ -23,13 +23,26 @@ impl JobsTool {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Args {
-    List,
-    Status { id: String },
-    Output { id: String },
-    Wait { id: String, wait_ms: Option<u64> },
-    Stop { id: String },
+    #[expect(
+        clippy::empty_enum_variants_with_brackets,
+        reason = "Serde ignores extra fields on internally tagged unit variants"
+    )]
+    List {},
+    Status {
+        id: String,
+    },
+    Output {
+        id: String,
+    },
+    Wait {
+        id: String,
+        wait_ms: Option<u64>,
+    },
+    Stop {
+        id: String,
+    },
 }
 
 #[async_trait::async_trait]
@@ -61,6 +74,7 @@ impl AgentTool for JobsTool {
                     "description": "For wait only. Omit for the default completion wait. Set milliseconds only for an earlier snapshot or a longer deadline (0 returns immediately)."
                 }
             },
+            "additionalProperties": false,
             "required": ["action"]
         })
     }
@@ -79,7 +93,7 @@ impl AgentTool for JobsTool {
         let short_wait =
             matches!(args, Args::Wait { wait_ms: Some(ms), .. } if ms < DEFAULT_WAIT_MS);
         let (details, output) = match args {
-            Args::List => (self.0.list()?, None),
+            Args::List {} => (self.0.list()?, None),
             Args::Status { id } => self.0.inspect(&id, false)?,
             Args::Output { id } => self.0.inspect(&id, true)?,
             Args::Wait { id, wait_ms } => {

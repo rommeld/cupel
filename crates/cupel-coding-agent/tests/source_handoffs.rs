@@ -157,6 +157,36 @@ async fn patch_preserves_trailing_blank_lines_and_appends_after_original_lines()
     }
 }
 
+#[test]
+fn workspace_tool_schemas_disallow_undeclared_arguments() {
+    let project = Project::new("closed-tool-schemas");
+    let tools = bootstrap::coding_tools(&project.0);
+    assert!(!tools.is_empty());
+    for tool in tools {
+        let schema = tool.parameters();
+        assert_eq!(schema["additionalProperties"], false, "{}", tool.name());
+    }
+}
+
+#[tokio::test]
+async fn jobs_rejects_misspelled_and_inapplicable_arguments() {
+    let project = Project::new("jobs-arguments");
+    let tools = bootstrap::coding_tools(&project.0);
+    let jobs = tool(&tools, "jobs");
+    execute(jobs, json!({"action": "list"})).await.unwrap();
+    for args in [
+        json!({"action": "list", "id": "J1"}),
+        json!({"action": "wait", "id": "J1", "waitMs": 5}),
+        json!({"action": "stop", "id": "J1", "wait_ms": 5}),
+    ] {
+        let error = execute(jobs, args.clone()).await.unwrap_err();
+        assert!(
+            error.to_string().contains("unknown field"),
+            "{args}: {error}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn unknown_arguments_are_rejected_before_tools_run() {
     let project = Project::new("unknown-arguments");

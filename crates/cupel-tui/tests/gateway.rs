@@ -187,6 +187,24 @@ mod tests {
         stdout
     }
 
+    fn assert_plain_banner(stdout: &str, request: &Value) {
+        assert!(!stdout.contains('\x1b'), "{stdout}");
+        let advertised = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("tools: "))
+            .unwrap()
+            .split_once(" | ")
+            .unwrap()
+            .0;
+        let names = request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(advertised, names.join(", "));
+    }
+
     #[test]
     #[ignore = "requires CUPEL_TEST_MONTY"]
     fn default_sends_one_code_schema_and_keeps_project_instructions() {
@@ -221,9 +239,10 @@ mod tests {
             ("ANTHROPIC_BASE_URL", gateway.as_str()),
             ("ANTHROPIC_API_KEY", "gateway-key"),
         ];
-        run_binary(&binary, dir, &[], &vars, "say hi\n");
+        let stdout = run_binary(&binary, dir, &[], &vars, "say hi\n");
         let (_, code) = requests.try_recv().unwrap();
         let wire: Value = serde_json::from_slice(&code).unwrap();
+        assert_plain_banner(&stdout, &wire);
         let tools = wire["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0]["name"], "code");
@@ -232,8 +251,9 @@ mod tests {
                 .to_string()
                 .contains("PRESERVE PROJECT INSTRUCTIONS")
         );
-        run_binary(&binary, dir, &["--direct-tools"], &vars, "say hi\n");
+        let stdout = run_binary(&binary, dir, &["--direct-tools"], &vars, "say hi\n");
         let (_, stock) = requests.try_recv().unwrap();
+        assert_plain_banner(&stdout, &serde_json::from_slice(&stock).unwrap());
         assert!(
             code.len() < stock.len(),
             "code {} bytes, stock {} bytes",
