@@ -286,20 +286,6 @@ impl<'home> Store<'home> {
         }
     }
 
-    pub async fn dispatch_http(
-        &self,
-        binding: &Binding,
-        request: Request,
-        oauth: Option<&OAuthClient<HttpIssuer>>,
-    ) -> Result<ResourceReply, AuthError> {
-        let response = self
-            .dispatch_response(binding, request, oauth, |_| true)
-            .await?;
-        HttpIssuer::read_response(response)
-            .await
-            .map_err(|_error| AuthError::ResponseLost)
-    }
-
     pub(crate) async fn dispatch_response(
         &self,
         binding: &Binding,
@@ -421,21 +407,6 @@ impl<'home> Store<'home> {
             response
         };
         response.await.map_err(|_dropped| AuthError::ResponseLost)?
-    }
-
-    pub async fn logout(
-        &self,
-        binding: &Binding,
-        oauth: Option<&OAuthClient<HttpIssuer>>,
-    ) -> Result<Revocation, AuthError> {
-        if oauth.is_some_and(|oauth| !oauth.matches(binding)) {
-            return Err(AuthError::Binding);
-        }
-        self.sign_out(binding, async |grant| match oauth {
-            Some(oauth) => oauth.revoke(grant).await,
-            None => Revocation::NotSupported,
-        })
-        .await
     }
 
     pub(crate) async fn sign_out(

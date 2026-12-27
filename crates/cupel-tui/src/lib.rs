@@ -264,8 +264,6 @@ async fn event_loop(
         if let Some(event) = pending_terminal_event.take() {
             sessions.active_mut().on_terminal_event(event);
         } else {
-            // Wait for whichever source has something first. `next_agent_event`
-            // parks forever while idle, so this never busy spins.
             tokio::select! {
                 _ = signals.recv() => break Ok(Exit::Quit),
                 event = terminal_events.recv() => {

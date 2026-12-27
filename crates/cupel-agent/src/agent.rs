@@ -156,26 +156,6 @@ impl Agent {
         }
     }
 
-    /// Restore legacy application records as local-only data without changing usage anchors.
-    pub fn promote_custom_metadata(&self, kinds: &[&str]) -> Result<(), String> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_error| "agent state lock poisoned while restoring metadata")?;
-        for message in &mut state.messages {
-            if let AgentMessage::Custom {
-                kind,
-                payload,
-                timestamp,
-            } = message
-                && kinds.contains(&kind.as_str())
-            {
-                *message = AgentMessage::metadata(std::mem::take(kind), payload.take(), *timestamp);
-            }
-        }
-        Ok(())
-    }
-
     /// Snapshot of the current state.
     #[must_use]
     pub fn state(&self) -> AgentState {
@@ -369,21 +349,6 @@ impl Agent {
             .push(message);
     }
 
-    /// Restore a model-visible handoff between runs at its durable history position.
-    /// Insertion changes inference history, so old provider usage must be rechecked.
-    pub fn insert_message(&self, index: usize, message: AgentMessage) -> Result<(), String> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_error| "agent state lock poisoned while restoring history")?;
-        if index > state.messages.len() {
-            return Err("restored message index exceeds history length".into());
-        }
-        state.messages.insert(index, message);
-        self.unverified_usage.store(true, Ordering::SeqCst);
-        Ok(())
-    }
-
     fn edit_pending(&self) -> std::sync::MutexGuard<'_, Pending> {
         let mut pending = self.pending.lock().expect("queue lock poisoned");
         pending.revision += 1;
@@ -405,12 +370,6 @@ impl Agent {
     #[must_use]
     pub fn take_follow_up(&self) -> Option<AgentMessage> {
         self.edit_pending().follow_ups.pop_front()
-    }
-
-    /// Drop every queued follow up. The user took the queued prompts back
-    /// into the editor.
-    pub fn clear_follow_ups(&self) {
-        self.edit_pending().follow_ups.clear();
     }
 
     /// Steer the active run. The message goes in before the model's next request, and
@@ -464,12 +423,6 @@ impl Agent {
     #[must_use]
     pub fn take_steering(&self) -> Vec<AgentMessage> {
         self.edit_pending().take_steering()
-    }
-
-    /// Drop every waiting steering message. The user took the prompts back into the
-    /// editor.
-    pub fn clear_steering(&self) {
-        self.edit_pending().steering.clear();
     }
 
     /// Cancellation token of the active run, if any (e.g. for a Ctrl C
