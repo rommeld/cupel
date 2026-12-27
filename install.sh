@@ -1,13 +1,15 @@
 #!/bin/sh
 # cupel installer downloads the latest release binaries for this platform.
 #
-# Download install.sh from the repository and run it with sh.
+# Run sh install.sh for the latest release, or sh install.sh --from-source
+# from a checkout to build both frontends and include the pinned Monty worker.
 #
-# No Rust toolchain required. Everything lives in one home directory
+# Releases require no Rust toolchain. Everything lives in one home directory
 # (cargo style), so backup and uninstall are a single path,
 #
 #   ~/.cupel/
 #   ├── bin/cupel      the binary (this dir goes on PATH)
+#   ├── bin/cupel-monty-<version>  the pinned worker for the code tool
 #   ├── bin/          also contains the ACP frontend for editor and agent clients
 #   ├── bin/          also contains the installer marker used by cupel's /update
 #   ├── AGENTS.md      global context, loaded into every session (optional)
@@ -185,6 +187,11 @@ if [ "$#" -eq 3 ] && [ "$1" = --install-verified-archive ]; then
     exit
 fi
 
+if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != --from-source ]; }; then
+    echo 'usage: sh install.sh [--from-source]' >&2
+    exit 1
+fi
+
 REPO="rommeld/cupel"
 CUPEL_HOME="${CUPEL_HOME:-$HOME/.cupel}"
 INSTALL_DIR="${CUPEL_INSTALL_DIR:-$CUPEL_HOME/bin}"
@@ -213,47 +220,64 @@ case "$os" in
         ;;
 esac
 
-# `releases/latest/download/` always points at the newest release, no API
-# call or JSON parsing needed.
-url="https://github.com/$REPO/releases/latest/download/$asset.tar.gz"
+build_archive() (
+    CDPATH='' cd "$(dirname "$0")"
+    checkout=$(pwd)
+    if [ ! -f packaging/mcp_worker.py ] || [ ! -f Cargo.lock ]; then
+        echo 'error: --from-source requires a Cupel checkout' >&2
+        exit 1
+    fi
+    mkdir "$tmp/bin"
+    worker=$(cd "$tmp/bin" && python3 "$checkout/packaging/mcp_worker.py" "$asset")
+    cargo install --locked --root "$tmp" --path crates/cupel-tui
+    cargo install --locked --root "$tmp" --path crates/cupel-acp
+    tar -czf "$tmp/$asset.tar.gz" -C "$tmp/bin" cupel-bundle cupel cupel-acp "$worker" LICENSE-monty
+)
 
-# Download and verify
+download_archive() {
+    url="https://github.com/$REPO/releases/latest/download/$asset.tar.gz"
+    echo "downloading $url"
+    curl -fsSL "$url" -o "$tmp/$asset.tar.gz"
+
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual="$(sha256sum "$tmp/$asset.tar.gz")"
+    elif command -v shasum >/dev/null 2>&1; then
+        actual="$(shasum -a 256 "$tmp/$asset.tar.gz")"
+    else
+        echo 'error: install requires sha256sum or shasum to verify the release' >&2
+        exit 1
+    fi
+    actual=${actual%% *}
+    curl -fsSL "https://github.com/$REPO/releases/latest/download/sha256sums.txt" \
+        -o "$tmp/sha256sums.txt"
+    if ! expected=$(LC_ALL=C awk -v file="$asset.tar.gz" '
+        { sub(/\r$/, ""); offset = length($0) - length(file) - 1 }
+        offset > 0 && (substr($0, offset) == "  " file || substr($0, offset) == " *" file) {
+            count++
+            digest = substr($0, 1, offset - 1)
+        }
+        END {
+            if (count != 1 || length(digest) != 64 || digest !~ /^[[:xdigit:]]+$/) exit 1
+            print tolower(digest)
+        }
+    ' "$tmp/sha256sums.txt"); then
+        echo "error: expected one valid SHA-256 checksum for $asset.tar.gz" >&2
+        exit 1
+    fi
+    if [ "$expected" != "$actual" ]; then
+        echo "error: checksum mismatch for $asset.tar.gz" >&2
+        exit 1
+    fi
+}
+
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
-
-echo "downloading $url"
-curl -fsSL "$url" -o "$tmp/$asset.tar.gz"
-
-if command -v sha256sum >/dev/null 2>&1; then
-    actual="$(sha256sum "$tmp/$asset.tar.gz")"
-elif command -v shasum >/dev/null 2>&1; then
-    actual="$(shasum -a 256 "$tmp/$asset.tar.gz")"
+tmp=$(cd "$tmp" && pwd)
+if [ "${1:-}" = --from-source ]; then
+    build_archive
 else
-    echo 'error: install requires sha256sum or shasum to verify the release' >&2
-    exit 1
+    download_archive
 fi
-actual=${actual%% *}
-curl -fsSL "https://github.com/$REPO/releases/latest/download/sha256sums.txt" \
-    -o "$tmp/sha256sums.txt"
-if ! expected=$(LC_ALL=C awk -v file="$asset.tar.gz" '
-    { sub(/\r$/, ""); offset = length($0) - length(file) - 1 }
-    offset > 0 && (substr($0, offset) == "  " file || substr($0, offset) == " *" file) {
-        count++
-        digest = substr($0, 1, offset - 1)
-    }
-    END {
-        if (count != 1 || length(digest) != 64 || digest !~ /^[[:xdigit:]]+$/) exit 1
-        print tolower(digest)
-    }
-' "$tmp/sha256sums.txt"); then
-    echo "error: expected one valid SHA-256 checksum for $asset.tar.gz" >&2
-    exit 1
-fi
-if [ "$expected" != "$actual" ]; then
-    echo "error: checksum mismatch for $asset.tar.gz" >&2
-    exit 1
-fi
-
 install_archive "$tmp/$asset.tar.gz" "$INSTALL_DIR/cupel"
 echo "cupel's install.sh put the cupel binary here; /update may replace it" \
     > "$INSTALL_DIR/.cupel-installer"
