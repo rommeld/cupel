@@ -247,7 +247,7 @@ fn modern_reply(request: &Request) -> FixtureReply {
     }
 }
 
-pub(super) async fn describe(session: &McpSession, query: &str) -> Value {
+pub(super) async fn describe(session: &dyn AgentTool, query: &str) -> Value {
     let result = session
         .execute(
             "describe",

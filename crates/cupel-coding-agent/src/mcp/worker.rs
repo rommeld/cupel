@@ -457,11 +457,16 @@ fn diagnostic<'a>(diagnostics: &'a str, prefix: &str) -> Option<(&'a str, Option
 // Diagnostic text can contain script literals, remote names and source excerpts.
 // Only return fixed messages, even for an unknown rule or a malformed header.
 fn type_guidance(header: &str, functions: &[&str]) -> &'static str {
-    let rule = header
+    let (rule, message) = header
         .strip_prefix("error[")
-        .and_then(|s| s.split_once("]: "));
-    match rule {
-        Some(("unresolved-reference", message)) => {
+        .and_then(|s| s.split_once("]: "))
+        .unwrap_or_default();
+    let host_call = message
+        .rsplit_once(" function `")
+        .and_then(|(_, callee)| callee.split_once('`'))
+        .is_some_and(|(name, _)| functions.contains(&name));
+    match (rule, host_call) {
+        ("unresolved-reference", _) => {
             if matches!(message.split('`').nth(1), Some("true" | "false" | "null")) {
                 "unresolved-reference: use Python True, False and None instead of JSON true, false and null"
             } else if functions.contains(&"mcp_read") {
@@ -470,17 +475,23 @@ fn type_guidance(header: &str, functions: &[&str]) -> &'static str {
                 "unresolved-reference: define the name first or check the functions available in this scope"
             }
         }
-        Some(("invalid-argument-type", _)) => {
+        ("invalid-argument-type", true) => {
             "invalid-argument-type: check argument types; host functions take one positional dict, not a string"
         }
-        Some(("unknown-argument", _)) => {
+        ("unknown-argument", true) => {
             "unknown-argument: put host arguments in one positional dict, not keyword arguments"
         }
-        Some(("missing-argument", _)) => {
+        ("missing-argument", true) => {
             "missing-argument: pass one positional dict to the host function, not keyword arguments"
         }
-        Some(("too-many-positional-arguments", _)) => {
+        ("too-many-positional-arguments", true) => {
             "too-many-positional-arguments: combine host arguments into one positional dict"
+        }
+        ("invalid-argument-type", false) => "invalid-argument-type: check the argument types",
+        ("unknown-argument", false) => "unknown-argument: check the keyword argument names",
+        ("missing-argument", false) => "missing-argument: supply all required arguments",
+        ("too-many-positional-arguments", false) => {
+            "too-many-positional-arguments: check the number of positional arguments"
         }
         _ => "match the function declarations and narrow JSON values before use",
     }

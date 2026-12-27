@@ -22,7 +22,10 @@ async fn freihaendig_rejects_bad_calls_before_dispatch() {
     let ((), requests) = with_fixture(&[("tracker", AuthMethod::None)], &["tracker"], |request| {
         reply(request, match request.body()["method"].as_str().unwrap() {
             "server/discover" => json!({"supportedVersions":["2026-07-28"], "capabilities":{"tools":{}}}),
-            "tools/list" => json!({"tools":[{"name":"issue", "annotations":{"readOnlyHint":true}, "inputSchema":{"type":"object"}}]}),
+            "tools/list" => json!({"tools":[
+                {"name":"issue", "annotations":{"readOnlyHint":true}, "inputSchema":{"type":"object"}},
+                {"name":"private_issue", "annotations":{"readOnlyHint":true}, "inputSchema":{"type":"object"}}
+            ]}),
             "tools/call" => json!({"content":[], "structuredContent":{"ok":true}}),
             method => panic!("unexpected MCP method {method}"),
         })
@@ -35,13 +38,15 @@ async fn freihaendig_rejects_bad_calls_before_dispatch() {
             async |workspace, _defaults| {
                 let mut session = McpSession::discover(&registry, &root.0, &BTreeMap::new(), workspace).await?;
                 session.set_worker_path(crate::mcp::worker::installed_path()).await;
-                let native = describe(&session, "issue").await;
-                assert!(native["python"].as_str().unwrap().contains("def tracker_issue__"));
                 Ok(session)
             },
         ).await;
         let recorder = SessionRecorder::new(None, &root.0, "code-contract", "fixture");
         ingredients.bind_session(&recorder, &root.0);
+        let native = describe(ingredients.plugins.tool().unwrap().as_ref(), "issue").await;
+        assert!(native["python"].as_str().unwrap().contains("def tracker_issue__"));
+        assert_eq!(native["tools"][1]["name"], "private_issue");
+        assert_eq!(native["tools"][1]["call"], "approval");
         ingredients.use_freihaendig(&recorder, &root.0).await.unwrap();
         let tool = &ingredients.tools[0];
         let description = tool.description();
@@ -54,6 +59,10 @@ async fn freihaendig_rejects_bad_calls_before_dispatch() {
         let catalog: String = serde_json::from_str(&text.text).unwrap();
         let catalog: Value = serde_json::from_str(&catalog).unwrap();
         assert_eq!(catalog["python"], "");
+        let ungranted = &catalog["tools"][1];
+        assert_eq!(ungranted["name"], "private_issue");
+        assert_eq!(ungranted["call"], "unavailable");
+        assert!(ungranted.get("revision").is_none() && ungranted.get("python_name").is_none());
         let entry = &catalog["tools"][0];
         assert_eq!(entry["call"], "read");
         assert_eq!(entry["name"], "issue");
@@ -80,6 +89,18 @@ async fn freihaendig_rejects_bad_calls_before_dispatch() {
             let message = &text.text;
             assert!(message.contains("type check failed at line 1") && message.contains(hint), "{message}");
             assert!(!message.contains("secret") && !message.contains(alias), "{message}");
+        }
+        for (script, rule) in [
+            ("len()", "missing-argument"),
+            ("len('secret', 'x')", "too-many-positional-arguments"),
+            ("len(42)", "invalid-argument-type"),
+            ("len('secret', bash='secret')", "unknown-argument"),
+        ] {
+            let result = exec("workspace", script).await.unwrap();
+            let [ToolResultContent::Text(text)] = result.content.as_slice() else { panic!("expected diagnostic") };
+            let message = &text.text;
+            assert!(message.contains(rule), "{message}");
+            assert!(!message.contains("dict") && !message.contains("secret") && !message.contains("len"), "{message}");
         }
         let bash = exec("workspace", "bash({'command':'echo ok','timeout':10,'background':False})['commandOk']").await.unwrap();
         assert!(matches!(bash.content.as_slice(), [ToolResultContent::Text(text)] if text.text == "true"));
