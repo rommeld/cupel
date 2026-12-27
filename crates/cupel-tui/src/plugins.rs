@@ -12,7 +12,7 @@ use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 use crate::theme::Theme;
 
 mod registration;
-use registration::RegistrationFlow;
+use registration::{RegistrationFlow, Transport};
 mod account;
 use account::AccountForm;
 mod events;
@@ -91,15 +91,21 @@ enum MenuAction {
     Events,
 }
 
+fn account_action(row: &PluginRow<'_>, plugins: &Plugins) -> Option<&'static str> {
+    if !plugins.can_manage_accounts() || !row.server.has_managed_account() {
+        return None;
+    }
+    Some(if row.server.auth() == AuthMethod::OAuth {
+        "Sign in"
+    } else {
+        "Set token"
+    })
+}
+
 fn actions(
     row: &PluginRow<'_>,
     plugins: &Plugins,
 ) -> impl Iterator<Item = (&'static str, MenuAction)> {
-    let account = if row.server.auth() == AuthMethod::OAuth {
-        "Sign in"
-    } else {
-        "Set token"
-    };
     CHOICES
         .iter()
         .map(|(name, change)| (*name, MenuAction::Select(*change)))
@@ -117,17 +123,26 @@ fn actions(
                 .then_some(("Browse event types", MenuAction::Events)),
         )
         .chain(
-            (plugins.can_manage_accounts() && row.server.has_managed_account())
-                .then_some([
-                    (account, MenuAction::SignIn),
-                    ("Sign out", MenuAction::SignOut),
-                ])
+            account_action(row, plugins)
+                .map(|account| {
+                    [
+                        (account, MenuAction::SignIn),
+                        ("Sign out", MenuAction::SignOut),
+                    ]
+                })
                 .into_iter()
                 .flatten(),
         )
 }
 
 impl Popup {
+    pub(crate) fn search(query: &str) -> Self {
+        Self {
+            query: label(query).chars().take(256).collect(),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn error(&mut self, error: String) {
         self.error = Some(error);
     }
@@ -147,11 +162,17 @@ impl Popup {
 
     fn matching<'a>(&self, rows: impl Iterator<Item = PluginRow<'a>>) -> Vec<PluginRow<'a>> {
         let query = self.query.to_lowercase();
-        rows.filter(|row| {
-            row.id.to_lowercase().contains(&query)
-                || row.server.display_target().to_lowercase().contains(&query)
-        })
-        .collect()
+        let mut matches: Vec<_> = rows
+            .filter(|row| {
+                row.id.to_lowercase().contains(&query)
+                    || row.server.display_target().to_lowercase().contains(&query)
+            })
+            .collect();
+        // `/mcp <id>` should highlight that server, not an earlier URL match.
+        if let Some(exact) = matches.iter().position(|row| row.id == self.query) {
+            matches[..=exact].rotate_right(1);
+        }
+        matches
     }
 
     pub(crate) fn on_event(&mut self, event: &Event, plugins: &Plugins) -> Action {
@@ -215,10 +236,10 @@ impl Popup {
                 self.registration = None;
                 return Action::KeepOpen;
             }
-            return match registration.on_event(event) {
+            return match registration.on_event(event, plugins) {
                 Ok(action) => action,
                 Err(error) => {
-                    self.error(error.to_string());
+                    self.error(error);
                     Action::KeepOpen
                 }
             };
@@ -290,7 +311,19 @@ impl Popup {
             match key.code {
                 KeyCode::Esc => return Action::Close,
                 KeyCode::Char('r') if key.modifiers == KeyModifiers::CONTROL => {
-                    self.registration = Some(RegistrationFlow::register());
+                    self.registration = Some(RegistrationFlow::register(Transport::Https(
+                        AuthMethod::None,
+                    )));
+                }
+                KeyCode::Char('l') if key.modifiers == KeyModifiers::CONTROL => {
+                    self.registration = Some(RegistrationFlow::register(Transport::Local));
+                }
+                KeyCode::Char('a') if key.modifiers == KeyModifiers::CONTROL => {
+                    if let Some(row) = self.matching(plugins.rows()).get(self.selected)
+                        && account_action(row, plugins).is_some()
+                    {
+                        self.account = Some(AccountForm::new(row, false));
+                    }
                 }
                 KeyCode::Char('e') if key.modifiers == KeyModifiers::CONTROL => {
                     self.subscriptions = Some(SavedSubscriptions::open(plugins));
@@ -414,12 +447,18 @@ impl Popup {
                 ));
             }
         } else {
-            lines.push(Line::from(format!("Search: {}", self.query)));
+            lines.push(Line::from(format!("Search: {}", label(&self.query))));
             lines.push(Line::from(
-                "↑/↓ select · Enter actions · Ctrl+R register · Ctrl+G approvals · Ctrl+E events · Esc close",
+                "Ctrl+R add HTTPS · Ctrl+L add local · Ctrl+G approvals · Ctrl+E events",
             ));
             if !rows.is_empty() {
                 let selected = self.selected.min(rows.len() - 1);
+                let account = account_action(&rows[selected], plugins)
+                    .map(|action| format!(" · Ctrl+A {action}"))
+                    .unwrap_or_default();
+                lines.push(Line::from(format!(
+                    "↑/↓ select · Enter actions{account} · Esc close"
+                )));
                 let window = usize::from(inner.height.saturating_sub(5) / 2).max(1);
                 let start = selected.saturating_sub(window - 1);
                 for (index, item) in rows.iter().enumerate().skip(start).take(window) {
@@ -436,9 +475,9 @@ impl Popup {
                 }
             } else {
                 lines.push(Line::from(if self.query.is_empty() {
-                    "No plugins available."
+                    "No MCP servers yet. Press Ctrl+R or Ctrl+L to add one. Esc close"
                 } else {
-                    "No matching plugins."
+                    "No matching servers. Backspace to change the search · Esc close"
                 }));
             }
         }

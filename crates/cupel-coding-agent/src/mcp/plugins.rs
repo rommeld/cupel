@@ -162,6 +162,16 @@ impl Plugins {
         self.config().map(|config| config.project.as_path())
     }
 
+    /// Catch mistakes before review. Saving rechecks the ID under the config lock.
+    pub fn check_new_id(&self, id: &str) -> Result<(), PluginEditError> {
+        validate_id(id)?;
+        let config = self.config().ok_or(PluginEditError::Unavailable)?;
+        if config.registry.servers.contains_key(id) {
+            return Err(PluginEditError::DuplicateId);
+        }
+        Ok(())
+    }
+
     fn grant_store(&self, kind: Kind) -> Result<Store<'_>, GrantError> {
         Store::for_project(self.config().ok_or(GrantError::Unavailable)?, kind)
     }
@@ -582,6 +592,11 @@ impl PluginConfig {
             let mut preview = self.clone();
             preview.clear_references(id);
             preview.registry.servers.insert(id.to_owned(), added);
+            // Project settings may already name this ID. Registration is not
+            // consent to launch a process or connect during the current session.
+            if preview.selection(id).0 {
+                preview = preview.changed(id, PluginChange::Session(Some(SessionOverride::Off)))?;
+            }
             return Ok(preview.reconciled(id, &written));
         }
         let _lock = if matches!(edit, PluginEdit::Selection(PluginChange::Session(_))) {

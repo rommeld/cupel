@@ -588,6 +588,7 @@ impl App {
         let Some((id, change)) = self.pending_plugin.take() else {
             return;
         };
+        let registered = matches!(change, PluginEdit::Register(_)).then(|| id.clone());
         let result = self
             .meta
             .plugins
@@ -597,6 +598,9 @@ impl App {
             Ok((plugins, overrides, warnings)) => {
                 self.plugin_overrides = overrides;
                 self.install_plugins(plugins);
+                if let Some(id) = registered {
+                    self.notice(format!("Registered {id}. Open /mcp {id} to sign in if needed and choose Session → On."));
+                }
                 for warning in warnings {
                     self.notice(warning);
                 }
@@ -2475,15 +2479,13 @@ impl App {
                     });
                 }
             }
-            "plugin" => {
-                if args.is_empty() && self.startup.connecting_mcp() {
-                    self.notice("Connecting MCP servers; retry /plugin when discovery finishes.");
-                } else if args.is_empty() && self.pending_plugin.is_none() {
+            "mcp" | "plugin" => {
+                if self.startup.connecting_mcp() {
+                    self.notice("Connecting MCP servers; retry /mcp when discovery finishes.");
+                } else if self.pending_plugin.is_none() {
                     self.cancel_mouse_drag();
                     self.last_esc = None;
-                    self.plugin_popup = Some(Popup::default());
-                } else if !args.is_empty() {
-                    self.notice("usage: /plugin (no arguments)");
+                    self.plugin_popup = Some(Popup::search(args));
                 }
             }
             "mcp-export" => {

@@ -224,11 +224,12 @@ pub struct BuiltinCommand {
 }
 
 impl BuiltinCommand {
-    /// Format a help entry, grouping `/exit` with `/quit` instead of repeating it.
+    /// Format a help entry, grouping aliases instead of repeating them.
     #[must_use]
     pub fn help_line(&self) -> Option<String> {
         match self.name {
-            "exit" => None,
+            "exit" | "plugin" => None,
+            "mcp" => Some(format!("  /mcp, /plugin  - {}", self.description)),
             "quit" => Some(format!("  /quit, /exit  - {}", self.description)),
             _ => Some(format!("  /{}  - {}", self.name, self.description)),
         }
@@ -257,12 +258,16 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         description: "Undo the latest edited turn's patch edits, refusing newer file changes",
     },
     BuiltinCommand {
+        name: "mcp",
+        description: "Add, sign in to, or enable MCP servers: /mcp [search]",
+    },
+    BuiltinCommand {
         name: "mcp-export",
         description: "Save a selected MCP artifact: /mcp-export <id> <path>",
     },
     BuiltinCommand {
         name: "plugin",
-        description: "Manage MCP selection and defaults",
+        description: "Manage MCP servers (alias for /mcp)",
     },
     BuiltinCommand {
         name: "model",

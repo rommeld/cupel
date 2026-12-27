@@ -451,6 +451,17 @@ impl Registry {
         self.resolve_with_project_settings(canonical_project, session, None)
     }
 
+    /// Preview startup defaults without opening a session or contacting any server.
+    pub fn defaults_for_project(
+        &self,
+        canonical_project: &Path,
+    ) -> Result<Vec<Selection<'_>>, ConfigError> {
+        let (settings, _) = crate::settings::load_project_settings(canonical_project);
+        // As at startup, malformed project settings do not override the registry.
+        let defaults = settings.project_mcp_defaults().ok().flatten();
+        self.resolve_with_project_settings(canonical_project, &BTreeMap::new(), defaults.as_ref())
+    }
+
     fn resolve_with_project_settings<'registry>(
         &'registry self,
         canonical_project: &Path,

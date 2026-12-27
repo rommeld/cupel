@@ -3290,18 +3290,110 @@ events = true
         );
     }
 
+    fn control(app: &mut App, ch: char) {
+        app.on_terminal_event(Event::Key(KeyEvent::new(
+            KeyCode::Char(ch),
+            KeyModifiers::CONTROL,
+        )));
+    }
+
+    #[tokio::test]
+    async fn mcp_search_prefers_an_exact_id_and_reviews_sign_in_without_starting_it() {
+        use cupel_coding_agent::project_trust::{self, ProjectTrust};
+
+        let temp = tempfile::tempdir().unwrap();
+        let initial = test_app_with_home(temp.path(), "search");
+        let home = temp.path().join("home");
+        project_trust::save(
+            &home,
+            std::path::Path::new(&initial.meta.cwd),
+            ProjectTrust::Trusted,
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            r#"
+[mcp.servers.alias]
+url = "https://tracker.invalid/alias"
+auth = "none"
+[mcp.servers.tracker]
+url = "https://example.invalid/mcp"
+auth = "oauth"
+"#,
+        )
+        .unwrap();
+        let mut app = reload_with_plugins(initial, crate::app::ReloadTarget::Current).await;
+        run_command(&mut app, "/mcp tracker");
+        let list = draw(&mut app, 90, 20);
+        assert!(list.contains("Ctrl+A Sign in"), "{list}");
+        control(&mut app, 'a');
+        let review = draw(&mut app, 90, 20);
+        assert!(
+            review.contains("Sign in using your browser: tracker"),
+            "{review}"
+        );
+        press(&mut app, KeyCode::Esc);
+        assert!(draw(&mut app, 90, 20).contains("Search: tracker"));
+        assert!(!home.join("auth.json").exists());
+    }
+
+    #[tokio::test]
+    async fn plugin_popup_reviews_local_commands_before_saving_and_keeps_them_off() {
+        let temp = tempfile::tempdir().unwrap();
+        let initial = test_app_with_home(temp.path(), "local-registration");
+        let config = temp.path().join("home/config.toml");
+        let project = temp.path().join("proj");
+        std::fs::create_dir_all(project.join(".cupel")).unwrap();
+        std::fs::write(project.join(".cupel/settings.json"), r#"{"mcp":["files"]}"#).unwrap();
+        let mut app = reload_with_plugins(initial, crate::app::ReloadTarget::Current).await;
+        run_command(&mut app, "/mcp");
+        assert!(draw(&mut app, 90, 20).contains("Ctrl+L add local"));
+        control(&mut app, 'l');
+        press(&mut app, KeyCode::Enter);
+        assert!(draw(&mut app, 90, 20).contains("registration ID"));
+        type_text(&mut app, "files");
+        press(&mut app, KeyCode::Tab);
+        app.on_terminal_event(Event::Paste("one\ntwo".into()));
+        assert!(draw(&mut app, 90, 20).contains("Paste one line"));
+        app.on_terminal_event(Event::Paste("touch 'two words".into()));
+        press(&mut app, KeyCode::Enter);
+        assert!(draw(&mut app, 90, 20).contains("unclosed quote"));
+        type_text(&mut app, "'");
+        press(&mut app, KeyCode::Enter);
+        let review = draw(&mut app, 90, 20);
+        assert!(
+            review.contains(r#""touch" "two words" · stdio"#),
+            "{review}"
+        );
+        assert!(review.contains("commands you trust"));
+        press(&mut app, KeyCode::Backspace);
+        type_text(&mut app, " '' '$HOME'");
+        press(&mut app, KeyCode::Enter);
+        app.apply_pending_plugin().await;
+        assert!(!config.exists());
+        press(&mut app, KeyCode::Enter);
+        app.apply_pending_plugin().await;
+        assert!(has_notice(&app, "/mcp files"));
+        let row = app.meta.plugins.rows().next().unwrap();
+        assert!(!row.enabled);
+        let (command, args) = row.server.stdio().unwrap();
+        assert_eq!(command, "touch");
+        assert_eq!(args, &["two words", "", "$HOME"]);
+        assert!(!project.join("two words").exists());
+
+        run_command(&mut app, "/mcp files");
+        assert!(draw(&mut app, 90, 20).contains("Search: files"));
+        control(&mut app, 'l');
+        type_text(&mut app, "files");
+        press(&mut app, KeyCode::Enter);
+        assert!(draw(&mut app, 90, 20).contains("already uses this ID"));
+    }
+
     #[tokio::test]
     async fn plugin_popup_registers_rebinds_and_removes_without_touching_other_aliases() {
         use crate::app::ReloadTarget;
         use cupel_coding_agent::mcp::{self, SelectionSource, Server};
         use tokio::net::TcpListener;
-
-        fn control(app: &mut App, ch: char) {
-            app.on_terminal_event(Event::Key(KeyEvent::new(
-                KeyCode::Char(ch),
-                KeyModifiers::CONTROL,
-            )));
-        }
 
         fn choose(app: &mut App, id: &str, index: usize) {
             run_command(app, "/plugin");

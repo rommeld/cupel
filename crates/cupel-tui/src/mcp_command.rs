@@ -2,13 +2,33 @@ use std::ffi::OsString;
 use std::io::Write as _;
 use std::path::Path;
 
-use cupel_coding_agent::mcp::{AuthMethod, Server, register_server, serve_broker};
+use cupel_coding_agent::mcp::{AuthMethod, Registry, Server, register_server, serve_broker};
 use cupel_coding_agent::resources;
 
 use crate::AppError;
 
-const USAGE: &str = "usage: cupel mcp add <name> -- <command> [args...]\n       cupel mcp add <name> --url <https-url> [--all-tools] [--broker | --anonymous | --oauth | --oauth-client-id <id> [--oauth-client-secret <secret>] | --bearer-token-env-var <name>]\n       cupel mcp broker <upstream-registration> <loopback-port> --policy <file.json>\n       cupel mcp event-worker <loopback-port>";
-const HELP: &str = "Cupel launches an enabled local MCP command over stdio in a trusted project. The agent can call every tool it provides.\nFor a hosted HTTPS server, --all-tools lets the TUI ask for confirmation before any call outside the approved reads.\nHTTPS authentication defaults to OAuth. Use --oauth-client-id for a preregistered client, --anonymous for public access, or --broker for a Cupel approval broker.\nA client secret is stored in the Cupel home config.toml. Command-line values may be visible to local processes.\nOpen /plugin to sign in if needed and enable the registration.";
+const USAGE: &str = "usage: cupel mcp [list]
+       cupel mcp add <name> [--url] <https-url> [options]
+       cupel mcp add <name> -- <command> [args...]
+       cupel mcp broker <upstream-registration> <loopback-port> --policy <file.json>
+       cupel mcp event-worker <loopback-port>";
+const HELP: &str = "Examples:
+  cupel mcp add tracker https://example.com/mcp
+  cupel mcp add docs https://example.com/docs --anonymous
+  cupel mcp add local -- my-server --stdio
+
+HTTPS options:
+  --oauth                       Sign in with OAuth (default)
+  --oauth-client-id <id>        Use a preregistered OAuth client
+  --oauth-client-secret <key>   Stored in config.toml; command lines may be visible to others
+  --anonymous                   Connect without credentials
+  --bearer-token-env-var <name> Read the token from an environment variable
+  --broker                      Use a Cupel approval broker
+  --all-tools                   Ask before calls outside approved reads (not for brokers)
+
+Adding a server does not connect to it. Open /mcp in Cupel to sign in and enable it.
+Only enable local commands you trust: Cupel runs them and can call all their tools.
+Use cupel mcp list to check project defaults without connecting.";
 
 pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), AppError> {
     let args: Vec<String> = args
@@ -45,7 +65,7 @@ pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), AppE
             .map_err(|error| AppError::Session(error.to_string()));
     }
     if matches!(action, Some("--help" | "-h"))
-        || (matches!(action, Some("add" | "broker"))
+        || (matches!(action, Some("list" | "add" | "broker"))
             && args
                 .clone()
                 .take_while(|arg| *arg != "--")
@@ -53,6 +73,9 @@ pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), AppE
     {
         let _ = writeln!(std::io::stdout(), "{USAGE}\n\n{HELP}");
         return Ok(());
+    }
+    if matches!(action, None | Some("list")) && args.clone().next().is_none() {
+        return list();
     }
     if action == Some("broker") {
         let (Some(id), Some(port), Some("--policy"), Some(policy), None) = (
@@ -88,18 +111,64 @@ pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<(), AppE
         remote_registration(args)?
     };
     let next_step = if server.auth() == AuthMethod::OAuth {
-        "Sign in and enable it in /plugin."
+        "Sign in, then choose Session → On to try it."
     } else {
-        "Enable it in /plugin."
+        "Choose Session → On to try it."
     };
     register_server(&home()?, name, server)?;
-    let _ = writeln!(std::io::stdout(), "Registered {name}. {next_step}");
+    let _ = writeln!(
+        std::io::stdout(),
+        "Registered {name}. Open /mcp {name} in Cupel. {next_step}"
+    );
     Ok(())
 }
 
-fn remote_registration<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<Server, AppError> {
+fn list() -> Result<(), AppError> {
+    let registry =
+        Registry::load(Some(&home()?)).map_err(cupel_coding_agent::mcp::PluginEditError::from)?;
+    let project = std::env::current_dir().map_err(AppError::CurrentDirectory)?;
+    let rows = registry
+        .defaults_for_project(&project)
+        .map_err(|error| AppError::Session(error.to_string()))?;
+    let mut out = std::io::stdout().lock();
+    if rows.is_empty() {
+        let _ = writeln!(
+            out,
+            "No MCP servers registered. Open /mcp in Cupel or run cupel mcp add --help."
+        );
+        return Ok(());
+    }
+    let _ = writeln!(
+        out,
+        "MCP defaults for this directory (not live connections):"
+    );
+    for row in rows {
+        // Local arguments and URLs may contain sensitive values.
+        let transport = if row.server.stdio().is_some() {
+            "local command"
+        } else {
+            "HTTPS"
+        };
+        let state = if row.enabled { "On" } else { "Off" };
+        let _ = writeln!(
+            out,
+            "  {state:<3}  {} · {transport} · auth: {}",
+            row.id.escape_debug(),
+            row.server.auth().as_str()
+        );
+    }
+    let _ = writeln!(
+        out,
+        "Open /mcp in Cupel to sign in, enable servers or change defaults."
+    );
+    Ok(())
+}
+
+fn remote_registration<'a>(args: impl Iterator<Item = &'a str>) -> Result<Server, AppError> {
     let (mut oauth, mut anonymous, mut broker, mut all_tools) = (false, false, false, false);
-    let (mut url, mut client_id, mut secret, mut bearer) = (None, None, None, None);
+    let mut args = args.peekable();
+    let mut url = args.next_if(|arg| arg.contains("://") && !arg.starts_with('-'));
+    let (mut client_id, mut secret, mut bearer) = (None, None, None);
     while let Some(flag) = args.next() {
         let slot = match flag {
             "--url" => &mut url,
@@ -122,7 +191,10 @@ fn remote_registration<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<Se
                 all_tools = true;
                 continue;
             }
-            _ => return Err(AppError::Arguments(USAGE.into())),
+            "--oauth" | "--anonymous" | "--broker" | "--all-tools" => {
+                return Err(AppError::Arguments(format!("repeated option: {flag}")));
+            }
+            _ => return Err(AppError::Arguments("Expected an HTTPS URL or option. For a local command, use: cupel mcp add <name> -- <command> [args...]. See cupel mcp add --help.".into())),
         };
         if slot.is_some() {
             return Err(AppError::Arguments(format!("repeated option: {flag}")));
@@ -133,7 +205,12 @@ fn remote_registration<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<Se
                 .ok_or_else(|| AppError::Arguments(format!("{flag} requires a value")))?,
         );
     }
-    let url = url.ok_or_else(|| AppError::Arguments("--url is required".into()))?;
+    let url = url.ok_or_else(|| {
+        AppError::Arguments(
+            "Provide an HTTPS URL or use -- before a local command. See cupel mcp add --help."
+                .into(),
+        )
+    })?;
     if secret.is_some() && client_id.is_none() {
         return Err(AppError::Arguments(
             "--oauth-client-secret requires --oauth-client-id".into(),

@@ -7,6 +7,8 @@ Notable user-facing changes by release.
 - Updated OpenRouter pricing and token limits and Fireworks context windows. OpenRouter now includes `moonshotai/kimi-k3.2-flash`.
 - Removed `ricursiveai/ripple-65b-preview` because its OpenRouter endpoint does not advertise tool calling. If you saved that ID, switch to a tool-capable model such as `moonshotai/kimi-k3.2-flash`.
 
+- Use `/mcp` to add local commands or HTTPS servers, sign in, and manage which servers are on. `/plugin` still works. Run `cupel mcp list` to see project defaults without connecting, or `cupel mcp add <name> <https-url>` to register a hosted server.
+
 ## [v0.62.2] - 2026-12-25
 
 - The catalog adds Hy4.1 Flash on OpenRouter, Qwen4 Max on Fireworks, Claude Sonnet 5.6 in the US and India on Bedrock, and Claude Opus 5.6 in the US on Bedrock.
