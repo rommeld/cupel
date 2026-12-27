@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 /// One provider block. Each model stays raw JSON until it is actually
 /// curated. Only curated entries must parse as [`ModelEntry`].
 #[derive(Debug, Deserialize, Serialize)]
-pub struct ProviderEntry {
+pub(crate) struct ProviderEntry {
     pub models: BTreeMap<String, serde_json::Value>,
 }
 
@@ -23,7 +23,7 @@ pub struct ProviderEntry {
 /// the error message can name the curated model.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(default)]
-pub struct ModelEntry {
+pub(crate) struct ModelEntry {
     pub name: String,
     pub reasoning: bool,
     pub reasoning_options: Vec<ReasoningOption>,
@@ -53,7 +53,7 @@ impl Default for ModelEntry {
 /// any tag models.dev invents later.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum ReasoningOption {
+pub(crate) enum ReasoningOption {
     Toggle,
     Effort {
         values: Vec<Option<String>>,
@@ -65,14 +65,14 @@ pub enum ReasoningOption {
 
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
-pub struct Modalities {
+pub(crate) struct Modalities {
     pub input: Vec<String>,
 }
 
 /// USD per million tokes, models.dev field names.
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
-pub struct Cost {
+pub(crate) struct Cost {
     pub input: f64,
     pub output: f64,
     pub cache_read: f64,
@@ -82,7 +82,7 @@ pub struct Cost {
 
 /// models.dev nests the threshold, a `tier` object with `type` set to `context` and `size` set to N.
 #[derive(Debug, Deserialize, Serialize)]
-pub struct RawTier {
+pub(crate) struct RawTier {
     pub input: f64,
     pub output: f64,
     #[serde(default)]
@@ -93,13 +93,13 @@ pub struct RawTier {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-pub struct TierThreshold {
+pub(crate) struct TierThreshold {
     pub size: u64,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
-pub struct Limit {
+pub(crate) struct Limit {
     pub context: u64,
     pub output: u64,
     pub input: Option<u64>,
@@ -107,7 +107,10 @@ pub struct Limit {
 
 /// Stage 1 + 2, parse the outer object generically, then typed parse
 /// only the `wanted` provider blocks.
-pub fn parse_wanted(raw: &str, wanted: &[&str]) -> Result<BTreeMap<String, ProviderEntry>, String> {
+pub(crate) fn parse_wanted(
+    raw: &str,
+    wanted: &[&str],
+) -> Result<BTreeMap<String, ProviderEntry>, String> {
     let root: serde_json::Value =
         serde_json::from_str(raw).map_err(|error| format!("models.dev JSON: {error}"))?;
     // Keep each message on one source line, a line break inside a string
@@ -131,7 +134,7 @@ pub fn parse_wanted(raw: &str, wanted: &[&str]) -> Result<BTreeMap<String, Provi
 
 impl ProviderEntry {
     /// Typed view of one curated model, failures names the exact entry.
-    pub fn model(&self, provider_id: &str, model_id: &str) -> Result<ModelEntry, String> {
+    pub(crate) fn model(&self, provider_id: &str, model_id: &str) -> Result<ModelEntry, String> {
         let value = self.models.get(model_id).ok_or_else(|| {
             format!("models.dev no longer lists {provider_id}/{model_id} - update curation.rs")
         })?;
@@ -148,7 +151,9 @@ impl ProviderEntry {
 /// xhigh is special cased by supported_thinking_levels, it is
 /// selectable only while its key is absent. Supported xhigh/max
 /// therefore means, omit the key.
-pub fn thinking_level_map_from_effort(options: &[ReasoningOption]) -> Option<ThinkingLevelMap> {
+pub(crate) fn thinking_level_map_from_effort(
+    options: &[ReasoningOption],
+) -> Option<ThinkingLevelMap> {
     let mut effort: Vec<String> = Vec::new();
     let mut has_toggle = false;
     for option in options {

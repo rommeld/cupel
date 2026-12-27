@@ -28,7 +28,7 @@ pub(crate) struct InstructionRead {
 }
 
 impl InstructionCache {
-    pub async fn load(
+    pub(crate) async fn load(
         roots: &[PathBuf],
         skills: &[Skill],
     ) -> (Self, Vec<ContextFile>, Vec<String>) {
@@ -75,7 +75,7 @@ impl InstructionCache {
     }
 
     /// Preserve the identity of a known path even if it is removed or retargeted.
-    pub fn source_path(&self, requested: &Path) -> Option<PathBuf> {
+    pub(crate) fn source_path(&self, requested: &Path) -> Option<PathBuf> {
         let alias = path::absolute(requested).ok()?;
         if self.files.contains_key(&alias) || self.skills.contains_key(&alias) {
             return Some(alias);
@@ -84,7 +84,7 @@ impl InstructionCache {
     }
 
     /// Caller holds the session cache lock so concurrent skill reads share the first load.
-    pub async fn read(&mut self, path: &Path) -> io::Result<Option<InstructionRead>> {
+    pub(crate) async fn read(&mut self, path: &Path) -> io::Result<Option<InstructionRead>> {
         let skill = self.skills.get(path);
         if let Some(content) = self.files.get(path) {
             return Ok(Some(InstructionRead {
@@ -109,7 +109,7 @@ impl InstructionCache {
         }))
     }
 
-    pub async fn read_registered_skill(
+    pub(crate) async fn read_registered_skill(
         &mut self,
         requested: &Path,
         source: &Path,

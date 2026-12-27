@@ -2799,16 +2799,6 @@ impl App {
         }
     }
 
-    /// Await the next agent event, or park forever when no run is active.
-    /// Parking (instead of returning None immediately) matters inside
-    /// Tokio's `select!` macro, a constantly ready branch would busy spin the loop.
-    pub async fn next_agent_event(&mut self) -> Option<AgentEvent> {
-        match &mut self.run_events {
-            Some(events) => events.next().await,
-            None => std::future::pending().await,
-        }
-    }
-
     /// The background sources (the run, a login, the questions), multiplexed
     /// behind one `&mut self` future mod.rs cannot hold two `app.next_...()`
     /// branches in its select! (each would borrow `app` mutably). Inside the

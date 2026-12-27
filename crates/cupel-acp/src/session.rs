@@ -17,17 +17,17 @@ use tokio_util::sync::CancellationToken;
 use crate::config::{Config, Worker};
 use crate::events::Mapper;
 
-pub type Notify = Arc<dyn Fn(acp::SessionUpdate) -> Result<()> + Send + Sync>;
+pub(crate) type Notify = Arc<dyn Fn(acp::SessionUpdate) -> Result<()> + Send + Sync>;
 
-pub fn invalid(message: impl Into<String>) -> Error {
+pub(crate) fn invalid(message: impl Into<String>) -> Error {
     Error::new(-32602, message)
 }
 
-pub fn failure(message: impl Into<String>) -> Error {
+pub(crate) fn failure(message: impl Into<String>) -> Error {
     Error::new(-32603, message)
 }
 
-pub fn directory(path: &Path) -> Result<PathBuf> {
+pub(crate) fn directory(path: &Path) -> Result<PathBuf> {
     if !path.is_absolute() {
         return Err(invalid("session cwd must be absolute"));
     }
@@ -40,7 +40,7 @@ pub fn directory(path: &Path) -> Result<PathBuf> {
     Ok(cwd)
 }
 
-pub fn prompt_text(blocks: &[acp::ContentBlock]) -> Result<String> {
+pub(crate) fn prompt_text(blocks: &[acp::ContentBlock]) -> Result<String> {
     let mut text = String::new();
     for block in blocks {
         let acp::ContentBlock::Text(block) = block else {
@@ -62,13 +62,13 @@ pub fn prompt_text(blocks: &[acp::ContentBlock]) -> Result<String> {
     Ok(text)
 }
 
-pub struct RestoredSession {
+pub(crate) struct RestoredSession {
     model: String,
     messages: Vec<AgentMessage>,
 }
 
 impl RestoredSession {
-    pub fn load(home: Option<&Path>, cwd: &Path, id: &str) -> Result<Self> {
+    pub(crate) fn load(home: Option<&Path>, cwd: &Path, id: &str) -> Result<Self> {
         if id.is_empty()
             || id.len() > 128
             || !id
@@ -91,7 +91,7 @@ impl RestoredSession {
     }
 }
 
-pub struct Runtime {
+pub(crate) struct Runtime {
     pub cwd: PathBuf,
     pub agent: Agent,
     pub recorder: SessionRecorder,
@@ -100,7 +100,7 @@ pub struct Runtime {
 }
 
 impl Runtime {
-    pub async fn build(
+    pub(crate) async fn build(
         config: &Config,
         registry: Arc<Registry>,
         cwd: PathBuf,
@@ -196,7 +196,7 @@ impl Runtime {
         }
     }
 
-    pub async fn prompt(
+    pub(crate) async fn prompt(
         &mut self,
         text: &str,
         cancel: &CancellationToken,

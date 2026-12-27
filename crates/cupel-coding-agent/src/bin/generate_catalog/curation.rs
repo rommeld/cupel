@@ -11,33 +11,33 @@ use cupel_core::types::{Api, Provider};
 
 use crate::models_dev::{Cost, Limit, Modalities, ModelEntry};
 
-pub const MODELS_DEV_URL: &str = "https://models.dev/api.json";
+pub(crate) const MODELS_DEV_URL: &str = "https://models.dev/api.json";
 
-pub const ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
-pub const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
-pub const GOOGLE_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
+pub(crate) const ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
+pub(crate) const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
+pub(crate) const GOOGLE_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 /// Empty on purpose, the AWS SDK derives the endpoint from the region
 /// (see build_client).
-pub const BEDROCK_BASE_URL: &str = "";
+pub(crate) const BEDROCK_BASE_URL: &str = "";
 /// Fireworks' Anthropic compatible endpoint (most of their models).
-pub const FIREWORKS_ANTHROPIC_BASE_URL: &str = "https://api.fireworks.ai/inference";
+pub(crate) const FIREWORKS_ANTHROPIC_BASE_URL: &str = "https://api.fireworks.ai/inference";
 /// Fireworks' Anthropic compatible endpoint (most of ther models).
-pub const FIREWORKS_COMPLETIONS_BASE_URL: &str = "https://api.fireworks.ai/inference/v1";
+pub(crate) const FIREWORKS_COMPLETIONS_BASE_URL: &str = "https://api.fireworks.ai/inference/v1";
 /// OpenRouter's OpenAI completions compatible endpoint
-pub const OPENROUTER_COMPLETIONS_BASE_URL: &str = "https://openrouter.ai/api/v1";
+pub(crate) const OPENROUTER_COMPLETIONS_BASE_URL: &str = "https://openrouter.ai/api/v1";
 /// The ChatGPT Codex backend (subscription auth, see cupel core's
 /// openai_codex + openai_codex_responses).
-pub const OPENAI_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api";
+pub(crate) const OPENAI_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api";
 
 /// How a curated model's thinkingLevelMap is produced.
-pub enum Thinking {
+pub(crate) enum Thinking {
     Budget,
     FromEffort,
     Explicit(&'static [(&'static str, Option<&'static str>)]),
 }
 
 /// Where a curated model's planning window comes from.
-pub enum Window {
+pub(crate) enum Window {
     ModelsDev,
     InputLimit,
     PriceTier,
@@ -45,7 +45,7 @@ pub enum Window {
 
 /// Named compat templates for the per API quirk blobs from the old
 /// hand written catalog, now defined in exactly one place.
-pub enum Compat {
+pub(crate) enum Compat {
     None,
     FireworksAnthropic,
     FireworksCompletions,
@@ -58,7 +58,7 @@ pub enum Compat {
 }
 
 impl Compat {
-    pub fn to_value(&self) -> Option<serde_json::Value> {
+    pub(crate) fn to_value(&self) -> Option<serde_json::Value> {
         match self {
             Self::None => None,
             Self::FireworksAnthropic => Some(serde_json::json!({
@@ -102,7 +102,7 @@ impl Compat {
 }
 
 /// One curated model, the models.dev id (== cupel id) plus cupel side facts.
-pub struct Curated {
+pub(crate) struct Curated {
     pub id: &'static str,
     pub rename: Option<&'static str>,
     pub api: &'static str,
@@ -112,7 +112,7 @@ pub struct Curated {
     pub window: Window,
 }
 
-pub struct CuratedProvider {
+pub(crate) struct CuratedProvider {
     pub models_dev_id: &'static str,
     pub cupel_id: &'static str,
     pub models: &'static [Curated],
@@ -296,7 +296,7 @@ const fn openrouter_tiered(id: &'static str) -> Curated {
 
 /// Move Kimi to PROVIDERS once models.dev lists the OpenRouter route.
 /// Source: https://openrouter.ai/api/v1/models (2026-12-25), low through max.
-pub fn pinned_openrouter_models() -> [(Curated, ModelEntry); 1] {
+pub(crate) fn pinned_openrouter_models() -> [(Curated, ModelEntry); 1] {
     [(
         openrouter(
             "moonshotai/kimi-k3.2-flash",
@@ -330,7 +330,7 @@ pub fn pinned_openrouter_models() -> [(Curated, ModelEntry); 1] {
 /// the workspace use builtin_models().remove(0), and catalog_providers'
 /// per provder default is "first in catalog order". The generator's
 /// validate() enforces this.
-pub const PROVIDERS: &[CuratedProvider] = &[
+pub(crate) const PROVIDERS: &[CuratedProvider] = &[
     CuratedProvider {
         models_dev_id: "anthropic",
         cupel_id: Provider::ANTHROPIC,
@@ -802,7 +802,7 @@ pub const PROVIDERS: &[CuratedProvider] = &[
 /// `requestModel`. That split exists because cupel's catalog is one flat
 /// id namespace (merge_models replaces by id, /model addresses by id),
 /// and the openai provider already owns "gpt 6 sol" etc.
-pub struct PinnedCodex {
+pub(crate) struct PinnedCodex {
     pub id: &'static str,
     pub name: &'static str,
     pub vision: bool,
@@ -820,7 +820,7 @@ const CODEX_LEVELS_TO_MAX: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 /// Row order = catalog order, the first row is the `/provider
 /// openai codex` default. gpt 6.1 sol leads by choice, the remaining
 /// models keep their relative order. Other providers keep their defaults.
-pub const OPENAI_CODEX_MODELS: &[PinnedCodex] = &[
+pub(crate) const OPENAI_CODEX_MODELS: &[PinnedCodex] = &[
     // The model card lists the same standard input/output prices as Sol
     // but $0.10/M cached input. Codex CLI's models.json gives GPT 6.1 Sol
     // the same ceiling and effort scale as Sol (checked 2026 10 08).
@@ -922,7 +922,7 @@ pub const OPENAI_CODEX_MODELS: &[PinnedCodex] = &[
 ];
 
 /// Catalog rows that offer Persistent reasoning as a separate model selection.
-pub const PERSISTENT_BASES: &[&str] = &["gpt-6.3-astra", "codex/gpt-6.3-astra"];
+pub(crate) const PERSISTENT_BASES: &[&str] = &["gpt-6.3-astra", "codex/gpt-6.3-astra"];
 
 /// Catalog rows that also ship a twin with an ultrafast suffix.
 /// Ultrafast is not a separate model, it is the same model on OpenAI's
@@ -937,7 +937,7 @@ pub const PERSISTENT_BASES: &[&str] = &["gpt-6.3-astra", "codex/gpt-6.3-astra"];
 /// through February 28, 2027, Pacific time, then 6x. Codex GPT-6.2 rows keep
 /// standard-equivalent estimates rather than subscription usage rates.
 /// https://developers.openai.com/api/docs/pricing#text-tokens
-pub const ULTRAFAST_BASES: &[(&str, f64)] = &[
+pub(crate) const ULTRAFAST_BASES: &[(&str, f64)] = &[
     ("gpt-6.1-sol", 6.0),
     ("codex/gpt-6.1-sol", 6.0),
     ("gpt-6.2-sol", 3.0),

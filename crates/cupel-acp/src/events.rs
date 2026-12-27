@@ -11,7 +11,7 @@ use cupel_core::types::{
 use crate::session::failure;
 
 #[derive(Default)]
-pub struct Mapper {
+pub(crate) struct Mapper {
     streamed_text: bool,
     result: Option<Result<acp::StopReason>>,
 }
@@ -48,7 +48,7 @@ fn tool_update(id: &str, fields: acp::ToolCallUpdateFields) -> acp::SessionUpdat
 
 /// Replay finalized visible history, never run tools or record it a second time.
 #[must_use]
-pub fn replay(message: &AgentMessage) -> Vec<acp::SessionUpdate> {
+pub(crate) fn replay(message: &AgentMessage) -> Vec<acp::SessionUpdate> {
     match message {
         AgentMessage::Llm(Message::User(user)) => match &user.content {
             UserContentBody::Text(text) => {
@@ -111,7 +111,7 @@ pub fn replay(message: &AgentMessage) -> Vec<acp::SessionUpdate> {
 }
 
 impl Mapper {
-    pub fn event(&mut self, event: &AgentEvent) -> Vec<acp::SessionUpdate> {
+    pub(crate) fn event(&mut self, event: &AgentEvent) -> Vec<acp::SessionUpdate> {
         match event {
             AgentEvent::TurnStart => {
                 self.streamed_text = false;
@@ -163,7 +163,7 @@ impl Mapper {
         }
     }
 
-    pub fn finish(self, cancelled: bool) -> Result<acp::PromptResponse> {
+    pub(crate) fn finish(self, cancelled: bool) -> Result<acp::PromptResponse> {
         let reason = if cancelled {
             acp::StopReason::Cancelled
         } else {

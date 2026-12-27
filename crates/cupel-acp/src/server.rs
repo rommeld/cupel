@@ -16,7 +16,7 @@ use crate::config::Config;
 use crate::events;
 use crate::session::{Notify, RestoredSession, Runtime, directory, failure, invalid, prompt_text};
 
-pub enum OpenRequest {
+pub(crate) enum OpenRequest {
     New,
     Load(Notify),
 }
@@ -45,7 +45,7 @@ struct State {
     sessions: BTreeMap<String, Slot>,
 }
 
-pub struct Server {
+pub(crate) struct Server {
     config: Config,
     registry: Arc<Registry>,
     state: Mutex<State>,
@@ -53,7 +53,7 @@ pub struct Server {
     closing: CancellationToken,
 }
 
-pub struct Turn {
+pub(crate) struct Turn {
     id: String,
     text: String,
     cancel: CancellationToken,
@@ -62,7 +62,7 @@ pub struct Turn {
 
 impl Server {
     #[must_use]
-    pub fn new(config: Config) -> Arc<Self> {
+    pub(crate) fn new(config: Config) -> Arc<Self> {
         Arc::new(Self {
             config,
             registry: Arc::new(cupel_core::default_registry()),
@@ -72,7 +72,7 @@ impl Server {
         })
     }
 
-    pub fn initialized(&self) -> Result<acp::InitializeResponse> {
+    pub(crate) fn initialized(&self) -> Result<acp::InitializeResponse> {
         let mut state = self.state.lock().expect("server state lock poisoned");
         if state.initialized {
             return Err(invalid("connection already initialized"));
@@ -90,7 +90,7 @@ impl Server {
         )
     }
 
-    pub fn spawn(&self, work: impl Future<Output = Result<()>> + Send + 'static) {
+    pub(crate) fn spawn(&self, work: impl Future<Output = Result<()>> + Send + 'static) {
         let mut tasks = self.tasks.lock().expect("task lock poisoned");
         while let Some(result) = tasks.try_join_next() {
             if let Err(error) = result {
@@ -104,7 +104,7 @@ impl Server {
         });
     }
 
-    pub fn fresh_id() -> Result<String> {
+    pub(crate) fn fresh_id() -> Result<String> {
         let mut bytes = [0_u8; 16];
         getrandom::fill(&mut bytes)
             .map_err(|error| failure(format!("session id randomness failed: {error}")))?;
@@ -114,7 +114,7 @@ impl Server {
         }))
     }
 
-    pub async fn open(
+    pub(crate) async fn open(
         &self,
         id: &str,
         cwd: PathBuf,
@@ -190,7 +190,7 @@ impl Server {
         }
     }
 
-    pub fn begin_prompt(&self, request: acp::PromptRequest) -> Result<Turn> {
+    pub(crate) fn begin_prompt(&self, request: acp::PromptRequest) -> Result<Turn> {
         let text = prompt_text(&request.prompt)?;
         let id = request.session_id.to_string();
         let cancel = self.closing.child_token();
@@ -245,7 +245,7 @@ impl Server {
         })
     }
 
-    pub async fn finish_prompt(
+    pub(crate) async fn finish_prompt(
         &self,
         mut turn: Turn,
         notify: Notify,
@@ -259,14 +259,14 @@ impl Server {
         result
     }
 
-    pub fn cancel(&self, id: &acp::SessionId) {
+    pub(crate) fn cancel(&self, id: &acp::SessionId) {
         let state = self.state.lock().expect("server state lock poisoned");
         if let Some(Slot::Running { cancel, .. }) = state.sessions.get(id.0.as_ref()) {
             cancel.cancel();
         }
     }
 
-    pub async fn shutdown(&self) -> Result<()> {
+    pub(crate) async fn shutdown(&self) -> Result<()> {
         self.closing.cancel();
         let mut tasks = std::mem::take(&mut *self.tasks.lock().expect("task lock poisoned"));
         let mut task_error = None;
