@@ -65,6 +65,8 @@ pub(crate) enum RunError {
     Arguments,
     #[error("MCP value does not fit the JSON value budget")]
     JsonValue,
+    #[error("{0}")]
+    UnsupportedJson(&'static str),
     #[error("MCP integer is outside the supported JSON range")]
     IntegerRange,
     #[error("MCP final result exceeds the byte limit")]
@@ -125,7 +127,7 @@ impl RunError {
                 "execution limit reached" => "limit",
                 _ => "runtime",
             },
-            Self::Script => "runtime",
+            Self::Script | Self::UnsupportedJson(_) => "runtime",
             Self::Cancelled => "cancelled",
             Self::Timeout | Self::ReadTimeout => "timeout",
             Self::WorkerUnavailable => "worker_unavailable",
@@ -345,7 +347,7 @@ where
         match event {
             TurnEvent::Complete(value) => {
                 let mut remaining = budget.result_bytes;
-                let selected = json_value(value.as_ref(), 0, &mut remaining)?;
+                let selected = json_value(value.as_ref(), JsonContext::Result, 0, &mut remaining)?;
                 if selected.to_string().len() > budget.result_bytes {
                     return Err(RunError::ResultLimit);
                 }
@@ -369,7 +371,7 @@ where
                 }
                 let arg = args.arg(0).ok_or(RunError::Arguments)?;
                 let mut budget = MAX_ARGUMENT_BYTES;
-                let params = json_value(arg, 0, &mut budget)?;
+                let params = json_value(arg, JsonContext::Argument, 0, &mut budget)?;
                 if !params.is_object() {
                     return Err(RunError::Arguments);
                 }
@@ -501,8 +503,15 @@ fn type_guidance(header: &str, functions: &[&str]) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy)]
+enum JsonContext {
+    Argument,
+    Result,
+}
+
 fn json_value(
     value: ObjectRef<'_>,
+    context: JsonContext,
     depth: usize,
     remaining: &mut usize,
 ) -> Result<Value, RunError> {
@@ -518,13 +527,16 @@ fn json_value(
             .as_float()
             .and_then(Number::from_f64)
             .map(Value::Number)
-            .ok_or(RunError::JsonValue),
+            .ok_or(RunError::UnsupportedJson("JSON numbers must be finite")),
         "str" => Ok(Value::String(json_string(value, remaining)?)),
-        "list" => {
+        "tuple" if matches!(context, JsonContext::Argument) => Err(RunError::UnsupportedJson(
+            "unsupported JSON type: tuple in host arguments; use a list instead",
+        )),
+        "list" | "tuple" => {
             let items = value.items().ok_or(RunError::JsonValue)?;
             let converted = items
                 .into_iter()
-                .map(|item| json_value(item, depth + 1, remaining));
+                .map(|item| json_value(item, context, depth + 1, remaining));
             Ok(Value::Array(converted.collect::<Result<Vec<_>, _>>()?))
         }
         "dict" => {
@@ -532,11 +544,16 @@ fn json_value(
             let mut object = Map::new();
             for (key, item) in pairs {
                 let key = json_string(key, remaining)?;
-                object.insert(key, json_value(item, depth + 1, remaining)?);
+                object.insert(key, json_value(item, context, depth + 1, remaining)?);
             }
             Ok(Value::Object(object))
         }
-        _ => Err(RunError::JsonValue),
+        "set" => Err(RunError::UnsupportedJson(
+            "unsupported JSON type: set; use a list instead",
+        )),
+        _ => Err(RunError::UnsupportedJson(
+            "unsupported JSON type; use None, booleans, numbers, strings, lists or string-keyed dictionaries",
+        )),
     }
 }
 
@@ -553,7 +570,9 @@ fn json_integer(value: ObjectRef<'_>) -> Result<Number, RunError> {
 }
 
 fn json_string(value: ObjectRef<'_>, remaining: &mut usize) -> Result<String, RunError> {
-    let text = value.as_str().ok_or(RunError::JsonValue)?;
+    let text = value.as_str().ok_or(RunError::UnsupportedJson(
+        "JSON object keys must be strings",
+    ))?;
     *remaining = remaining
         .checked_sub(text.len())
         .ok_or(RunError::JsonValue)?;
@@ -588,4 +607,24 @@ fn monty_value(value: Value) -> Result<MontyObject, RunError> {
         }
     };
     Ok(converted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tuples_are_only_converted_in_script_results() {
+        let pair = MontyObject::tuple([MontyObject::string("ok"), MontyObject::int(1)]);
+        let value = MontyObject::dict([(MontyObject::string("pair"), pair)]);
+        let mut budget = 32;
+        assert_eq!(
+            json_value(value.as_ref(), JsonContext::Result, 0, &mut budget).unwrap(),
+            serde_json::json!({"pair": ["ok", 1]})
+        );
+        assert!(matches!(
+            json_value(value.as_ref(), JsonContext::Argument, 0, &mut budget),
+            Err(RunError::UnsupportedJson(_))
+        ));
+    }
 }

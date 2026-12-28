@@ -382,13 +382,14 @@ impl AgentTool for ExploreTool {
             let category = error.category();
             let message = match error {
                 RunError::ScriptFailure(failure) => failure.to_string(),
-                RunError::Workspace(message) => message.into(),
+                RunError::Workspace(message) | RunError::UnsupportedJson(message) => message.into(),
                 RunError::Cancelled => "explore cancelled".into(),
                 RunError::Timeout => "explore timed out".into(),
                 RunError::WorkerUnavailable => "explore requires a compatible Monty worker".into(),
                 RunError::CallLimit => "explore exceeded the host call limit".into(),
                 RunError::CodeLimit => "explore code exceeds 16 KiB".into(),
-                RunError::JsonValue | RunError::IntegerRange | RunError::ResultLimit => {
+                RunError::IntegerRange => "integer is outside the supported JSON range".into(),
+                RunError::JsonValue | RunError::ResultLimit => {
                     "explore value exceeds the JSON budget".into()
                 }
                 other if self.code => other.to_string(),
@@ -435,6 +436,68 @@ mod tests {
             None,
         )
         .await
+    }
+
+    fn code_tool(cwd: &Path) -> ExploreTool {
+        let recorder = crate::session::SessionRecorder::new(None, cwd, "code-json", "fixture");
+        explore(cwd, Arc::new(ReadTool::new(cwd))).with_actions(crate::bootstrap::code_actions(
+            cwd,
+            &recorder.source_observations(),
+            &recorder.jobs(),
+            &recorder.undo(),
+            Arc::new(crate::guard::BashGuard::new(&[]).0),
+        ))
+    }
+
+    #[tokio::test]
+    #[ignore = "requires CUPEL_TEST_MONTY"]
+    async fn code_json_tuple_results_are_arrays() {
+        let project = tempfile::tempdir().unwrap();
+        let tool = code_tool(project.path());
+        for (code, expected) in [
+            ("('ok', 1)", json!(["ok", 1])),
+            (
+                "{'nested': ((), (True, None))}",
+                json!({"nested": [[], [true, null]]}),
+            ),
+        ] {
+            let output = execute(&tool, code).await.unwrap();
+            let ToolResultContent::Text(selected) = &output.content[0] else {
+                panic!("expected a JSON selection")
+            };
+            assert_eq!(selected.text, expected.to_string(), "{code}");
+            assert_eq!(output.details.unwrap()["scriptFailed"], false);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires CUPEL_TEST_MONTY"]
+    async fn code_json_unsupported_values_are_not_budget_errors() {
+        let project = tempfile::tempdir().unwrap();
+        let tool = code_tool(project.path());
+        for (code, diagnostic, category) in [
+            ("{1, 2}", "unsupported JSON type: set", "runtime"),
+            (
+                "{1: 'value'}",
+                "JSON object keys must be strings",
+                "runtime",
+            ),
+            (
+                "18446744073709551616",
+                "outside the supported JSON range",
+                "limit",
+            ),
+            ("('x' * 65536,)", "exceeds the JSON budget", "limit"),
+        ] {
+            let output = execute(&tool, code).await.unwrap();
+            let ToolResultContent::Text(error) = &output.content[0] else {
+                panic!("expected a diagnostic")
+            };
+            assert!(error.text.contains(diagnostic), "{code}: {}", error.text);
+            let details = output.details.unwrap();
+            assert_eq!(details["scriptFailed"], true);
+            assert_eq!(details["scriptFailureKind"], category);
+        }
     }
 
     #[tokio::test]
