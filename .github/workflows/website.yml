@@ -1,14 +1,9 @@
-name: Website
+name: Website release
+run-name: Deploy cupel.si for ${{ github.event.client_payload.tag }}
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - website/**
-      - packaging/test_website.py
-      - .github/ci/verify-website.sh
-      - .github/workflows/website.yml
-  workflow_dispatch:
+  repository_dispatch:
+    types: [cupel-published]
 
 permissions:
   contents: read
@@ -17,20 +12,38 @@ concurrency:
   group: cupel-si
   cancel-in-progress: false
 
+env:
+  TAG: ${{ github.event.client_payload.tag }}
+  RELEASE_SHA: ${{ github.event.client_payload.sha }}
+
 jobs:
   package:
-    if: github.ref == 'refs/heads/main'
+    if: github.event.sender.login == 'github-actions[bot]' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
+      - name: Require the latest published stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          [[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" = "$TAG"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: refs/tags/${{ env.TAG }}
+          fetch-depth: 2
           persist-credentials: false
-      - run: python3 packaging/test_website.py -v
+      - name: Verify the version bump and prepare the tagged site
+        run: |
+          test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+          python3 .github/ci/website_release.py "$TAG"
+          python3 .github/ci/test_website.py -v
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: cupel-si-${{ github.sha }}
+          name: cupel-si-${{ env.TAG }}
           path: website/
           if-no-files-found: error
+          overwrite: true
       - if: vars.WEBSITE_DEPLOY_ENABLED != 'true'
         run: echo 'Site packaged only. Deployment is disabled.' >> "$GITHUB_STEP_SUMMARY"
 
@@ -42,30 +55,37 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ env.RELEASE_SHA }}
+          sparse-checkout: .github/ci
           persist-credentials: false
-      - name: Reject stale website runs
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cupel-si-${{ env.TAG }}
+          path: website/
+      - name: Reject stale releases after deployment approval
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          current=$(gh api "repos/$GITHUB_REPOSITORY/git/trees/main" --jq '.tree[] | select(.path == "website") | .sha')
-          test "$(git rev-parse HEAD:website)" = "$current"
+        run: test "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" = "$TAG"
       - name: Sync the site to the existing web root
         env:
           TARGET: ${{ vars.WEBSITE_TARGET }}
+          PORT: ${{ vars.WEBSITE_SSH_PORT || '22' }}
           HOST_KEYS: ${{ secrets.WEBSITE_KNOWN_HOSTS }}
           DEPLOY_KEY: ${{ secrets.WEBSITE_SSH_KEY }}
         shell: bash
         run: |
           set -eu
-          [[ "$TARGET" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*@[a-zA-Z0-9.-]+:/[a-zA-Z0-9._/-]+/$ ]]
-          test -n "$DEPLOY_KEY" && test -n "$HOST_KEYS" || exit 1
+          [[ "$TARGET" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*@[a-zA-Z0-9.-]+:/[a-zA-Z0-9._/-]+/$ ]] || exit 1
+          [[ "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] && (( PORT <= 65535 )) || exit 1
+          test -n "$DEPLOY_KEY"
+          test -n "$HOST_KEYS"
           umask 077
           keys=$(mktemp -d)
           trap 'rm -f "$keys/key" "$keys/known_hosts"; rmdir "$keys"' EXIT
           printf '%s\n' "$DEPLOY_KEY" > "$keys/key"
           printf '%s\n' "$HOST_KEYS" > "$keys/known_hosts"
           unset DEPLOY_KEY HOST_KEYS
-          export RSYNC_RSH="ssh -i $keys/key -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$keys/known_hosts"
+          export RSYNC_RSH="ssh -p $PORT -i $keys/key -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$keys/known_hosts"
           rsync -rc --delay-updates --perms --chmod=D755,F644 website/ "$TARGET"
       - name: Verify published pages and assets
         run: sh .github/ci/verify-website.sh

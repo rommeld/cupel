@@ -53,6 +53,7 @@
 
 !/.github/
 !/.github/**
+/.github/ci/__pycache__/
 
 !/packaging/
 !/packaging/**.py

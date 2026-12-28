@@ -12,8 +12,10 @@ import tomllib
 import unittest
 from urllib.parse import unquote, urljoin, urlsplit
 
+import website_release
 
-ROOT = Path(__file__).resolve().parents[1]
+
+ROOT = Path(__file__).resolve().parents[2]
 SITE = ROOT / "website"
 
 
@@ -36,6 +38,22 @@ class Page(HTMLParser):
 
 
 class WebsiteTests(unittest.TestCase):
+    def test_release_uses_the_tagged_version(self):
+        index = (SITE / "documentation/index.html").read_text()
+        for previous, current in [("0.63.9", "0.63.10"), ("0.63.10", "0.64.0"), ("0.64.0", "1.0.0")]:
+            rendered = website_release.render(index, f"v{current}", current, previous)
+            self.assertIn(f'<span id="cupel-version">{current}</span>', rendered)
+
+    def test_no_release_for_invalid_or_unchanged_versions(self):
+        index = (SITE / "documentation/index.html").read_text()
+        for tag, current in [("v0.63.1", "0.63.1"), ("v0.62.0", "0.62.0"), ("v0.63.3", "0.63.2")]:
+            with self.assertRaises(ValueError):
+                website_release.render(index, tag, current, "0.63.1")
+        with self.assertRaises(ValueError):
+            website_release.version('workspace.package.version = "0.64.0-rc.1"')
+        with self.assertRaises(ValueError):
+            website_release.render("", "v0.63.2", "0.63.2", "0.63.1")
+
     def test_links_and_published_files(self):
         pages = {path: Page(path) for path in SITE.rglob("*.html")}
         links = [(path, link) for path, page in pages.items() for link in page.links]

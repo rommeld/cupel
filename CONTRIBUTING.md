@@ -45,37 +45,48 @@ the repository root, run:
 ```
 
 Open [the documentation](http://127.0.0.1:8000/documentation/) and check the
-examples you changed. Run `python3 packaging/test_website.py -v` with Python
-3.11 or later. The packaging job runs the same checks from a fresh checkout.
+examples you changed. Run `python3 .github/ci/test_website.py -v` with Python
+3.11 or later. Pull requests run these checks without deployment credentials.
 
 ### Publish cupel.si
 
-The [Website workflow](.github/workflows/website.yml) packages `website/` from
-`main` as `cupel-si-<commit>` on site changes or manual runs. The archive root
-is the web root. No build step or checkout of `cupel-webpage` is required.
-**Packaging alone does not publish the site.**
+The [Cupel release workflow](.github/workflows/promotion.yml) sends a
+`cupel-published` event after it publishes a new stable GitHub release. The
+[website release workflow](.github/workflows/website.yml) checks the tag,
+commit, and Cargo version bump. It stamps the version in the tagged site and
+packages it as `cupel-si-<tag>`. It deploys that artifact, not the current
+contents of `main`. Website failures don't undo or block the binary release.
+
+Site edits, tag pushes, metadata syncs, and reruns of an already published
+binary release don't trigger a deployment. Site edits ship with the next
+Cupel version. Don't publish the site from `cupel-webpage`.
 
 Before the first deployment:
 
 1. Back up the current web root and pause the old publishing process. Confirm
-   the host supports rsync over SSH. Use an account restricted to this site.
+   the Hetzner plan supports rsync over SSH. Install a dedicated public key
+   on an account restricted to this site.
 2. Create a GitHub environment named `cupel.si`. Restrict it to `main` and
    require deployment approval. Set the environment variable `WEBSITE_TARGET`
-   to `user@host:/absolute/web/root/`, including the trailing slash.
+   to `user@host:/absolute/web/root/`, including the trailing slash. Set
+   `WEBSITE_SSH_PORT` if the server doesn't use port 22.
 3. Store the dedicated private key in the environment secret `WEBSITE_SSH_KEY`.
    Set `WEBSITE_KNOWN_HOSTS` to the host's independently verified OpenSSH
-   known-hosts entry. Never commit either value.
-4. Set the repository variable `WEBSITE_DEPLOY_ENABLED` to `true`. Run
-   **Website** on `main` and approve the deployment. The workflow compares
-   the public pages and assets with the checkout. You can repeat this check
-   with `sh .github/ci/verify-website.sh` at the deployed revision.
+   known-hosts entry. Use `[host]:port` for a nonstandard port. Never commit
+   either value.
+4. Set the repository variable `WEBSITE_DEPLOY_ENABLED` to `true` before the
+   next version bump. Otherwise the workflow only packages the site. Approve
+   the **Website release** deployment when prompted. The workflow compares
+   public pages and assets with the artifact over HTTPS.
 5. After verification, retire the old publisher. The sync doesn't delete
    remote files. Review removed pages and redirects separately.
 
-If verification fails, disable `WEBSITE_DEPLOY_ENABLED` and restore the last
-verified artifact or the original backup through the host's administration
-tools. Check the public URLs against that version. Correct or revert the
-change on `main` before re-enabling deployment.
+For a transient transfer failure, retry the failed **Website release** job,
+not the binary release. A newer stable release makes the old run ineligible.
+If rollback is necessary, disable `WEBSITE_DEPLOY_ENABLED` and restore the last
+verified artifact or the original backup through Hetzner. To check a restored
+artifact, extract it as `website/` in a temporary directory and run
+`sh /path/to/cupel/.github/ci/verify-website.sh` there.
 
 ## Prepare a change
 
