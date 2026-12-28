@@ -2,20 +2,62 @@ name: Check website SFTP
 
 on:
   workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/website-sftp-check.yml
+      - .github/ci/check_website_sftp.py
+      - .github/ci/website_sftp.py
+      - .github/ci/website_release.py
   push:
     branches: [main]
     paths:
       - .github/workflows/website-sftp-check.yml
       - .github/ci/check_website_sftp.py
+      - .github/ci/website_sftp.py
+      - .github/ci/website_release.py
 
 permissions:
   contents: read
 
 jobs:
-  check:
-    if: github.ref == 'refs/heads/main' && github.repository == 'rommeld/cupel'
+  package:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Prepare and test the website
+        run: |
+          python3 .github/ci/website_release.py --preview
+          python3 .github/ci/test_website.py -v
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: cupel-si-check-${{ github.sha }}
+          path: website/
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cupel-si-check-${{ github.sha }}
+          path: ${{ runner.temp }}/website
+      - name: Compare the artifact and rehearse SFTP on the runner
+        working-directory: ${{ runner.temp }}
+        run: |
+          diff -r "$GITHUB_WORKSPACE/website" website
+          if [[ ! -x /usr/lib/openssh/sftp-server ]]; then
+            sudo apt-get update
+            sudo apt-get install -y openssh-sftp-server
+          fi
+          python3 "$GITHUB_WORKSPACE/.github/ci/check_website_sftp.py" --local
+
+  check:
+    needs: package
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'rommeld/cupel'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment:
       name: cupel.si
       deployment: false
@@ -24,7 +66,11 @@ jobs:
         with:
           sparse-checkout: .github/ci
           persist-credentials: false
-      - name: Verify upload, replacement, readback and cleanup outside the web root
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cupel-si-check-${{ github.sha }}
+          path: website/
+      - name: Upload, compare and remove the entire site outside the live web root
         env:
           WEBSITE_TARGET: ${{ vars.WEBSITE_TARGET }}
           WEBSITE_SSH_PORT: ${{ vars.WEBSITE_SSH_PORT || '22' }}

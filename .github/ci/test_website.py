@@ -5,6 +5,7 @@ from html.parser import HTMLParser
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import textwrap
@@ -41,38 +42,59 @@ class Page(HTMLParser):
 
 
 class WebsiteSftpTests(unittest.TestCase):
-    def test_sftp_check_is_isolated_and_cleans_up_on_failure(self):
-        for outcome in ("success", "mismatch", "interrupted", "exists"):
-            with self.subTest(outcome=outcome), patch("website_sftp.connection") as connection:
-                calls = []
+    def test_full_site_check_is_isolated_and_cleans_up_on_failure(self):
+        outcomes = {"success": None, "mismatch": RuntimeError, "missing": RuntimeError,
+                    "extra": RuntimeError, "interrupted": ConnectionError, "exists": FileExistsError}
+        with tempfile.TemporaryDirectory() as tmp:
+            site = Path(tmp)
+            (site / "index.html").write_bytes(b"homepage")
+            (site / "assets/icons").mkdir(parents=True)
+            icon = Path("assets/icons/image.ico")
+            (site / icon).write_bytes(bytes(range(256)))
+            for outcome, error in outcomes.items():
+                with self.subTest(outcome=outcome), patch("website_sftp.connection") as connection:
+                    calls = []
 
-                def run(site, commands):
-                    self.assertNotIn("public_html", commands)
-                    calls.append(commands)
-                    if len(calls) == 1 and outcome == "exists":
-                        raise FileExistsError
-                    if len(calls) == 2:
-                        if outcome == "interrupted":
-                            raise ConnectionError
-                        data = (site / "index.html").read_bytes()
-                        (site / "received").write_bytes(data if outcome == "success" else b"old")
+                    def run(cwd, commands):
+                        self.assertNotIn("public_html", commands)
+                        calls.append(commands)
+                        if commands.startswith("mkdir ") and outcome == "exists":
+                            raise FileExistsError
+                        if commands.startswith("cd "):
+                            self.assertEqual(cwd, site)
+                            if outcome == "interrupted":
+                                raise ConnectionError
+                        if commands.startswith("get -R "):
+                            received = shutil.copytree(site, cwd / "received")
+                            if outcome == "mismatch":
+                                (received / icon).write_bytes(b"wrong")
+                            if outcome == "missing":
+                                (received / icon).unlink()
+                            if outcome == "extra":
+                                (received / "leftover").touch()
 
-                connection.return_value.__enter__.return_value = (run, "/public_html/")
-                if outcome == "success":
-                    check_website_sftp.check()
-                else:
-                    error = {"mismatch": RuntimeError, "interrupted": ConnectionError, "exists": FileExistsError}
-                    with self.assertRaises(error[outcome]):
-                        check_website_sftp.check()
-                self.assertRegex(calls[0], r"^mkdir /cupel-si-check-[0-9a-f]{32}\n$")
-                if outcome == "exists":
-                    self.assertEqual(len(calls), 1)
-                    continue
-                remote = calls[0].split()[1]
-                self.assertIn(f"cd {remote}\n", calls[1])
-                self.assertIn("rename index.html.cupel-upload-", calls[1])
-                self.assertIn(f"rm {remote}/index.html\n", calls[2])
-                self.assertTrue(calls[2].endswith(f"rmdir {remote}\n"))
+                    connection.return_value.__enter__.return_value = (run, "/public_html/")
+                    if error:
+                        with self.assertRaises(error):
+                            check_website_sftp.check(site)
+                    else:
+                        self.assertEqual(check_website_sftp.check(site), 2)
+                    self.assertRegex(calls[0], r"^mkdir /cupel-si-check-[0-9a-f]{32}\n$")
+                    if outcome == "exists":
+                        self.assertEqual(len(calls), 1)
+                        continue
+                    remote = calls[0].split()[1]
+                    self.assertEqual(calls[1], f"put previous {remote}/index.html\n")
+                    self.assertTrue(calls[2].startswith(f"cd {remote}\n"))
+                    self.assertIn(f"put {icon} ", calls[2])
+                    self.assertIn("rename index.html.cupel-upload-", calls[2])
+                    if outcome == "interrupted":
+                        self.assertIn(f"-rm {remote}/{icon}.cupel-upload-*", calls[-1])
+                    else:
+                        self.assertEqual(calls[3], f"get -R {remote} received\n")
+                    self.assertIn(f"-rm {remote}/{icon}\n", calls[-1])
+                    self.assertTrue(calls[-1].endswith(
+                        f"-rmdir {remote}/assets/icons\n-rmdir {remote}/assets\nrmdir {remote}\n"))
 
     def test_requires_an_explicit_web_root_and_valid_port(self):
         target = "deploy@example.com:/public_html/"
