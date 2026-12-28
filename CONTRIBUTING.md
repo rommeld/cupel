@@ -61,29 +61,72 @@ Site edits, tag pushes, metadata syncs, and reruns of an already published
 binary release don't trigger a deployment. Site edits ship with the next
 Cupel version. Don't publish the site from `cupel-webpage`.
 
-Before the first deployment:
+#### Set up Hetzner SFTP
 
-1. Back up the current web root and pause the old publishing process. Confirm
-   the Hetzner plan supports rsync over SSH. Install a dedicated public key
-   on an account restricted to this site.
-2. Create a GitHub environment named `cupel.si`. Restrict it to `main` and
-   require deployment approval. Set the environment variable `WEBSITE_TARGET`
-   to `user@host:/absolute/web/root/`, including the trailing slash. Set
-   `WEBSITE_SSH_PORT` if the server doesn't use port 22.
-3. Store the dedicated private key in the environment secret `WEBSITE_SSH_KEY`.
-   Set `WEBSITE_KNOWN_HOSTS` to the host's independently verified OpenSSH
-   known-hosts entry. Use `[host]:port` for a nonstandard port. Never commit
-   either value.
-4. Set the repository variable `WEBSITE_DEPLOY_ENABLED` to `true` before the
-   next version bump. Otherwise the workflow only packages the site. Approve
-   the **Website release** deployment when prompted. The workflow compares
-   public pages and assets with the artifact over HTTPS.
-5. After verification, retire the old publisher. The sync doesn't delete
-   remote files. Review removed pages and redirects separately.
+The runner uploads files over SFTP on port 22 without running shell commands
+on the server. In konsoleH, select the hosting for cupel.si and open
+**(S)FTP/SSH → FTP Login**. Record the server and main FTP login.
+[Hetzner accepts SFTP keys](https://docs.hetzner.com/managed/administration-on-konsoleh/access-details/ftp-sftp/)
+only for the main FTP user. A deployment key grants that user's full file
+access, including other sites in the same hosting account.
+
+Generate a dedicated key outside the checkout. Use an unused filename and
+protect the private key, which has no passphrase. Under **Public SFTP Keys → Add**, paste
+the complete RFC4716 public key printed by the second command.
+
+```sh
+ssh-keygen -t rsa -b 4096 -N '' -C cupel.si-ci -f ~/.ssh/cupel-si-ci
+ssh-keygen -e -m RFC4716 -f ~/.ssh/cupel-si-ci.pub
+```
+
+Replace the example host and login below. Collect a candidate **server** key
+and compare its SHA256 fingerprint with a trusted record or Hetzner support.
+Stop if you cannot independently verify it. Use the same host in GitHub.
+
+```sh
+host=wwwNNN.your-server.de
+login=MAIN_FTP_LOGIN
+ssh-keyscan -p 22 -t rsa "$host" > ~/.ssh/cupel-si-ci.known_hosts
+ssh-keygen -lf ~/.ssh/cupel-si-ci.known_hosts
+```
+
+After verification, check that the key can list the existing homepage.
+
+```sh
+echo 'ls /public_html/index.html' | sftp -F /dev/null -b - -P 22 -i ~/.ssh/cupel-si-ci \
+  -oIdentitiesOnly=yes -oStrictHostKeyChecking=yes -oGlobalKnownHostsFile=/dev/null \
+  -oUserKnownHostsFile="$HOME/.ssh/cupel-si-ci.known_hosts" "$login@$host"
+```
+
+#### Configure GitHub Actions
+
+In the Cupel repository, open **Settings → Environments**. Create `cupel.si`,
+allow only the branch `main`, and require a deployment reviewer. The dispatch
+runs on `main` and uses its deployment scripts with the tested tag's artifact.
+
+| Environment setting | Value |
+|---|---|
+| Variable `WEBSITE_TARGET` | `MAIN_FTP_LOGIN@wwwNNN.your-server.de:/public_html/` with the actual login, host and trailing slash |
+| Variable `WEBSITE_SSH_PORT` | Optional, defaults to `22` |
+| Secret `WEBSITE_SSH_KEY` | Entire private key from `~/.ssh/cupel-si-ci`, including both boundary lines |
+| Secret `WEBSITE_KNOWN_HOSTS` | Full verified OpenSSH line from `~/.ssh/cupel-si-ci.known_hosts`, including the hostname |
+
+Back up the web root and pause the old publisher. Under **Settings → Secrets
+and variables → Actions → Variables**, set the **repository** variable
+`WEBSITE_DEPLOY_ENABLED` to `true` before the next stable release. Leaving it
+unset keeps the workflow in package-only mode.
+
+Approve **Website release** when prompted. The upload stages all files before
+renaming them individually, with the homepage last. The workflow compares
+public pages and assets with the artifact over HTTPS. Retire the old publisher
+after verification. Review obsolete files and redirects separately. The upload
+doesn't delete unrelated files.
 
 For a transient transfer failure, retry the failed **Website release** job,
 not the binary release. A newer stable release makes the old run ineligible.
-If rollback is necessary, disable `WEBSITE_DEPLOY_ENABLED` and restore the last
+An interruption during renames can leave a mix of versions. Check for leftover
+`*.cupel-upload-*` files after a failed transfer. To roll back, set
+`WEBSITE_DEPLOY_ENABLED` to `false` and restore the last
 verified artifact or the original backup through Hetzner. To check a restored
 artifact, extract it as `website/` in a temporary directory and run
 `sh /path/to/cupel/.github/ci/verify-website.sh` there.

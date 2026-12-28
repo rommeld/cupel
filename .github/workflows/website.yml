@@ -55,7 +55,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ env.RELEASE_SHA }}
+          ref: ${{ github.sha }}
           sparse-checkout: .github/ci
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -66,26 +66,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: test "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" = "$TAG"
-      - name: Sync the site to the existing web root
+      - name: Publish the tagged site over SFTP
+        timeout-minutes: 10
         env:
-          TARGET: ${{ vars.WEBSITE_TARGET }}
-          PORT: ${{ vars.WEBSITE_SSH_PORT || '22' }}
-          HOST_KEYS: ${{ secrets.WEBSITE_KNOWN_HOSTS }}
-          DEPLOY_KEY: ${{ secrets.WEBSITE_SSH_KEY }}
-        shell: bash
-        run: |
-          set -eu
-          [[ "$TARGET" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*@[a-zA-Z0-9.-]+:/[a-zA-Z0-9._/-]+/$ ]] || exit 1
-          [[ "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] && (( PORT <= 65535 )) || exit 1
-          test -n "$DEPLOY_KEY"
-          test -n "$HOST_KEYS"
-          umask 077
-          keys=$(mktemp -d)
-          trap 'rm -f "$keys/key" "$keys/known_hosts"; rmdir "$keys"' EXIT
-          printf '%s\n' "$DEPLOY_KEY" > "$keys/key"
-          printf '%s\n' "$HOST_KEYS" > "$keys/known_hosts"
-          unset DEPLOY_KEY HOST_KEYS
-          export RSYNC_RSH="ssh -p $PORT -i $keys/key -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$keys/known_hosts"
-          rsync -rc --delay-updates --perms --chmod=D755,F644 website/ "$TARGET"
+          WEBSITE_TARGET: ${{ vars.WEBSITE_TARGET }}
+          WEBSITE_SSH_PORT: ${{ vars.WEBSITE_SSH_PORT || '22' }}
+          WEBSITE_KNOWN_HOSTS: ${{ secrets.WEBSITE_KNOWN_HOSTS }}
+          WEBSITE_SSH_KEY: ${{ secrets.WEBSITE_SSH_KEY }}
+        run: python3 .github/ci/website_sftp.py
       - name: Verify published pages and assets
         run: sh .github/ci/verify-website.sh

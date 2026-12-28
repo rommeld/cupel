@@ -10,9 +10,11 @@ import tempfile
 import textwrap
 import tomllib
 import unittest
+from unittest.mock import patch
 from urllib.parse import unquote, urljoin, urlsplit
 
 import website_release
+import website_sftp
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -35,6 +37,80 @@ class Page(HTMLParser):
                 self.ids.add(value)
             if key in ("href", "src"):
                 self.links.append(value)
+
+
+class WebsiteSftpTests(unittest.TestCase):
+    def test_requires_an_explicit_web_root_and_valid_port(self):
+        target = "deploy@example.com:/public_html/"
+        self.assertEqual(website_sftp.destination(target, "22"), ("deploy@example.com", "/public_html/"))
+        for invalid in ("-oProxyCommand=x@host:/public_html/", "user@host:/", target + "../",
+                        target + "\nquit\n", target + "assets", target + "*/"):
+            with self.assertRaises(ValueError):
+                website_sftp.destination(invalid, "22")
+        for port in ("", "0", "65536", "22\n", "22 -v"):
+            with self.assertRaises(ValueError):
+                website_sftp.destination(target, port)
+
+    def test_rejects_unsafe_artifacts_before_upload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            site = Path(tmp)
+            with self.assertRaises(ValueError):
+                website_sftp.batch(site, "/public_html/")
+            (site / "index.html").touch()
+            for name in ("bad\nquit", "*.html", "-r", ".env"):
+                path = site / name
+                path.touch()
+                with self.assertRaises(ValueError):
+                    website_sftp.batch(site, "/public_html/")
+                path.unlink()
+            (site / "linked").symlink_to(site / "index.html")
+            with self.assertRaises(ValueError):
+                website_sftp.batch(site, "/public_html/")
+
+    def test_stages_the_entire_site_before_replacing_pages(self):
+        names = ["index.html", "documentation/index.html", "style.css"]
+        with tempfile.TemporaryDirectory() as tmp:
+            site = Path(tmp)
+            (site / "documentation").mkdir()
+            for name in names:
+                (site / name).touch()
+            lines = website_sftp.batch(site, "/public_html/").splitlines()
+        self.assertEqual(lines[0], "cd /public_html/")
+        self.assertIn("-mkdir documentation", lines)
+        staged = {}
+        published = []
+        for line in lines[1:]:
+            command, *args = line.split()
+            self.assertIn(command, ("-mkdir", "put", "chmod", "rename"))
+            if command == "put":
+                self.assertFalse(published)
+                self.assertNotEqual(args[0], args[1])
+                staged[args[1]] = args[0]
+            elif command == "rename":
+                self.assertEqual(staged.pop(args[0]), args[1])
+                published.append(args[1])
+        self.assertFalse(staged)
+        self.assertEqual(published, ["style.css", "documentation/index.html", "index.html"])
+
+    def test_pins_host_and_cleans_up_keys_on_transfer_failure(self):
+        config = dict(WEBSITE_TARGET="deploy@example.com:/public_html/", WEBSITE_SSH_PORT="2022",
+                      WEBSITE_SSH_KEY="client", WEBSITE_KNOWN_HOSTS="host")
+        with patch.dict(os.environ, config), patch("website_sftp.subprocess.run") as run:
+            run.side_effect = subprocess.CalledProcessError(1, "sftp")
+            with tempfile.TemporaryDirectory() as tmp:
+                site = Path(tmp)
+                (site / "index.html").touch()
+                with self.assertRaises(subprocess.CalledProcessError):
+                    website_sftp.publish(site)
+            args = run.call_args.args[0]
+            self.assertEqual(args[0], "sftp")
+            self.assertEqual(args[-1], "deploy@example.com")
+            self.assertEqual(args[args.index("-P") + 1], "2022")
+            self.assertIn("-oStrictHostKeyChecking=yes", args)
+            self.assertIn("-oPreferredAuthentications=publickey", args)
+            self.assertTrue(any(arg.startswith("-oUserKnownHostsFile=") for arg in args))
+            self.assertTrue(run.call_args.kwargs["check"])
+            self.assertFalse(Path(args[args.index("-i") + 1]).parent.exists())
 
 
 class WebsiteTests(unittest.TestCase):
