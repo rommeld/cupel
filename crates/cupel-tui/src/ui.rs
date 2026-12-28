@@ -107,7 +107,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &Theme) {
     render_footer(frame, app, footer_area, theme);
     // Drawn last so it overdraws the transcript's bottom rows in
     // immediate mode rendering, paint order is the z order.
-    if app.search.is_none() {
+    if app.search.is_none() && app.activity_focus.is_none() {
         render_autocomplete(frame, app, area, transcript_area, activity_area, theme);
     }
     if let Some(popup) = &mut app.usage_popup {
@@ -315,9 +315,18 @@ fn render_transcript(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &T
         search.refresh(&app.last_transcript_lines, dirty_from);
     }
     let hit = app.search.as_ref().and_then(|search| search.current());
-    let start = hit.map_or(max_scroll - app.scroll_from_bottom, |hit| {
+    let mut start = hit.map_or(max_scroll - app.scroll_from_bottom, |hit| {
         hit.row.saturating_sub(height / 2).min(max_scroll)
     });
+    if let Some(focus) = &mut app.activity_focus
+        && let Some((first, count)) = app.transcript_cache.cell_range(focus.cell)
+    {
+        focus.offset = focus.offset.min(count.saturating_sub(height));
+        let margin = height.saturating_sub(count) / 2;
+        start = (first + focus.offset)
+            .saturating_sub(margin)
+            .min(max_scroll);
+    }
     let end = (start + height).min(total);
     app.last_top_line = start;
     app.last_transcript_inner = inner;
@@ -326,6 +335,27 @@ fn render_transcript(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &T
         Paragraph::new(app.last_transcript_lines[start..end].to_vec()),
         inner,
     );
+    // Apply focus only to the visible buffer. Never dim the underlying cache
+    // or change what gets searched, selected or copied.
+    if let Some(focus) = &app.activity_focus {
+        let mut first = true;
+        for (row, cell) in inner.rows().zip(&app.last_line_cells[start..end]) {
+            if *cell == Some(focus.cell) {
+                if first && inner.x > area.x && !row.is_empty() {
+                    frame.render_widget(
+                        Line::styled("❯", theme.prompt),
+                        Rect::new(inner.x - 1, row.y, 1, 1),
+                    );
+                    frame.buffer_mut().set_style(row, theme.selected);
+                }
+                first = false;
+            } else {
+                frame
+                    .buffer_mut()
+                    .set_style(row, Style::default().add_modifier(Modifier::DIM));
+            }
+        }
+    }
     if let Some(selection) = &app.text_selection {
         selection.highlight(frame.buffer_mut(), inner, start, theme.selected);
     }
@@ -831,6 +861,7 @@ fn render_input(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: &Theme)
     // it unless the app explicitly positions it each frame.)
     if app.usage_popup.is_none()
         && app.search.is_none()
+        && app.activity_focus.is_none()
         && app.plugin_popup().is_none()
         && !inner.is_empty()
         && (scroll..scroll + visible).contains(&cursor_line)
@@ -1002,6 +1033,41 @@ fn usage_line(app: &App, width: usize, theme: &Theme) -> Line<'static> {
 fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect, theme: &Theme) {
     let [status_row, hints_row] =
         Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
+    if let Some(focus) = &app.activity_focus {
+        let mut position = 0;
+        let mut total = 0;
+        for (index, cell) in app.transcript.cells().iter().enumerate() {
+            if matches!(cell, transcript::Cell::Tool { .. }) {
+                total += 1;
+                if index == focus.cell {
+                    position = total;
+                }
+            }
+        }
+        frame.render_widget(
+            Line::styled(
+                format!("Activity  {position} of {total}"),
+                theme.tool_header,
+            ),
+            status_row,
+        );
+        let mut keys = Line::default();
+        append_hints(
+            &mut keys,
+            &[
+                ("Esc", " back"),
+                ("↑↓", " move"),
+                ("Enter", " toggle"),
+                ("f", " next failure"),
+                ("PgUp/PgDn", " scroll"),
+                ("Home/End", " first/last"),
+            ],
+            usize::from(hints_row.width),
+            theme,
+        );
+        frame.render_widget(keys, hints_row);
+        return;
+    }
     if app.prompt_keys_active()
         && let Some(search) = &app.search
     {
@@ -1112,6 +1178,15 @@ fn render_shortcuts(frame: &mut Frame<'_>, app: &App, hints_row: Rect, theme: &T
                 ("Ctrl+R", " reasoning"),
                 ("Ctrl+F", " find"),
             ];
+            if app
+                .transcript
+                .cells()
+                .iter()
+                .rev()
+                .any(|cell| matches!(cell, transcript::Cell::Tool { .. }))
+            {
+                append_hints(&mut keys, &[("F6", " activity")], remaining_width, theme);
+            }
             append_hints(&mut keys, &general, remaining_width, theme);
         }
     }
@@ -4727,6 +4802,82 @@ auth = "oauth"
             cell,
             Cell::Tool { display, .. } if *display != ToolDisplay::Preview
         )));
+    }
+
+    fn activity_card(id: &str, exit: i32) -> Cell {
+        let text = (0..40)
+            .map(|i| format!("row {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let details = serde_json::json!({"codeOperations":[{
+            "tool":"bash","description":format!("$ {id}"),"exitCode":exit
+        }]});
+        Cell::Tool {
+            name: "code".into(),
+            call: "code".into(),
+            id: id.into(),
+            display: ToolDisplay::Preview,
+            started_at: None,
+            live: None,
+            result: Some(ToolOutcome {
+                code: transcript::CodeSummary::from_details(&details, &text),
+                text,
+                is_error: false,
+                failure_reason: None,
+                skill: None,
+                diff: None,
+                took: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn f6_browses_tools_without_typing_or_stealing_focus_on_new_output() {
+        let mut app = test_app();
+        press(&mut app, KeyCode::F(6));
+        assert!(app.activity_focus.is_none());
+        type_text(&mut app, "draft");
+        app.transcript.push(activity_card("first", 0));
+        app.transcript.push(Cell::Assistant {
+            text: "checking".into(),
+        });
+        app.transcript.push(activity_card("second", 101));
+        app.transcript.push(activity_card("third", 0));
+        assert!(draw(&mut app, 100, 24).contains("F6 activity"));
+        press(&mut app, KeyCode::F(6));
+        assert!(draw(&mut app, 100, 24).contains("Activity  3 of 3"));
+        press(&mut app, KeyCode::Char('f'));
+        let screen = draw(&mut app, 100, 24);
+        assert!(
+            screen.contains("Activity  2 of 3") && screen.contains("❯╭─ × ›_ Run  second"),
+            "{screen}"
+        );
+        press(&mut app, KeyCode::Char('k'));
+        assert!(draw(&mut app, 100, 24).contains("Activity  1 of 3"));
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Enter);
+        app.on_terminal_event(Event::Paste("unwanted".into()));
+        app.transcript.push(activity_card("fourth", 0));
+        let expanded = draw(&mut app, 72, 18);
+        assert!(
+            expanded.contains("Activity  2 of 4") && expanded.contains("row 0"),
+            "{expanded}"
+        );
+        press(&mut app, KeyCode::PageDown);
+        assert!(!draw(&mut app, 72, 18).contains("row 0"));
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::End);
+        assert!(draw(&mut app, 72, 18).contains("Activity  4 of 4"));
+        press(&mut app, KeyCode::Home);
+        assert!(draw(&mut app, 72, 18).contains("Activity  1 of 4"));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.activity_focus.is_none());
+        assert!(draw(&mut app, 72, 18).contains("fourth"));
+        type_text(&mut app, "jkf");
+        assert_eq!(app.input.text(), "draftjkf");
+        press(&mut app, KeyCode::F(6));
+        press(&mut app, KeyCode::F(6));
+        assert!(app.activity_focus.is_none());
     }
 
     #[test]
