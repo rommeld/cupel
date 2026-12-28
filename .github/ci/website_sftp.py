@@ -1,5 +1,6 @@
 """Publish the downloaded site artifact using only the SFTP subsystem."""
 
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import re
@@ -44,10 +45,10 @@ def batch(site, root):
     return "\n".join(commands) + "\n"
 
 
-def publish(site):
+@contextmanager
+def connection():
     port = os.environ.get("WEBSITE_SSH_PORT", "22")
     login, root = destination(os.environ["WEBSITE_TARGET"], port)
-    commands = batch(site, root)
     with tempfile.TemporaryDirectory() as directory:
         key = Path(directory) / "id"
         hosts = Path(directory) / "known_hosts"
@@ -57,13 +58,23 @@ def publish(site):
                 raise ValueError(f"Missing {name}")
             path.touch(mode=0o600)
             path.write_text(value + "\n")
-        subprocess.run([
+        client = [
             "sftp", "-F", "/dev/null", "-b", "-", "-P", port,
             "-i", str(key), "-oBatchMode=yes", "-oIdentitiesOnly=yes", "-oIdentityAgent=none",
             "-oPreferredAuthentications=publickey", "-oStrictHostKeyChecking=yes",
             "-oGlobalKnownHostsFile=/dev/null", f"-oUserKnownHostsFile={hosts}",
             "-oConnectTimeout=20", login,
-        ], cwd=site, input=commands, text=True, check=True)
+        ]
+
+        def run(site, commands):
+            subprocess.run(client, cwd=site, input=commands, text=True, check=True)
+
+        yield run, root
+
+
+def publish(site):
+    with connection() as (run, root):
+        run(site, batch(site, root))
 
 
 if __name__ == "__main__":

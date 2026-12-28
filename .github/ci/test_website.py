@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import unquote, urljoin, urlsplit
 
+import check_website_sftp
 import website_release
 import website_sftp
 
@@ -40,6 +41,39 @@ class Page(HTMLParser):
 
 
 class WebsiteSftpTests(unittest.TestCase):
+    def test_sftp_check_is_isolated_and_cleans_up_on_failure(self):
+        for outcome in ("success", "mismatch", "interrupted", "exists"):
+            with self.subTest(outcome=outcome), patch("website_sftp.connection") as connection:
+                calls = []
+
+                def run(site, commands):
+                    self.assertNotIn("public_html", commands)
+                    calls.append(commands)
+                    if len(calls) == 1 and outcome == "exists":
+                        raise FileExistsError
+                    if len(calls) == 2:
+                        if outcome == "interrupted":
+                            raise ConnectionError
+                        data = (site / "index.html").read_bytes()
+                        (site / "received").write_bytes(data if outcome == "success" else b"old")
+
+                connection.return_value.__enter__.return_value = (run, "/public_html/")
+                if outcome == "success":
+                    check_website_sftp.check()
+                else:
+                    error = {"mismatch": RuntimeError, "interrupted": ConnectionError, "exists": FileExistsError}
+                    with self.assertRaises(error[outcome]):
+                        check_website_sftp.check()
+                self.assertRegex(calls[0], r"^mkdir /cupel-si-check-[0-9a-f]{32}\n$")
+                if outcome == "exists":
+                    self.assertEqual(len(calls), 1)
+                    continue
+                remote = calls[0].split()[1]
+                self.assertIn(f"cd {remote}\n", calls[1])
+                self.assertIn("rename index.html.cupel-upload-", calls[1])
+                self.assertIn(f"rm {remote}/index.html\n", calls[2])
+                self.assertTrue(calls[2].endswith(f"rmdir {remote}\n"))
+
     def test_requires_an_explicit_web_root_and_valid_port(self):
         target = "deploy@example.com:/public_html/"
         self.assertEqual(website_sftp.destination(target, "22"), ("deploy@example.com", "/public_html/"))
