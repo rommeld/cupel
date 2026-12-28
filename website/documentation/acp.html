@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Run Cupel in Zed, OpenHands, or another Agent Client Protocol client. Check the executable path, provider credentials, and project directory.">
+  <meta name="theme-color" content="#fbfaf5">
+  <title>Editors and ACP | Cupel documentation</title>
+  <link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/documentation.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to documentation</a>
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="wordmark" href="../" aria-label="Cupel home">Cupel</a>
+      <a href="https://github.com/rommeld/cupel">GitHub</a>
+    </div>
+  </header>
+  <div class="wrap docs-layout">
+    <nav class="contents" aria-label="Documentation">
+      <p>Documentation</p>
+      <a href="./">Get started</a>
+      <a href="providers.html">Providers and models</a>
+      <a href="sessions.html">Prompts and sessions</a>
+      <a href="tools.html">Built-in tools</a>
+      <a href="plugins.html">Plugins and MCP</a>
+      <a href="configuration.html">Settings and skills</a>
+      <a href="acp.html" aria-current="page">Editors and ACP</a>
+    </nav>
+    <main id="main" tabindex="-1">
+      <h1>Editors and ACP</h1>
+      <p class="intro">Use <code>cupel-acp</code> instead of <code>cupel</code> when an editor or another app starts the agent. The client sends prompts and receives replies and tool activity through the Agent Client Protocol (ACP) version 1.</p>
+
+      <section id="setup">
+        <h2>Find the agent command</h2>
+        <p>The <a href="./#install">release installer</a> includes both commands. If the agent runs on a remote host or in a container, install Cupel there. Run these checks in the same environment:</p>
+        <figure>
+          <figcaption>Shell</figcaption>
+          <pre><code>command -v cupel-acp
+cupel-acp --help</code></pre>
+        </figure>
+        <p>Copy the absolute path from the first line. The help output should list <code>--model</code> and <code>--thinking</code>.</p>
+        <p>Unlike the terminal, <code>cupel-acp</code> uses standalone tools by default. To use the <a href="tools.html#profiles">Monty code tool</a>, pass <code>--freihaendig</code> as an argument. For Zed, set <code>"args": ["--freihaendig"]</code> in the example below.</p>
+        <p>Before you open the client, <a href="providers.html">connect a provider</a> through the regular <code>cupel</code> command. Use the same user account and Cupel home. An editor's own model login does not sign you in to Cupel.</p>
+      </section>
+
+      <section id="zed">
+        <h2>Set up Zed</h2>
+        <p>Add the Cupel entry to <code>agent_servers</code> in Zed's settings. Replace <code>/absolute/path/to/cupel-acp</code> with the path you copied. Zed won't expand <code>~</code> or <code>$HOME</code> in this JSON.</p>
+        <figure>
+          <figcaption>Zed settings</figcaption>
+          <pre><code>{
+	"agent_servers": {
+		"Cupel": {
+			"type": "custom",
+			"command": "/absolute/path/to/cupel-acp",
+			"args": [],
+			"env": {}
+		}
+	}
+}</code></pre>
+        </figure>
+        <p>Open your project and start a conversation with <strong>Cupel</strong>. Ask it to name the project's top-level files. Check that the names match the folder open in Zed.</p>
+      </section>
+
+      <section id="openhands">
+        <h2>Set up the OpenHands SDK</h2>
+        <p>In your SDK application, pass the executable path to <code>ACPAgent</code>. The path must exist where the Agent Server runs.</p>
+        <figure>
+          <figcaption>Python</figcaption>
+          <pre><code>from openhands.sdk.agent import ACPAgent
+
+agent = ACPAgent(acp_command=["/absolute/path/to/cupel-acp"])</code></pre>
+        </figure>
+      </section>
+
+      <section id="troubleshooting">
+        <h2>If Cupel works only in the terminal</h2>
+        <dl>
+          <dt>Command not found</dt><dd>Check the absolute path on the machine that starts the agent. Use <code>cupel-acp</code>, not the interactive <code>cupel</code> command.</dd>
+          <dt>Missing credentials</dt><dd>A graphical app may not inherit shell variables. Make the key available to the agent process or sign in with Cupel in that environment. Keep secrets out of shared settings.</dd>
+          <dt>Missing plugin</dt><dd>Check the project default and <a href="plugins.html#allow-read">configure unattended reads</a>. ACP can't use terminal approval prompts or session overrides.</dd>
+          <dt>Hooks don't run</dt><dd>Review the project's scripts and sensitive settings. If you trust them, confirm project trust in the terminal first.</dd>
+        </dl>
+      </section>
+    </main>
+  </div>
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <a href="../">cupel.si</a>
+      <nav aria-label="Footer links">
+        <a href="https://github.com/rommeld/cupel/releases">Release notes</a>
+        <a href="../impressum.html" lang="de">Impressum</a>
+        <a href="../datenschutz.html" lang="de">Datenschutz</a>
+      </nav>
+    </div>
+  </footer>
+</body>
+</html>

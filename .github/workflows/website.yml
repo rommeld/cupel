@@ -1,0 +1,71 @@
+name: Website
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - website/**
+      - packaging/test_website.py
+      - .github/ci/verify-website.sh
+      - .github/workflows/website.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cupel-si
+  cancel-in-progress: false
+
+jobs:
+  package:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: python3 packaging/test_website.py -v
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: cupel-si-${{ github.sha }}
+          path: website/
+          if-no-files-found: error
+      - if: vars.WEBSITE_DEPLOY_ENABLED != 'true'
+        run: echo 'Site packaged only. Deployment is disabled.' >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    needs: package
+    if: vars.WEBSITE_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    environment: cupel.si
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Reject stale website runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          current=$(gh api "repos/$GITHUB_REPOSITORY/git/trees/main" --jq '.tree[] | select(.path == "website") | .sha')
+          test "$(git rev-parse HEAD:website)" = "$current"
+      - name: Sync the site to the existing web root
+        env:
+          TARGET: ${{ vars.WEBSITE_TARGET }}
+          HOST_KEYS: ${{ secrets.WEBSITE_KNOWN_HOSTS }}
+          DEPLOY_KEY: ${{ secrets.WEBSITE_SSH_KEY }}
+        shell: bash
+        run: |
+          set -eu
+          [[ "$TARGET" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*@[a-zA-Z0-9.-]+:/[a-zA-Z0-9._/-]+/$ ]]
+          test -n "$DEPLOY_KEY" && test -n "$HOST_KEYS" || exit 1
+          umask 077
+          keys=$(mktemp -d)
+          trap 'rm -f "$keys/key" "$keys/known_hosts"; rmdir "$keys"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" > "$keys/key"
+          printf '%s\n' "$HOST_KEYS" > "$keys/known_hosts"
+          unset DEPLOY_KEY HOST_KEYS
+          export RSYNC_RSH="ssh -i $keys/key -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$keys/known_hosts"
+          rsync -rc --delay-updates --perms --chmod=D755,F644 website/ "$TARGET"
+      - name: Verify published pages and assets
+        run: sh .github/ci/verify-website.sh

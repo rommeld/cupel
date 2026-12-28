@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Give Cupel a task, review a patch, undo edits, and resume a saved session. Find terminal shortcuts and plain mode examples.">
+  <meta name="theme-color" content="#fbfaf5">
+  <title>Prompts and sessions | Cupel documentation</title>
+  <link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/documentation.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to documentation</a>
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="wordmark" href="../" aria-label="Cupel home">Cupel</a>
+      <a href="https://github.com/rommeld/cupel">GitHub</a>
+    </div>
+  </header>
+  <div class="wrap docs-layout">
+    <nav class="contents" aria-label="Documentation">
+      <p>Documentation</p>
+      <a href="./">Get started</a>
+      <a href="providers.html">Providers and models</a>
+      <a href="sessions.html" aria-current="page">Prompts and sessions</a>
+      <a href="tools.html">Built-in tools</a>
+      <a href="plugins.html">Plugins and MCP</a>
+      <a href="configuration.html">Settings and skills</a>
+      <a href="acp.html">Editors and ACP</a>
+    </nav>
+    <main id="main" tabindex="-1">
+      <h1>Prompts and sessions</h1>
+      <p class="intro">Start <code>cupel</code> in the directory you want to work in. Tell Cupel what you want to change, what to leave alone, and how to check the result.</p>
+
+      <section id="prompt">
+        <h2>Start with a question</h2>
+        <p>For a bug report, include the failing input and what you expected. If you know the file, type <code>@</code> and part of its path. Press <kbd>Tab</kbd> to accept a completion.</p>
+        <figure>
+          <figcaption>Example prompt</figcaption>
+          <pre><code>Searching for "" returns every item. I expected no results. Find the code that handles an empty query and the nearest test. Explain the cause before making any edits.</code></pre>
+        </figure>
+        <p>Read the explanation. If the proposed behavior matches what you want, follow up in the same conversation:</p>
+        <figure>
+          <figcaption>Follow-up prompt</figcaption>
+          <pre><code>Add a failing test for the empty query. Fix just that case, run the affected tests, and tell me which passed. Leave nonempty queries unchanged.</code></pre>
+        </figure>
+        <p>A request to avoid edits is an instruction to the model, not an access restriction. Save unrelated work before you ask Cupel to change files.</p>
+      </section>
+
+      <section id="steering">
+        <h2>Change a task while Cupel works</h2>
+        <p>Type a clarification such as <code>Also test empty input.</code> Choose when to send it:</p>
+        <dl>
+          <dt><kbd>Ctrl+N</kbd></dt><dd>Steer the next request. Cupel finishes the current reply and its tool calls first. The current reply can still run commands.</dd>
+          <dt><kbd>Ctrl+Enter</kbd> or <kbd>Ctrl+J</kbd></dt><dd>Interrupt the reply to send the message sooner. Tools already running still finish.</dd>
+          <dt><kbd>Enter</kbd></dt><dd>Queue a follow-up until the task ends, even if the reply fails.</dd>
+        </dl>
+        <p>If your terminal sends <kbd>Enter</kbd> for <kbd>Ctrl+Enter</kbd>, use <kbd>Ctrl+J</kbd> to interrupt. You can also <a href="configuration.html#steer-next">change the Steer next shortcut</a>.</p>
+        <p>Press <kbd>Alt+Up</kbd> to edit pending messages without stopping the task. Press <kbd>Esc</kbd> to stop the task and recover pending messages. Cupel restores steering messages in submission order, then queued follow-ups, then your draft.</p>
+        <p>If a configuration error blocks a request, Cupel returns unsent messages to the editor. Fix the error before you send them again.</p>
+      </section>
+
+      <section id="activity">
+        <h2>Inspect tool activity</h2>
+        <p>In 0.63.1, the transcript summarizes searches, reads, edits, and commands. To find out why a command failed without losing your draft:</p>
+        <ol>
+          <li>Press <kbd>F6</kbd> to select the most recent tool call.</li>
+          <li>Press <kbd>f</kbd> to jump to the next failure. The search wraps at the end. Use <kbd>Up</kbd> and <kbd>Down</kbd> to browse all calls.</li>
+          <li>Press <kbd>Enter</kbd> to expand the selection. Check the recorded error for that command or the job ID for a background command. Use <kbd>Page Up</kbd> and <kbd>Page Down</kbd> to scroll through long output.</li>
+          <li>Press <kbd>Esc</kbd> or <kbd>F6</kbd> to return to your draft without stopping the task.</li>
+        </ol>
+      </section>
+
+      <section id="review">
+        <h2>Review or undo a change</h2>
+        <p>To practice in a scratch directory, start Cupel there. Pick a directory without a file named <code>notes.md</code>.</p>
+        <figure>
+          <figcaption>Prompt</figcaption>
+          <pre><code>Use apply_patch to create notes.md with the heading "Test plan" and one checklist item. Don't run shell commands.</code></pre>
+        </figure>
+        <ol>
+          <li>Type <code>/changes</code>. Look for <code>notes.md</code> and the added lines in the diff.</li>
+          <li>To keep the file, leave it in place. To reverse the patch, run <code>/undo</code> before you edit the file yourself.</li>
+          <li>Check the directory. After a successful undo, the new file should be gone.</li>
+        </ol>
+        <p class="note"><code>/undo</code> reverses the most recent turn with patch edits, not necessarily the last prompt. It refuses to overwrite newer edits. It cannot reverse shell commands or plugin actions.</p>
+        <p>In a Git repository, also check <code>git status --short</code> for new files and <code>git diff</code> for unstaged edits. If <code>/changes</code> is empty, check whether a shell command changed the files.</p>
+      </section>
+
+      <section id="resume">
+        <h2>Return to a conversation</h2>
+        <p>Run <code>/sessions</code> to list conversations for this project. For example, <code>/sessions empty query</code> finds opening prompts that contain those words.</p>
+        <p>After you quit Cupel, return to the same directory. To resume a single match, run:</p>
+        <figure>
+          <figcaption>Shell</figcaption>
+          <pre><code>cupel --resume "empty query"</code></pre>
+        </figure>
+        <p>If several prompts match, use a longer phrase. To open the latest conversation, run <code>cupel --resume</code> without a phrase. Don't open the same session in two processes.</p>
+        <dl>
+          <dt><code>/new</code></dt><dd>Start a new conversation without the previous messages.</dd>
+          <dt><code>/clear</code></dt><dd>Clear the display but keep the conversation.</dd>
+          <dt><code>/usage</code></dt><dd>Check token counts and estimated costs by model.</dd>
+          <dt><code>/quit</code></dt><dd>Close Cupel. Saved transcripts live in <code>~/.cupel/sessions/</code>.</dd>
+        </dl>
+      </section>
+
+      <section id="shortcuts">
+        <h2>Terminal shortcuts</h2>
+        <dl>
+          <dt><kbd>Enter</kbd></dt><dd>Send a prompt. While Cupel works, <a href="#steering">queue a follow-up or steer the task</a>.</dd>
+          <dt><kbd>Shift+Enter</kbd></dt><dd>Insert a line break if your terminal supports it.</dd>
+          <dt><kbd>Up</kbd></dt><dd>Recall the previous prompt when the editor is empty.</dd>
+          <dt><kbd>Ctrl+G</kbd></dt><dd>Edit a draft in <code>$VISUAL</code> or <code>$EDITOR</code>. Save and quit to return without sending.</dd>
+          <dt><kbd>Ctrl+T</kbd></dt><dd>Change how much tool output you see.</dd>
+          <dt><kbd>F6</kbd></dt><dd><a href="#activity">Inspect recent activity</a> or return to your draft.</dd>
+          <dt><kbd>Ctrl+F</kbd></dt><dd>Search the transcript. Press <kbd>Enter</kbd> for the next match or <kbd>Esc</kbd> to return.</dd>
+          <dt><kbd>Esc</kbd></dt><dd>Cancel the current turn. Cancellation does not undo completed work.</dd>
+        </dl>
+        <p>Run <code>/help</code> for the commands and prompt templates available in your session.</p>
+      </section>
+
+      <section id="plain">
+        <h2>Send one prompt from the shell</h2>
+        <p>Configure a provider first. Plain mode reads piped input as one prompt. It cannot pause for interactive questions or plugin approvals.</p>
+        <figure>
+          <figcaption>Shell</figcaption>
+          <pre><code>printf 'Summarize the test setup. Do not edit files.\n' | cupel --plain</code></pre>
+        </figure>
+        <p>Cupel also uses plain mode when you redirect input or output. The same file and shell permissions still apply.</p>
+        <p>To save a record of each step, <a href="#harbor">export the run for Harbor</a>.</p>
+      </section>
+
+      <section id="harbor">
+        <h2>Export a headless run for Harbor</h2>
+        <p>On Linux, choose a model ID from <code>cupel --help</code> and <a href="providers.html">configure its credentials</a>. Run this example in your project directory with your model ID:</p>
+        <figure>
+          <figcaption>Shell</figcaption>
+          <pre><code>MODEL_ID=gpt-6.1-sol
+logs=$(mktemp -d)
+printf '%s\n' 'Explain how this project is organized. Do not edit any files.' &gt; "$logs/task.txt"
+cupel --plain --model "$MODEL_ID" --trajectory "$logs/trajectory.json" &lt; "$logs/task.txt"</code></pre>
+        </figure>
+        <p><code>--trajectory</code> requires piped or redirected input. Choose an existing writable directory and a new filename. Cupel checks for collisions when it writes the export, after the task has run.</p>
+        <p>At shutdown, Cupel attempts to write one <a href="https://github.com/harbor-framework/harbor/blob/main/rfcs/0001-trajectory-format.md">ATIF v1.7 JSON document</a> to <code>$logs/trajectory.json</code>, even after a handled session error or <code>SIGTERM</code>. Startup errors can prevent export. With <code>--resume</code>, the export includes only new steps. The export does not change standard output or the JSONL session log.</p>
+        <p class="note">Review the file before you share it. Cupel omits provider authentication fields, private provider metadata, images, and model reasoning. It does not redact secrets copied into prompts, replies, tool arguments, or tool output.</p>
+        <p>If you have Harbor installed, validate the export in the same shell:</p>
+        <figure>
+          <figcaption>Shell</figcaption>
+          <pre><code>python -m harbor.utils.trajectory_validator "$logs/trajectory.json"</code></pre>
+        </figure>
+        <p>To test the export without a provider account, run the <a href="https://github.com/rommeld/cupel/blob/main/CONTRIBUTING.md#test-harbor-exports">Harbor integration test</a>.</p>
+        <p class="next"><a href="tools.html">See which tools Cupel can use</a></p>
+      </section>
+    </main>
+  </div>
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <a href="../">cupel.si</a>
+      <nav aria-label="Footer links">
+        <a href="https://github.com/rommeld/cupel/releases">Release notes</a>
+        <a href="../impressum.html" lang="de">Impressum</a>
+        <a href="../datenschutz.html" lang="de">Datenschutz</a>
+      </nav>
+    </div>
+  </footer>
+</body>
+</html>

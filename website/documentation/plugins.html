@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Connect a hosted or local MCP server to Cupel, test a plugin, choose project defaults, and review or revoke tool approvals.">
+  <meta name="theme-color" content="#fbfaf5">
+  <title>Plugins and MCP | Cupel documentation</title>
+  <link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/documentation.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to documentation</a>
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="wordmark" href="../" aria-label="Cupel home">Cupel</a>
+      <a href="https://github.com/rommeld/cupel">GitHub</a>
+    </div>
+  </header>
+  <div class="wrap docs-layout">
+    <nav class="contents" aria-label="Documentation">
+      <p>Documentation</p>
+      <a href="./">Get started</a>
+      <a href="providers.html">Providers and models</a>
+      <a href="sessions.html">Prompts and sessions</a>
+      <a href="tools.html">Built-in tools</a>
+      <a href="plugins.html" aria-current="page">Plugins and MCP</a>
+      <a href="configuration.html">Settings and skills</a>
+      <a href="acp.html">Editors and ACP</a>
+    </nav>
+    <main id="main" tabindex="-1">
+      <h1>Plugins and MCP</h1>
+      <p class="intro">A plugin gives Cupel tools from another program or service. Cupel connects through the Model Context Protocol (MCP). You don't need a plugin to read files, edit code, or run tests.</p>
+      <p>Start with a <a href="#hosted-mcp-tools">hosted service</a> or a <a href="#local">local program</a>. Already connected? <a href="#manage">Change where a plugin runs</a> or <a href="#approvals">review its permissions</a>.</p>
+
+      <p>Run <code>/mcp</code> to search your servers by name or address. The older <code>/plugin</code> command still works. To check project defaults without connecting, run <code>cupel mcp list</code> in your shell.</p>
+
+      <section id="hosted-mcp-tools">
+        <h2>Connect a hosted service</h2>
+        <p>This example uses Linear. You'll ask Cupel to list issues without creating or changing any.</p>
+        <ol>
+          <li>Start <code>cupel</code> in a trusted project. Run <code>/mcp add</code>.</li>
+          <li>Enter <code>linear</code> as the name. Press <kbd>Tab</kbd> and enter <code>https://mcp.linear.app/mcp</code> as the HTTPS address.</li>
+          <li>Keep OAuth and <strong>Read only</strong>. Use <kbd>Tab</kbd> to reach <strong>Enable for</strong>. Choose <strong>This session</strong> with the arrow keys.</li>
+          <li>Press <kbd>Enter</kbd> to review the settings. Check the address and press <kbd>Enter</kbd> again to confirm.</li>
+          <li>Follow the browser sign-in instructions. Cupel lists the tools it discovers. Check that the server marks the lookup tool as read-only. If it doesn't, <strong>Read only</strong> blocks the call. Verify the tool with the operator before considering a <a href="#approvals">custom preset</a>.</li>
+        </ol>
+        <p>Return to the prompt and ask:</p>
+        <figure>
+          <figcaption>Prompt</figcaption>
+          <pre><code>Use Linear to list up to five open issues assigned to me. Show their titles and links. Don't change anything.</code></pre>
+        </figure>
+        <p>Check the server address, tool name, and arguments before approving a call. Choose <strong>Send this operation once</strong> for a lookup. Press <kbd>Esc</kbd> to cancel. A successful lookup returns issues or reports that no items matched.</p>
+        <details>
+          <summary>Register the server from the shell instead</summary>
+          <figure>
+            <figcaption>Shell</figcaption>
+            <pre><code>cupel mcp add linear https://mcp.linear.app/mcp --read-only
+cupel mcp list</code></pre>
+          </figure>
+          <p>The shell command saves the registration in <code>~/.cupel/config.toml</code> without connecting. In Cupel, run <code>/mcp linear</code>, select the server, and choose <strong>Sign in</strong>. Then choose <strong>Session → On</strong>. For other authentication options, run <code>cupel mcp --help</code> in your shell.</p>
+        </details>
+        <details>
+          <summary>What if the server is already registered?</summary>
+          <p>To change tool access without replacing the connection, run <code>/mcp permissions linear</code>. Saving a new preset reconnects an enabled server and affects all projects.</p>
+          <p class="note">Changing the address or authentication method with <strong>Edit registration</strong> replaces the binding. Existing grants and session overrides no longer apply. The editor can remove <code>allow_read</code>, <code>tls_ca_pem</code>, custom OAuth settings, and <code>bearer_token_env_var</code>. An enabled server can reconnect immediately.</p>
+          <p>Before you edit, disable the server and keep a private backup of <code>~/.cupel/config.toml</code>. For custom TLS or OAuth settings, create a separate registration in that file instead. Verify the new endpoint before you configure its credentials or grant any access. Don't copy secrets or approvals to a different service.</p>
+          <p>Run <code>/hot-reload</code> after manual changes. Open <code>/mcp linear</code> and sign in again or set a new token as required. For environment tokens, restart Cupel with the configured variable. Enable the connection for this session and verify its tools before saving a default.</p>
+        </details>
+      </section>
+
+      <section id="local">
+        <h2>Connect a local program</h2>
+        <p class="note">A local server runs under your account and inherits Cupel's environment. Only enable commands you trust. Presets limit tool requests, not what the program can do at startup. Without a preset, all local tools can run without approval.</p>
+        <p>Start <code>cupel --direct-tools</code> in a trusted project. Run <code>/mcp add-local</code> and enter a name and command with its arguments. Choose a <a href="#approvals">permission preset</a> and where to enable the server. Review the command before you confirm.</p>
+        <p>If you have the <a href="https://github.com/modelcontextprotocol/servers/tree/main/src/filesystem">filesystem MCP server</a> installed, you can register it from the shell instead. Run these commands in the directory you want to share:</p>
+        <figure>
+          <figcaption>Shell</figcaption>
+          <pre><code>cupel mcp add files --read-only -- mcp-server-filesystem "$PWD"
+cupel --direct-tools</code></pre>
+        </figure>
+        <p>The shell expands <code>$PWD</code> when you register the server. Enabling <code>files</code> in another project still shares the original directory. In <code>/mcp files</code>, select <strong>files</strong> and choose <strong>Session → On</strong>. Ask Cupel to check which directory the server exposes:</p>
+        <figure>
+          <figcaption>Prompt</figcaption>
+          <pre><code>Use the files plugin to list its allowed directories. Don't read or modify any files.</code></pre>
+        </figure>
+        <p>Check that the result matches the directory you registered. The server's directory list does not restrict Cupel's <a href="tools.html">built-in tools</a>.</p>
+      </section>
+
+      <section id="manage">
+        <h2>Enable, disable, or remove a plugin</h2>
+        <p>Run <code>/mcp</code>, select a registration, and press <kbd>Enter</kbd>. Choose how long the change should last:</p>
+        <dl>
+          <dt>Session</dt><dd>Choose <strong>On</strong> or <strong>Off</strong> for this conversation. Choose <strong>Inherit</strong> to return to saved defaults.</dd>
+          <dt>Default → This project</dt><dd>Save a choice for the directory shown in the menu. A session choice still takes priority.</dd>
+          <dt>Default → All projects</dt><dd>Set a default wherever you have no project or session override.</dd>
+        </dl>
+        <p>Check the effective selection before you confirm. If a plugin disappears after you resume a session, check whether you chose a session override instead of a default.</p>
+        <p>To disconnect an account, choose <strong>Sign out</strong>. To delete the connection and its defaults across all projects, choose <strong>Remove registration</strong> and confirm.</p>
+      </section>
+
+      <section id="approvals">
+        <h2>Review tool permissions</h2>
+        <p>Run <code>/mcp permissions &lt;id&gt;</code> with the server name, or select a server in <code>/mcp</code> and press <kbd>Ctrl+P</kbd>. Use the left and right arrow keys to choose a preset:</p>
+        <dl>
+          <dt>Read only</dt><dd>Only tools the server declares read-only can request approval. Cupel blocks writes and unclassified tools. Check the tool yourself before trusting the server's description.</dd>
+          <dt>Read &amp; write</dt><dd>All tools can request approval. Confirm each write or unclassified call.</dd>
+          <dt>Custom</dt><dd>Only selected tools can request approval. Press <kbd>Space</kbd> to toggle a tool. New tools start blocked.</dd>
+        </dl>
+        <p>Press <kbd>Enter</kbd> to review the change, then <kbd>Enter</kbd> again to save it. The preset applies to this server in <strong>all projects</strong>, even if you enabled it for only one session.</p>
+        <h3>Approve a hosted call</h3>
+        <p>Use <kbd>Page Down</kbd> to inspect long arguments. <strong>Send this operation once</strong> covers only the arguments shown. For eligible reads, you can also choose:</p>
+        <ul>
+          <li><strong>Allow for this session</strong> lets the tool run with different arguments until the session, connection, or tool catalog changes.</li>
+          <li><strong>Always allow this read tool in this project</strong> saves that permission across terminal sessions.</li>
+        </ul>
+        <p>Older registrations with <code>--all-tools</code> and no preset can offer <strong>Always allow this tool in this project</strong>. This choice can authorize future writes with different arguments.</p>
+        <p>Saved approvals require a private Cupel home outside the project. They aren't available for tokens supplied through environment variables.</p>
+        <p>To revoke an approval, open <code>/mcp</code> and press <kbd>Ctrl+G</kbd>. Select the tool and press <kbd>Delete</kbd>. If the tool also appears in <code>allow_read</code>, remove that entry separately.</p>
+        <p class="note">If the connection drops after you approve a write, check the service before asking again. The service may have completed the action. Cupel cannot undo it.</p>
+      </section>
+
+      <section id="automation">
+        <h2>Use plugins outside the terminal</h2>
+        <p>Plain mode and <a href="acp.html">ACP clients</a> can't show approval prompts. A project default selects a server but grants no access. Terminal approvals don't carry over.</p>
+        <h3 id="allow-read">Allow a hosted read without a prompt</h3>
+        <p>Use a separate registration and an account with read-only access. This example assumes a server that accepts bearer tokens and declares a read-only tool named <code>list_issues</code>. Verify the tool name, arguments, and behavior first. An <code>allow_read</code> grant permits repeated calls with different arguments wherever you enable the registration.</p>
+        <ol>
+          <li>In the project directory, run <code>pwd -P</code>. Replace <code>/srv/my-project</code> below with that exact path. Replace the example URL with your server's HTTPS endpoint.</li>
+          <li>Merge these entries into your private Cupel home configuration. If the project table exists, add <code>tracker-read</code> to its <code>enable</code> list instead of repeating the table. Don't set <code>permissions</code> on this registration. A preset disables <code>allow_read</code>.</li>
+        </ol>
+        <figure>
+          <figcaption>~/.cupel/config.toml</figcaption>
+          <pre><code>[mcp.servers.tracker-read]
+url = "https://tracker.example.org/mcp"
+auth = "bearer"
+bearer_token_env_var = "TRACKER_READ_TOKEN"
+allow_read = ["list_issues"]
+
+[mcp.projects."/srv/my-project"]
+enable = ["tracker-read"]</code></pre>
+        </figure>
+        <ol start="3">
+          <li>Supply <code>TRACKER_READ_TOKEN</code> through your secret manager to the process that launches Cupel or ACP. Don't put the token in the file or a prompt. For OAuth instead, set <code>auth = "oauth"</code>, remove <code>bearer_token_env_var</code>, and sign in through <code>/mcp tracker-read</code> with the same user and Cupel home. A login for a different registration doesn't transfer.</li>
+          <li>Restart the client. In the project directory, run <code>cupel mcp list</code>. Check that <code>tracker-read</code> is on. This checks selection only, not credentials.</li>
+          <li>With a model configured, try a read against a test account. Check the server's activity log for a successful <code>list_issues</code> call. A model reply alone doesn't prove the tool ran.</li>
+        </ol>
+        <figure>
+          <figcaption>Shell</figcaption>
+          <pre><code>printf '%s\n' 'Use tracker-read to list one issue. Report any tool error.' | cupel --plain</code></pre>
+        </figure>
+        <p>If the call fails, check the credentials, exact tool name, read-only annotation, and schema. Scripted reads need the matching Monty worker. To revoke access, remove the grant and restart the client. A read grant never authorizes writes.</p>
+        <p>For unattended writes, Cupel supports a separate broker with an administrator-defined policy.</p>
+        <details>
+          <summary>Choose default plugins for a team</summary>
+          <p>Each person must register the server under the same name. To select only <code>linear</code> by default, add this setting to the project:</p>
+          <figure>
+            <figcaption>.cupel/settings.json</figcaption>
+            <pre><code>{
+	"mcp": ["linear"]
+}</code></pre>
+          </figure>
+          <p>The list replaces the global list for this project. It doesn't register servers or grant permissions. Your personal project default and session choice take priority.</p>
+        </details>
+      </section>
+
+      <section id="mcp-event-notifications">
+        <h2>Subscribe to plugin events</h2>
+        <p>Use poll or push to receive notifications while Cupel is open. To receive signed webhooks while the terminal is closed, run a separate worker. By default, events don't start agent turns or grant tool permissions.</p>
+        <p>Events are off by default. Use a trusted project and a server that supports the <a href="https://github.com/modelcontextprotocol/ext-events/blob/537c03d0815f422ce2b347651185164d53abbd32/specification/beta/events/events.mdx">Events beta</a> with MCP <code>2026-07-28</code>. The tools broker doesn't forward events.</p>
+        <p>Keep your Cupel home outside the project with permissions <code>0700</code>. Cupel stores filters, instructions, recent events, and replay cursors there.</p>
+        <details>
+          <summary>Subscribe with poll or push</summary>
+          <ol>
+            <li>In <code>~/.cupel/config.toml</code>, add <code>events = true</code> under the existing <code>[mcp.servers.&lt;id&gt;]</code> entry. Run <code>/hot-reload</code>.</li>
+            <li>In <code>/mcp</code>, enable the server. For authenticated delivery, use a saved account instead of an environment token.</li>
+            <li>Choose <strong>Browse event types</strong>. Press <kbd>R</kbd> to refresh the list. Select an event and press <kbd>Enter</kbd> to inspect its filter and delivery modes.</li>
+            <li>Press <kbd>N</kbd> for poll or <kbd>P</kbd> for push. Enter a JSON filter that matches the schema, such as <code>{"env":"production"}</code>.</li>
+            <li>For notifications only, press <kbd>Enter</kbd>. To start an automatic turn instead, press <kbd>Tab</kbd>, enter standing instructions such as <code>Summarize the deployment. Do not make changes.</code> and press <kbd>Enter</kbd>.</li>
+            <li>Review the project, server, event, delivery mode, action, and filter. Scroll to the end and press <kbd>Y</kbd> to save or <kbd>Esc</kbd> to cancel.</li>
+          </ol>
+          <p class="note">Automatic turns wait for an idle session and use its tools, permissions, hooks, and confirmations. Choose notifications only if you don't want the model to use existing permissions. Cupel starts at most one event turn per project every 30 seconds.</p>
+          <p>If a local stdio server exits, Cupel restarts it on the next delivery attempt. To resume, use the same registration and account. Cupel requests up to five minutes of replay. If the server omits the cursor or returns <code>null</code>, Cupel clears the saved cursor and can't recover missed events.</p>
+        </details>
+        <details>
+          <summary>Check, pause, or remove a subscription</summary>
+          <p>Open <code>/mcp</code> and press <kbd>Ctrl+E</kbd>, even if the server is offline. Press <kbd>R</kbd> to refresh. Check for errors, replay gaps, and dropped events. Cupel keeps the last 16 events per subscription and allows 16 subscriptions per project.</p>
+          <p>Select a subscription and press <kbd>Enter</kbd>. Check the saved filter before you change it. Scroll to the end and press <kbd>Space</kbd> to pause or resume. To delete the subscription, press <kbd>Delete</kbd> and then <kbd>Y</kbd>.</p>
+        </details>
+        <details>
+          <summary>Receive signed webhooks with the terminal closed</summary>
+          <p>Run one worker per trusted project under a dedicated OS account. Use the same host, account, and <code>CUPEL_HOME</code> for setup and the worker. The worker needs write access to its private Cupel home, not the project. It can summarize events without tools or workspace hooks.</p>
+          <ol>
+            <li>Enable events on an HTTPS server as described above. In <code>/mcp</code>, choose <strong>Sign in</strong> or <strong>Set token</strong>. Save a project or global default. Session overrides and environment bearer tokens don't qualify.</li>
+            <li>Add this table to your home configuration. Use the canonical project path, your public HTTPS origin without a trailing slash, and a built-in model. Set provider credentials in the service environment.
+              <figure>
+                <figcaption>~/.cupel/config.toml</figcaption>
+                <pre><code>[mcp.event_worker]
+project = "/srv/deployments"
+origin = "https://events.example.org"
+model = "provider/model-id"</code></pre>
+              </figure>
+            </li>
+            <li>Configure your HTTPS proxy to forward only JSON <code>POST /events/&lt;id&gt;</code> requests to <code>127.0.0.1:9785</code>. Preserve the exact body and the <code>webhook-id</code>, <code>webhook-timestamp</code>, <code>webhook-signature</code>, and <code>X-MCP-Subscription-Id</code> headers. Disable callback logging and keep the host clock synchronized.</li>
+            <li>Run <code>cupel mcp event-worker 9785</code> from the project directory. Configure your service manager to restart the worker with backoff on failure.</li>
+            <li>In Cupel, run <code>/hot-reload</code> and open <strong>Browse event types</strong> in <code>/mcp</code>. Select the event and press <kbd>Enter</kbd>. Press <kbd>W</kbd> for webhook delivery. Enter the filter and choose notifications or standing instructions as above.</li>
+            <li>Review the HTTPS origin and model before saving. To check the lease, open <code>/mcp</code>, press <kbd>Ctrl+E</kbd>, then <kbd>R</kbd>. Open the subscription. Once the lease is active, you can close the terminal. Treat any worker summary as untrusted output.</li>
+          </ol>
+          <p>To stop intake and execution, stop the worker. Restart it with the same configuration and private state to resume queued work. An interrupted summary can run again. For immediate remote cleanup, delete subscriptions while the worker runs.</p>
+          <p>Webhooks can arrive out of order. Cupel doesn't sort events by timestamp. A late delivery can replace a newer replay cursor. The worker requests up to five minutes of replay when it renews a lease. If order matters or Cupel reports a gap, check the event history on the source server.</p>
+        </details>
+      </section>
+    </main>
+  </div>
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <a href="../">cupel.si</a>
+      <nav aria-label="Footer links">
+        <a href="https://github.com/rommeld/cupel/releases">Release notes</a>
+        <a href="../impressum.html" lang="de">Impressum</a>
+        <a href="../datenschutz.html" lang="de">Datenschutz</a>
+      </nav>
+    </div>
+  </footer>
+</body>
+</html>

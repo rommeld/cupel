@@ -32,7 +32,50 @@ Python 3, `venv`, and `pip`:
 
 Run `cargo run --locked -p cupel-tui`. To use standalone tools without Monty,
 run `cargo run --locked -p cupel-tui -- --direct-tools` instead.
-Before you send a request, [configure a provider or local model](README.md#run-your-first-task).
+Before you send a request, [configure a provider or local model](https://cupel.si/documentation/#providers).
+
+## Update the website
+
+Keep user guides in [website/documentation](website/documentation/). Only
+installation instructions also belong in the README. To preview the site from
+the repository root, run:
+
+```sh
+	python3 -m http.server 8000 --bind 127.0.0.1 --directory website
+```
+
+Open [the documentation](http://127.0.0.1:8000/documentation/) and check the
+examples you changed. Run `python3 packaging/test_website.py -v` with Python
+3.11 or later. The packaging job runs the same checks from a fresh checkout.
+
+### Publish cupel.si
+
+The [Website workflow](.github/workflows/website.yml) packages `website/` from
+`main` as `cupel-si-<commit>` on site changes or manual runs. The archive root
+is the web root. No build step or checkout of `cupel-webpage` is required.
+**Packaging alone does not publish the site.**
+
+Before the first deployment:
+
+1. Back up the current web root and pause the old publishing process. Confirm
+   the host supports rsync over SSH. Use an account restricted to this site.
+2. Create a GitHub environment named `cupel.si`. Restrict it to `main` and
+   require deployment approval. Set the environment variable `WEBSITE_TARGET`
+   to `user@host:/absolute/web/root/`, including the trailing slash.
+3. Store the dedicated private key in the environment secret `WEBSITE_SSH_KEY`.
+   Set `WEBSITE_KNOWN_HOSTS` to the host's independently verified OpenSSH
+   known-hosts entry. Never commit either value.
+4. Set the repository variable `WEBSITE_DEPLOY_ENABLED` to `true`. Run
+   **Website** on `main` and approve the deployment. The workflow compares
+   the public pages and assets with the checkout. You can repeat this check
+   with `sh .github/ci/verify-website.sh` at the deployed revision.
+5. After verification, retire the old publisher. The sync doesn't delete
+   remote files. Review removed pages and redirects separately.
+
+If verification fails, disable `WEBSITE_DEPLOY_ENABLED` and restore the last
+verified artifact or the original backup through the host's administration
+tools. Check the public URLs against that version. Correct or revert the
+change on `main` before re-enabling deployment.
 
 ## Prepare a change
 
