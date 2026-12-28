@@ -2,11 +2,22 @@
 
 Notable user-facing changes by release.
 
-## [Unreleased]
+## [v0.63.1] - 2026-12-28
 
 - Monty scripts can return tuples, including nested and empty tuples, as JSON arrays. Unsupported results now report why they cannot be converted instead of claiming they exceeded a JSON limit.
 - The terminal UI shows theme-aware summaries for reads, searches, edits, commands, and failures without boxing each action. Press `F6` to browse recent activity without losing your draft, or `Esc` to return to it.
 - Terminal action summaries show the recorded failure for the correct command, preserve errors when expanding older jobs, and indicate where to find a background job's ID.
+
+- Fix command diagnostics in terminal action summaries
+- Remove frames from terminal action summaries
+- Serialize Monty tuple results as arrays and distinguish unsupported values from JSON limits
+- Show theme-aware action cards and add optional F6 activity navigation in the TUI
+- Bump jsonschema from 0.65.0 to 0.67.0
+- Bump anyhow from 1.0.104 to 1.0.105
+- Bump aws-smithy-runtime-api from 1.23.0 to 1.23.1
+- Bump tracing from 0.1.44 to 0.1.45
+- Bump serde from 1.0.229 to 1.0.230
+- Bump taiki-e/install-action from 2.91.3 to 2.91.8
 
 ## [v0.63.0] - 2026-12-27
 
