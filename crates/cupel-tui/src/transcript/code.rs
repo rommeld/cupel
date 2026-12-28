@@ -453,19 +453,7 @@ mod tests {
             lines.iter().all(|l| l.width() <= width),
             "{width}: {lines:?}"
         );
-        // Check the physical frame before comparing its content without padding.
-        lines
-            .iter()
-            .map(|line| {
-                let raw = line.to_string();
-                if let Some(text) = raw.strip_prefix("╭─ ").or_else(|| raw.strip_prefix("╰─ "))
-                {
-                    assert_eq!(line.width(), width);
-                    return text.trim_end_matches(['╮', '╯', '─', ' ']).to_owned();
-                }
-                raw.strip_suffix('│').unwrap_or(&raw).trim_end().to_owned()
-            })
-            .collect()
+        lines.iter().map(ToString::to_string).collect()
     }
 
     #[test]
@@ -482,7 +470,7 @@ mod tests {
         let mut single = with_details(json!({"codeOperations":[read],"reads":[a]}), text.clone());
         assert_eq!(
             rendered(&single, 72),
-            ["✓ ▤ Read  src/main.rs:10-31 · 1.5s", "click to expand"]
+            ["✓ ▤ Read  src/main.rs:10-31 · 1.5s", "│ click to expand"]
         );
         if let Cell::Tool { display, .. } = &mut single {
             *display = ToolDisplay::Full;
@@ -500,7 +488,7 @@ mod tests {
                 "✓ ⌕ Inspect  1 search · 2 reads · 1.5s",
                 "│ src/main.rs:10-31",
                 "│ src/lib.rs:1-14",
-                "click to expand"
+                "│ click to expand"
             ]
         );
     }
@@ -518,7 +506,7 @@ mod tests {
             [
                 "✓ ⌕ Search  1 match returned · 1.5s",
                 "│ src/lib.rs:8",
-                "click to expand"
+                "│ click to expand"
             ]
         );
         assert!(rendered(&cell(ops.clone(), "[]".into()), 72)[0].contains("no results returned"));
@@ -536,7 +524,7 @@ mod tests {
         );
         assert_eq!(
             rendered(&edit, 72),
-            ["✓ ✎ Edited  src/main.rs · 1.5s", "click to expand"]
+            ["✓ ✎ Edited  src/main.rs · 1.5s", "│ click to expand"]
         );
         let bash = json!({"tool":"bash","description":"$ cargo test","status":"failed","exitCode":101,"outcome":"error: unresolved import `old`"});
         let failure = cell(
@@ -548,7 +536,7 @@ mod tests {
             [
                 "× ›_ Run  cargo test · exit 101 · 1.5s",
                 "│ error: unresolved import `old`",
-                "click to expand"
+                "│ click to expand"
             ]
         );
         let error = with_details(
@@ -583,12 +571,12 @@ mod tests {
             json!([{"tool":"bash","description":command,"exitCode":0}]),
             raw.clone(),
         );
-        for width in [1, 4, 17, 40, 100] {
+        for width in [1, 4, 17, 34, 40, 100] {
             let lines = rendered(&call, width);
             assert_eq!(lines.len(), 4);
-            if width >= 40 {
+            if width >= 34 {
                 assert!(lines[0].starts_with("✓ ›_ Run  git status"));
-                let suffix = if width == 40 {
+                let suffix = if width == 34 {
                     "… · exit 0"
                 } else {
                     "… · exit 0 · 1.5s"
@@ -596,7 +584,7 @@ mod tests {
                 assert!(lines[0].ends_with(suffix), "{}", lines[0]);
                 assert_eq!(
                     &lines[1..],
-                    ["│  M a.rs", "│  M b.rs", "2 more lines · click to expand"]
+                    ["│  M a.rs", "│  M b.rs", "│ 2 more lines · click to expand"]
                 );
             }
         }
@@ -613,11 +601,10 @@ mod tests {
     }
 
     #[test]
-    fn card_styles_follow_the_theme_in_all_display_modes() {
+    fn action_summaries_follow_the_theme_without_frames_in_all_display_modes() {
         let mut call = cell(json!([{"tool":"grep","status":"completed"}]), "[]".into());
         let mut theme = CUPEL.clone();
         theme.prompt = Style::default().fg(ratatui::style::Color::Indexed(107));
-        theme.pane_border = Style::default().fg(ratatui::style::Color::Indexed(109));
         for mode in [
             ToolDisplay::Preview,
             ToolDisplay::Collapsed,
@@ -628,18 +615,17 @@ mod tests {
             }
             let lines = tool_lines(&call, 60, &theme);
             let header = &lines[0];
-            assert!(!header.to_string().contains("code"));
+            assert_eq!(header.to_string(), "✓ ⌕ Search  no results returned · 1.5s");
             assert!(
                 header
                     .spans
                     .iter()
                     .any(|span| span.content == "⌕ Search" && span.style == theme.prompt)
             );
-            if mode != ToolDisplay::Collapsed {
-                assert_eq!(header.spans[0].style, theme.pane_border);
-                assert!(header.to_string().starts_with("╭─"));
-                assert!(lines.last().unwrap().to_string().ends_with('╯'));
-            }
+            assert!(lines.iter().all(|line| {
+                let text = line.to_string();
+                !text.contains(['╭', '╮', '╰', '╯']) && !text.ends_with('│')
+            }));
         }
     }
 
