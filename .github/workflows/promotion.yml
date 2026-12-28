@@ -69,6 +69,7 @@ jobs:
           pattern: cupel-*
           path: dist
       - name: Publish the verified archives
+        id: publication
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -88,7 +89,29 @@ jobs:
           elif [[ "$draft" == true ]]; then
             gh release upload "$TAG" cupel-*.tar.gz sha256sums.txt --clobber
             gh release edit "$TAG" --notes-file ../release-notes.md --draft=false
+          else
+            exit 0
           fi
+          echo 'published=true' >> "$GITHUB_OUTPUT"
+
+      # Releases created with GITHUB_TOKEN don't trigger release: published workflows.
+      - name: Notify the independent website workflow
+        id: website
+        if: steps.publication.outputs.published == 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          REF: ${{ inputs.ref }}
+        run: |
+          jq -n --arg tag "$TAG" --arg sha "$REF" \
+            '{event_type: "cupel-published", client_payload: {tag: $tag, sha: $sha}}' |
+            gh api --method POST "repos/$GITHUB_REPOSITORY/dispatches" --input -
+      - name: Report a missed website release
+        if: steps.website.outcome == 'failure'
+        run: |
+          echo '::warning::Cupel was published but the website notification failed.'
+          echo 'Check the Website release workflow. The site may still show the previous release.' >> "$GITHUB_STEP_SUMMARY"
 
   sync_metadata:
     name: Open or update the metadata PR

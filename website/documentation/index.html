@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Install Cupel on macOS or Linux, connect a model, and ask your first question about a codebase.">
+  <meta name="theme-color" content="#fbfaf5">
+  <title>Get started with Cupel | Cupel documentation</title>
+  <link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/documentation.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to documentation</a>
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="wordmark" href="../" aria-label="Cupel home">Cupel</a>
+      <a href="https://github.com/rommeld/cupel">GitHub</a>
+    </div>
+  </header>
+  <div class="wrap docs-layout">
+    <nav class="contents" aria-label="Documentation">
+      <p>Documentation</p>
+      <a href="./" aria-current="page">Get started</a>
+      <a href="providers.html">Providers and models</a>
+      <a href="sessions.html">Prompts and sessions</a>
+      <a href="tools.html">Built-in tools</a>
+      <a href="plugins.html">Plugins and MCP</a>
+      <a href="configuration.html">Settings and skills</a>
+      <a href="acp.html">Editors and ACP</a>
+    </nav>
+
+    <main id="main" tabindex="-1">
+      <h1>Get started with Cupel</h1>
+      <p>Official documentation for Cupel <span id="cupel-version">0.63.1</span>. The installer downloads the latest published release.</p>
+      <p class="intro">Cupel is a coding agent for your terminal. In your first session, you'll ask it to find where a project starts and show you how to run its tests.</p>
+      <p>Run shell commands in your terminal. Type commands that start with <code>/</code> inside Cupel.</p>
+
+      <section id="install">
+        <h2>1. Install Cupel</h2>
+        <p>On macOS or Linux, you can install the latest release without Rust. The command below downloads the <a href="https://github.com/rommeld/cupel/blob/main/install.sh">installer from main</a> and runs it with your permissions. It trusts GitHub and the current branch contents. The installer checks the release archive's checksum, not its own contents. To choose a fixed revision, <a href="#build-from-source">build from source</a>.</p>
+        <figure>
+          <figcaption>Shell</figcaption>
+          <pre><code>(
+  installer=$(mktemp "${TMPDIR:-/tmp}/cupel.XXXXXXXX") || exit 1
+  trap 'rm -f "$installer"' EXIT
+  curl -fsSL --proto '=https' -o "$installer" https://raw.githubusercontent.com/rommeld/cupel/main/install.sh &amp;&amp;
+    test -s "$installer" &amp;&amp; sh "$installer"
+)</code></pre>
+        </figure>
+        <p>From a Cupel checkout, you can run <code>sh install.sh</code> instead. The installer includes <code>cupel</code>, <code>cupel-acp</code>, and the Monty worker for the <a href="tools.html#profiles">default tool profile</a>.</p>
+        <p>Add the default install directory to your shell's search path. Check that Cupel starts:</p>
+        <figure>
+          <figcaption>Shell</figcaption>
+          <pre><code>export PATH="${CUPEL_INSTALL_DIR:-${CUPEL_HOME:-$HOME/.cupel}/bin}:$PATH"
+cupel --help</code></pre>
+        </figure>
+        <p>You should see command options and model IDs. This checks the CLI, not the Monty worker. The <a href="#sessions">first project prompt</a> exercises the default tool profile. Add the <code>export</code> line to your shell startup file, such as <code>~/.zshrc</code>, for future terminals.</p>
+        <details>
+          <summary>What if my shell says <code>command not found</code>?</summary>
+          <p>Try <code>~/.cupel/bin/cupel --help</code>. If that works, check your <code>PATH</code>. If you set <code>CUPEL_INSTALL_DIR</code>, use that directory instead. Otherwise, a custom <code>CUPEL_HOME</code> puts the commands in <code>$CUPEL_HOME/bin</code>.</p>
+          <p>The installer supports Apple silicon and Intel Macs, plus Linux on x86_64 and ARM64. It needs <code>curl</code> and either <code>sha256sum</code> or <code>shasum</code>. Linux also needs <code>flock</code>.</p>
+        </details>
+        <p>To update a release installation, run <code>/update</code> in Cupel to update and restart. You can also rerun the installer.</p>
+        <details id="build-from-source">
+          <summary>Build from source</summary>
+          <p>Install Rust with rustup and Python 3.11 or later with <code>pip</code>. The checkout pins the Rust toolchain in <code>rust-toolchain.toml</code>. On macOS, install the Xcode Command Line Tools for <code>lipo</code>.</p>
+          <figure>
+            <figcaption>Shell</figcaption>
+            <pre><code>git clone https://github.com/rommeld/cupel.git &amp;&amp;
+  cd cupel &amp;&amp;
+  sh install.sh --from-source</code></pre>
+          </figure>
+          <p>To pin the build, use a trusted full commit ID instead of the default branch. For example, to build <a href="https://github.com/rommeld/cupel/releases/tag/v0.63.0">v0.63.0</a> in a new directory:</p>
+          <figure>
+            <figcaption>Shell</figcaption>
+            <pre><code>git clone --no-checkout https://github.com/rommeld/cupel.git cupel-0.63.0 &amp;&amp;
+  cd cupel-0.63.0 &amp;&amp;
+  git checkout --detach 428164c5e394209ba6245537e580e0745502655a &amp;&amp;
+  sh install.sh --from-source</code></pre>
+          </figure>
+          <p>Don't run <code>/update</code> if you want to keep the pinned build.</p>
+          <p>The source installer uses the same directory as the release installer. Follow the <code>PATH</code> steps above. Running <code>cargo install</code> alone omits the required Monty worker.</p>
+        </details>
+      </section>
+
+      <section id="providers">
+        <h2>2. Connect a model</h2>
+        <p>Open a terminal in a project you know. Choose one way to connect. You don't need any plugins.</p>
+        <p class="note">Cupel can edit files and run shell commands with your permissions. A hosted model can receive code and tool output. Choose a project you're allowed to share with that provider.</p>
+        <p>On first launch, Cupel may ask whether you trust this project. Check its hooks and model settings before you agree. Trust checks don't limit shell access.</p>
+        <h3>ChatGPT subscription</h3>
+        <ol>
+          <li>Run <code>cupel</code> in your shell. On first launch, you may see a warning about missing credentials.</li>
+          <li>Type <code>/login openai-codex</code> in Cupel and complete the sign-in.</li>
+          <li>Run <code>/provider openai-codex</code>. Cupel shows the selected provider and model.</li>
+        </ol>
+        <h3>API key</h3>
+        <p>If your shell already exports <code>OPENAI_API_KEY</code>, start <code>cupel</code> there. Type <code>/provider openai</code> in Cupel. For a new key or another service, follow <a href="providers.html#api-key">the API key setup steps</a>.</p>
+        <h3>Local model</h3>
+        <p>With Ollama running, start <code>cupel</code> in your project. Run <code>/model</code> to find a downloaded model. Select it with <code>/model &lt;id&gt;</code>, for example <code>/model qwen3:8b</code>. If your model is missing, <a href="providers.html#ollama">check the Ollama setup</a>.</p>
+      </section>
+
+      <section id="sessions">
+        <h2>3. Ask about your project</h2>
+        <p>Type this prompt in Cupel and press <kbd>Enter</kbd>:</p>
+        <figure>
+          <figcaption>Prompt</figcaption>
+          <pre><code>Find the entry point and the command for running tests. Cite the files you used. Don't edit files or run the tests.</code></pre>
+        </figure>
+        <p>Look for the files Cupel searched or read. Compare the suggested test command with the project's configuration. If Cupel can't find a test command, ask which files it checked.</p>
+        <p>Press <kbd>Ctrl+T</kbd> to inspect tool output. Press <kbd>Esc</kbd> to cancel work. Run <code>/help</code> for commands and shortcuts or <code>/quit</code> to exit.</p>
+      </section>
+
+      <section id="next">
+        <h2>What would you like to do next?</h2>
+        <ul>
+          <li><a href="sessions.html#review">Make a small change and review the diff</a> before you keep it.</li>
+          <li><a href="sessions.html#steering">Change a task while Cupel works</a> or queue a follow-up.</li>
+          <li><a href="sessions.html#harbor">Export a headless run for Harbor</a> to inspect the steps in a task.</li>
+          <li><a href="tools.html">Check what each tool can do</a> and which edits you can undo.</li>
+          <li id="mcp"><a href="plugins.html">Connect a plugin</a> to use a local program or a hosted service.</li>
+          <li id="hosted-mcp-tools"><a href="plugins.html#approvals">Review plugin permissions</a> before you allow repeated calls.</li>
+          <li id="mcp-event-notifications"><a href="plugins.html#mcp-event-notifications">Subscribe to plugin events</a> to receive notifications or start automatic turns.</li>
+          <li id="configuration"><a href="configuration.html">Save project instructions</a> so you don't have to repeat them.</li>
+          <li id="acp"><a href="acp.html">Use Cupel in Zed or OpenHands</a> instead of the terminal.</li>
+        </ul>
+      </section>
+    </main>
+  </div>
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <a href="../">cupel.si</a>
+      <nav aria-label="Footer links">
+        <a href="https://github.com/rommeld/cupel/releases">Release notes</a>
+        <a href="../impressum.html" lang="de">Impressum</a>
+        <a href="../datenschutz.html" lang="de">Datenschutz</a>
+      </nav>
+    </div>
+  </footer>
+</body>
+</html>

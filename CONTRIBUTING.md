@@ -32,7 +32,22 @@ Python 3, `venv`, and `pip`:
 
 Run `cargo run --locked -p cupel-tui`. To use standalone tools without Monty,
 run `cargo run --locked -p cupel-tui -- --direct-tools` instead.
-Before you send a request, [configure a provider or local model](README.md#run-your-first-task).
+Before you send a request, [configure a provider or local model](https://cupel.si/documentation/#providers).
+
+## Update the website
+
+Keep user guides in [website/documentation](website/documentation/). Only
+installation instructions also belong in the README. To preview the site from
+the repository root, run:
+
+```sh
+	python3 -m http.server 8000 --bind 127.0.0.1 --directory website
+```
+
+Open [the documentation](http://127.0.0.1:8000/documentation/) and check the
+examples you changed. Run `python3 .github/ci/test_website.py -v` with Python
+3.11 or later. Pull requests run the same checks. Website changes ship
+with the next stable Cupel release.
 
 ## Prepare a change
 

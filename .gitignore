@@ -53,6 +53,7 @@
 
 !/.github/
 !/.github/**
+/.github/ci/__pycache__/
 
 !/packaging/
 !/packaging/**.py
@@ -62,6 +63,15 @@
 
 !/themes
 !/themes/**.json
+
+!/website/
+!/website/*.html
+!/website/favicon.ico
+!/website/assets/
+!/website/assets/*.css
+!/website/assets/*.svg
+!/website/documentation/
+!/website/documentation/*.html
 
 !/.cupel/skills/
 !/.cupel/skills/**

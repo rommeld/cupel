@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Set a default model, write project instructions, and reuse tasks with Cupel prompt templates, skills, and hooks.">
+  <meta name="theme-color" content="#fbfaf5">
+  <title>Settings and skills | Cupel documentation</title>
+  <link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/documentation.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to documentation</a>
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="wordmark" href="../" aria-label="Cupel home">Cupel</a>
+      <a href="https://github.com/rommeld/cupel">GitHub</a>
+    </div>
+  </header>
+  <div class="wrap docs-layout">
+    <nav class="contents" aria-label="Documentation">
+      <p>Documentation</p>
+      <a href="./">Get started</a>
+      <a href="providers.html">Providers and models</a>
+      <a href="sessions.html">Prompts and sessions</a>
+      <a href="tools.html">Built-in tools</a>
+      <a href="plugins.html">Plugins and MCP</a>
+      <a href="configuration.html" aria-current="page">Settings and skills</a>
+      <a href="acp.html">Editors and ACP</a>
+    </nav>
+    <main id="main" tabindex="-1">
+      <h1>Settings and skills</h1>
+      <p class="intro">Use settings to choose how Cupel starts. Use instructions to tell it how you work. If the same task comes up often, save a prompt or a skill.</p>
+      <p>Keep personal files in <code>~/.cupel/</code> and shared files in the project's <code>.cupel/</code> directory. If you set <code>CUPEL_HOME</code>, use that directory instead of <code>~/.cupel/</code>.</p>
+
+      <section id="instructions">
+        <h2>Give Cupel project instructions</h2>
+        <p>Create <code>AGENTS.md</code> or <code>CLAUDE.md</code> in the directory where you start Cupel. Include the commands and constraints a new teammate would need. For example, in a Python project:</p>
+        <figure>
+          <figcaption>AGENTS.md</figcaption>
+          <pre><code>Run tests with python -m pytest.
+Keep database migrations in migrations/.
+Ask before adding a runtime dependency.</code></pre>
+        </figure>
+        <p>For instructions that apply to all your projects, use <code>~/.cupel/AGENTS.md</code>. Start a new session or run <code>/hot-reload</code> to pick up changes.</p>
+        <p class="note">Review project hooks and model settings before you trust a project. Instructions guide the model. They don't restrict file or shell access.</p>
+      </section>
+
+      <section id="presets">
+        <h2>Choose a default model</h2>
+        <p>Run <code>/model</code> to find an ID you can use. Put the provider, ID, and thinking level in the <code>default</code> preset. This example uses a ChatGPT subscription:</p>
+        <figure>
+          <figcaption>~/.cupel/settings.json</figcaption>
+          <pre><code>{
+	"model": {
+		"default": {
+			"provider": "openai-codex",
+			"model": "codex/gpt-6.1-sol",
+			"thinkingLevel": "high"
+		}
+	}
+}</code></pre>
+        </figure>
+        <p>If the file already contains settings, merge the example into the existing object. Restart Cupel to use the default. Run <code>/preset</code> to list presets or <code>/preset &lt;name&gt;</code> to switch.</p>
+        <p>Project presets and tool repeat limits in <code>.cupel/settings.json</code> override home settings. Cupel ignores provider keys, theme choices, and update preferences in project settings.</p>
+        <details>
+          <summary>Limit repeated calls or skip update checks</summary>
+          <p>To limit repeated tool calls, add <code>"loopKiller": {"maxRepeats": 3}</code> to home or project settings. To skip the startup update check, add <code>"checkForUpdates": false</code> to home settings.</p>
+        </details>
+      </section>
+
+      <section id="steer-next">
+        <h2>Change the Steer next shortcut</h2>
+        <p>To <a href="sessions.html#steering">steer the next request</a> with <kbd>Ctrl+P</kbd> instead of <kbd>Ctrl+N</kbd>, add <code>"steerNextKey": "Ctrl+P"</code> to the top level of <code>~/.cupel/settings.json</code>. Restart Cupel.</p>
+        <p>Choose <kbd>Ctrl+N</kbd>, <kbd>Ctrl+B</kbd>, <kbd>Ctrl+K</kbd>, <kbd>Ctrl+P</kbd>, or <kbd>Ctrl+X</kbd>. These shortcuts work even if your terminal can't distinguish <kbd>Ctrl+Enter</kbd> from <kbd>Enter</kbd>.</p>
+      </section>
+
+      <section id="templates">
+        <h2>Turn a prompt into a command</h2>
+        <p>Use a template when you want to run the same prompt with a different argument. Save this text in your project:</p>
+        <figure>
+          <figcaption>.cupel/prompts/explain-file.md</figcaption>
+          <pre><code>Read $1. Explain what calls it and which tests cover it. Don't edit files.</code></pre>
+        </figure>
+        <p>Run <code>/hot-reload</code> and check <code>/help</code> for <code>/explain-file</code>. Try <code>/explain-file src/main.rs</code> with a path from your project. Cupel replaces <code>$1</code> with the first argument. Use <code>$@</code> for all arguments.</p>
+      </section>
+
+      <section id="skills">
+        <h2>Teach Cupel a repeatable task</h2>
+        <p>Use a skill when you want Cupel to recognize when a procedure applies. Cupel sees the description at startup and reads the instructions when it uses the skill.</p>
+        <figure>
+          <figcaption>.cupel/skills/test-review/SKILL.md</figcaption>
+          <pre><code>---
+name: test-review
+description: Use when reviewing tests for a bug fix.
+---
+Identify the input that triggered the bug.
+Check whether a test covers that input.
+Explain what the test would catch before suggesting changes.</code></pre>
+        </figure>
+        <p>Run <code>/hot-reload</code>. Ask Cupel to use <code>test-review</code> on a recent fix. A project skill takes priority over a skill with the same name in <code>~/.cupel/skills/</code>.</p>
+      </section>
+
+      <section id="hooks">
+        <h2>Run a script on a session event</h2>
+        <p>A hook runs an executable, not a prompt. Put it in <code>~/.cupel/hooks/&lt;event&gt;/</code> or a trusted project's <code>.cupel/hooks/&lt;event&gt;/</code>.</p>
+        <p>Replace <code>&lt;event&gt;</code> with <code>session-start</code>, <code>user-prompt-submit</code>, <code>stop</code>, or <code>session-end</code>. Cupel clears the inherited environment and sends JSON on standard input. Hooks can observe an event but cannot block it.</p>
+      </section>
+
+      <section id="themes">
+        <h2>Change the terminal theme</h2>
+        <p>Copy an <a href="https://github.com/rommeld/cupel/tree/main/themes">example palette</a> to <code>~/.cupel/themes/</code>. Run <code>/hot-reload</code>, then <code>/themes</code>. The filename without <code>.json</code> is the theme ID.</p>
+        <p>For example, select <code>arcade-light.json</code> with <code>/themes arcade-light</code>. Use <code>/themes cupel</code> to return to your terminal colors.</p>
+        <p>The Ayu palettes use Zed's Ayu colors. The Nightfox palettes use colors from <a href="https://github.com/cange/nightfox.zed"><code>cange/nightfox.zed</code></a>.</p>
+      </section>
+    </main>
+  </div>
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <a href="../">cupel.si</a>
+      <nav aria-label="Footer links">
+        <a href="https://github.com/rommeld/cupel/releases">Release notes</a>
+        <a href="../impressum.html" lang="de">Impressum</a>
+        <a href="../datenschutz.html" lang="de">Datenschutz</a>
+      </nav>
+    </div>
+  </footer>
+</body>
+</html>

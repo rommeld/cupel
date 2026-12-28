@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Sign in with ChatGPT, add an API key, or use a local model. Choose a provider and check which credentials Cupel uses.">
+  <meta name="theme-color" content="#fbfaf5">
+  <title>Providers and models | Cupel documentation</title>
+  <link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/documentation.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to documentation</a>
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="wordmark" href="../" aria-label="Cupel home">Cupel</a>
+      <a href="https://github.com/rommeld/cupel">GitHub</a>
+    </div>
+  </header>
+  <div class="wrap docs-layout">
+    <nav class="contents" aria-label="Documentation">
+      <p>Documentation</p>
+      <a href="./">Get started</a>
+      <a href="providers.html" aria-current="page">Providers and models</a>
+      <a href="sessions.html">Prompts and sessions</a>
+      <a href="tools.html">Built-in tools</a>
+      <a href="plugins.html">Plugins and MCP</a>
+      <a href="configuration.html">Settings and skills</a>
+      <a href="acp.html">Editors and ACP</a>
+    </nav>
+    <main id="main" tabindex="-1">
+      <h1>Providers and models</h1>
+      <p class="intro">A provider runs the model that answers your prompts. You can connect several providers and switch between them in the same session.</p>
+      <p>Choose how to connect: <a href="#chatgpt">a ChatGPT subscription</a>, <a href="#api-key">an API key</a>, or <a href="#ollama">a local model</a>. Already connected? <a href="#switch">Switch models</a>.</p>
+
+      <section id="chatgpt">
+        <h2>Sign in with ChatGPT</h2>
+        <ol>
+          <li>Start <code>cupel</code> in your project directory.</li>
+          <li>Enter <code>/login openai-codex</code>. Follow the browser instructions. If the browser can't return to Cupel, use <code>/login openai-codex device</code> instead.</li>
+          <li>After sign-in, enter <code>/provider openai-codex</code> to use the subscription.</li>
+        </ol>
+        <p>Run <code>/provider</code> to check for a stored ChatGPT login. To remove the login, run <code>/logout openai-codex</code>.</p>
+        <p class="note">Use <code>openai-codex</code> for a subscription. The <code>openai</code> provider requires a separate API key.</p>
+      </section>
+
+      <section id="api-key">
+        <h2>Add an API key</h2>
+        <p>Keep keys out of project files and chat prompts. Choose one of these methods.</p>
+        <h3>Use a key from your shell</h3>
+        <p>Export the variable for your provider with a secret manager or your shell. For example, in Bash or Zsh, run this command first. Paste your OpenAI key at the blank prompt and press <kbd>Enter</kbd>. The shell hides the key as you type.</p>
+        <figure>
+          <figcaption>Bash or Zsh</figcaption>
+          <pre><code>read -rs OPENAI_API_KEY</code></pre>
+        </figure>
+        <p>In the same terminal, export the variable and start Cupel:</p>
+        <figure>
+          <figcaption>Shell</figcaption>
+          <pre><code>export OPENAI_API_KEY
+cupel</code></pre>
+        </figure>
+        <p>Type <code>/provider openai</code> inside Cupel. Check the provider name and default model in the reply. For another service, use its variable and command instead:</p>
+        <table>
+          <thead><tr><th scope="col">Command in Cupel</th><th scope="col">Credentials</th></tr></thead>
+          <tbody>
+            <tr><th scope="row"><code>/provider anthropic</code></th><td><code>ANTHROPIC_API_KEY</code> or <code>ANTHROPIC_AUTH_TOKEN</code></td></tr>
+            <tr><th scope="row"><code>/provider openai</code></th><td><code>OPENAI_API_KEY</code></td></tr>
+            <tr><th scope="row"><code>/provider amazon-bedrock</code></th><td>AWS credential chain or <code>AWS_BEARER_TOKEN_BEDROCK</code></td></tr>
+            <tr><th scope="row"><code>/provider fireworks</code></th><td><code>FIREWORKS_API_KEY</code></td></tr>
+            <tr><th scope="row"><code>/provider openrouter</code></th><td><code>OPENROUTER_API_KEY</code></td></tr>
+            <tr><th scope="row"><code>/provider google</code></th><td><code>GOOGLE_API_KEY</code> takes priority over <code>GEMINI_API_KEY</code>.</td></tr>
+            <tr><th scope="row"><code>/provider xai</code></th><td><code>XAI_API_KEY</code></td></tr>
+          </tbody>
+        </table>
+        <h3>Save a key in Cupel</h3>
+        <p>For providers that accept API keys, use <code>/provider &lt;name&gt; &lt;api-key&gt;</code> inside Cupel. Replace both placeholders. Cupel switches providers and saves the key in <code>~/.cupel/settings.json</code>. Check the confirmation before you close the session.</p>
+        <p>If Cupel uses the wrong key, run <code>/provider</code> to see its source. Cupel checks the key entered in this session first, then the environment, then saved settings.</p>
+      </section>
+
+      <section id="ollama">
+        <h2>Use a local model</h2>
+        <p>With Ollama installed, run <code>ollama serve</code> if the service isn't running. In another terminal, check your downloaded models:</p>
+        <figure>
+          <figcaption>Shell</figcaption>
+          <pre><code>ollama list</code></pre>
+        </figure>
+        <p>If the list is empty, download a model that supports tools, for example with <code>ollama pull qwen3:8b</code>. Start Cupel and type <code>/model</code>. If you see <code>qwen3:8b</code>, select it with <code>/model qwen3:8b</code>.</p>
+        <p>If the model is missing, check <code>OLLAMA_HOST</code> in the shell that starts Cupel. The default is <code>http://localhost:11434</code>. Restart Cupel after starting Ollama.</p>
+        <details id="custom-model">
+          <summary>Set a context limit or add an OpenAI-compatible endpoint</summary>
+          <p>For models it discovers through Ollama, Cupel assumes a context window of 4,096 tokens. To override that limit, add a model to <code>~/.cupel/models.json</code>.</p>
+          <p>The file contains a JSON array. If it already exists, add the object inside the array. Use the ID, URL, and token limits that your server supports.</p>
+          <figure>
+            <figcaption>~/.cupel/models.json</figcaption>
+            <pre><code>[
+	{
+		"id": "qwen3:8b",
+		"name": "Qwen 3 8B (Ollama)",
+		"api": "openai-completions",
+		"provider": "ollama",
+		"baseUrl": "http://localhost:11434/v1",
+		"reasoning": false,
+		"input": ["text"],
+		"cost": { "input": 0, "output": 0, "cachedRead": 0, "cachedWrite": 0 },
+		"contextWindow": 32768,
+		"maxTokens": 8192,
+		"compat": {
+			"requiresApiKey": false,
+			"supportsStore": false,
+			"supportsDeveloperRole": false,
+			"supportsStrictMode": false,
+			"maxTokensField": "max_tokens"
+		}
+	}
+]</code></pre>
+          </figure>
+          <p>For <code>llama-server</code>, use its own address, such as <code>http://localhost:8080/v1</code>. Use <code>"requiresApiKey": false</code> only for servers that need no key. Cupel requires HTTPS outside localhost and loopback addresses.</p>
+          <p>Run <code>/hot-reload</code>, then <code>/model</code> to check the new entry.</p>
+        </details>
+      </section>
+
+      <section id="switch">
+        <h2>Switch models</h2>
+        <p>Run <code>/model</code> to list model IDs. Type <code>/model</code> followed by an ID your account can access. For example, with a ChatGPT subscription that includes Astra:</p>
+        <figure>
+          <figcaption>In Cupel</figcaption>
+          <pre><code>/model codex/gpt-6.3-astra</code></pre>
+        </figure>
+        <p>For the OpenAI API, use <code>/model gpt-6.3-astra</code> instead. The change applies to your next request. Send <code>Reply with the word ready.</code> to check that the model responds.</p>
+        <p>To change reasoning effort, try <code>/thinking medium</code>. To use the same model at startup, <a href="configuration.html#presets">save a default preset</a>.</p>
+        <p class="next"><a href="./#sessions">Try your first project prompt</a></p>
+      </section>
+    </main>
+  </div>
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <a href="../">cupel.si</a>
+      <nav aria-label="Footer links">
+        <a href="https://github.com/rommeld/cupel/releases">Release notes</a>
+        <a href="../impressum.html" lang="de">Impressum</a>
+        <a href="../datenschutz.html" lang="de">Datenschutz</a>
+      </nav>
+    </div>
+  </footer>
+</body>
+</html>

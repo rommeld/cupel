@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <title>Cupel</title>
+  <g stroke="#20211f" stroke-linecap="round" stroke-linejoin="round">
+    <path d="m9 15 6 30c2 9 8 14 17 14s15-5 17-14l6-30Z" fill="#d9dcd9" stroke-width="3"/>
+    <ellipse cx="32" cy="14" rx="24" ry="9" fill="#f5f3ed" stroke-width="3"/>
+    <ellipse cx="32" cy="13" rx="18" ry="5" fill="#555b58" stroke="none"/>
+    <path d="M19 24q4-4 8-1m10 0q4-4 8 1" fill="none" stroke-width="3"/>
+    <path d="M6 34h5m42 0h5" fill="none" stroke-width="4"/>
+    <rect x="9" y="27" width="46" height="17" rx="6" fill="#e9f0f5" stroke="#175baf" stroke-width="3"/>
+    <ellipse cx="23" cy="35" rx="6" ry="7" fill="#fff" stroke="none"/>
+    <ellipse cx="41" cy="35" rx="6" ry="7" fill="#fff" stroke="none"/>
+    <path d="M32 30v10" fill="none" stroke="#175baf" stroke-width="2"/>
+    <ellipse cx="25" cy="35" rx="2.5" ry="4" fill="#20211f" stroke="none"/>
+    <ellipse cx="43" cy="35" rx="2.5" ry="4" fill="#20211f" stroke="none"/>
+    <path d="M24 48q8 4 16-1c-2 7-5 10-9 9-4 0-6-3-7-8Z" fill="#20211f" stroke="none"/>
+    <path d="M26 49q6 2 12-1-2 4-6 4t-6-3" fill="#fff" stroke="none"/>
+  </g>
+  <g fill="#707772">
+    <circle cx="18" cy="48" r="1.5"/>
+    <circle cx="46" cy="48" r="1.5"/>
+  </g>
+</svg>

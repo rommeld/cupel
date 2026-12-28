@@ -1,0 +1,33 @@
+name: Check website SFTP
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/website-sftp-check.yml
+      - .github/ci/check_website_sftp.py
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main' && github.repository == 'rommeld/cupel'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:
+      name: cupel.si
+      deployment: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          sparse-checkout: .github/ci
+          persist-credentials: false
+      - name: Verify upload, replacement, readback and cleanup outside the web root
+        env:
+          WEBSITE_TARGET: ${{ vars.WEBSITE_TARGET }}
+          WEBSITE_SSH_PORT: ${{ vars.WEBSITE_SSH_PORT || '22' }}
+          WEBSITE_KNOWN_HOSTS: ${{ secrets.WEBSITE_KNOWN_HOSTS }}
+          WEBSITE_SSH_KEY: ${{ secrets.WEBSITE_SSH_KEY }}
+        run: python3 .github/ci/check_website_sftp.py
