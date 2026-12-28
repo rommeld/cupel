@@ -1024,6 +1024,12 @@ fn user_lines(text: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
     lines
 }
 
+impl ToolOutcome {
+    pub(crate) fn failed(&self) -> bool {
+        self.is_error || self.code.as_deref().is_some_and(CodeSummary::failed)
+    }
+}
+
 /// Styled, wrapped lines for one tool cell, the call's header line, then
 /// the result. The full output already went to the model. The preview is a
 /// digest, and the marker line says how to see the rest.
@@ -1045,11 +1051,8 @@ fn tool_lines(cell: &Cell, width: usize, theme: &Theme) -> Vec<Line<'static>> {
         out.push(plain_header(skill, width, theme.reasoning_header));
     }
     let has_diff = matches!(result, Some(ToolOutcome { diff: Some(_), .. }));
-    if name == "code"
-        && *display != ToolDisplay::Full
-        && let Some(outcome) = result
-    {
-        code::preview(&mut out, outcome, width, *display, theme);
+    if name == "code" {
+        code::render(&mut out, cell, width, theme);
         return out;
     }
     let collapsed = *display == ToolDisplay::Collapsed && !has_diff;
@@ -1073,11 +1076,7 @@ fn tool_lines(cell: &Cell, width: usize, theme: &Theme) -> Vec<Line<'static>> {
     }
     if gutter > 0 {
         let (mark, accent) = match result {
-            Some(outcome)
-                if outcome.is_error || outcome.code.as_ref().is_some_and(|c| c.failed()) =>
-            {
-                ("× ", theme.error)
-            }
+            Some(outcome) if outcome.failed() => ("× ", theme.error),
             Some(_) => ("✓ ", theme.diff_add),
             None if started_at.is_some() => ("◌ ", theme.notice),
             None => ("· ", theme.chrome),
@@ -1090,28 +1089,12 @@ fn tool_lines(cell: &Cell, width: usize, theme: &Theme) -> Vec<Line<'static>> {
     if collapsed {
         return out;
     }
-    if let Some(outcome) = result
-        && let Some(code) = &outcome.code
-    {
-        code.expand(&mut out, outcome, width, theme);
-        return out;
-    }
     match result {
         None => {
             let waiting = match started_at {
                 Some(started) => format!("... running {}", format_seconds(started.elapsed())),
                 None => "...".to_string(),
             };
-            if name == "code" && *display == ToolDisplay::Preview {
-                code::live_preview(
-                    &mut out,
-                    live.as_deref().unwrap_or_default(),
-                    &waiting,
-                    width,
-                    theme,
-                );
-                return out;
-            }
             if let Some(live) = live {
                 let live = sanitize(live);
                 let lines: Vec<&str> = live.lines().collect();

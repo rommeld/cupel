@@ -47,6 +47,12 @@ use crate::usage::UsagePopup;
 
 const DOUBLE_ESC_WINDOW: Duration = Duration::from_millis(500);
 
+/// Activity borrows the viewport without changing the prompt or tail-follow state.
+pub struct ActivityFocus {
+    pub cell: usize,
+    pub offset: usize,
+}
+
 #[expect(
     clippy::partial_pub_fields,
     reason = "plugin edits are driven by the app's terminal event handler"
@@ -70,6 +76,7 @@ pub struct App {
     pub run_events: Option<AgentEventStream>,
     pub scroll_from_bottom: usize,
     pub search: Option<TranscriptSearch>,
+    pub activity_focus: Option<ActivityFocus>,
     /// Hit target of the last rendered jump-to-latest indicator.
     pub more_area: Rect,
     pub last_transcript_height: u16,
@@ -408,6 +415,7 @@ impl App {
             run_events: None,
             scroll_from_bottom: 0,
             search: None,
+            activity_focus: None,
             more_area: Rect::ZERO,
             last_transcript_height: 0,
             last_total_lines: 0,
@@ -1024,7 +1032,115 @@ impl App {
         }
     }
 
+    fn handle_activity(&mut self, event: &Event) -> bool {
+        if self.mouse_captured
+            && let (Some(focus), Event::Mouse(mouse)) = (&mut self.activity_focus, event)
+        {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => {
+                    focus.offset = focus.offset.saturating_sub(3);
+                    return true;
+                }
+                MouseEventKind::ScrollDown => {
+                    focus.offset = focus.offset.saturating_add(3);
+                    return true;
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    let position = Position::new(mouse.column, mouse.row);
+                    if self.last_input_inner.contains(position)
+                        || self.last_scrollbar_area.contains(position)
+                    {
+                        self.activity_focus = None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Event::Key(key) = event else {
+            return self.activity_focus.is_some() && matches!(event, Event::Paste(_));
+        };
+        if key.kind != KeyEventKind::Press {
+            return false;
+        }
+        let cells = self.transcript.cells();
+        let tools = || {
+            cells
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| matches!(c, Cell::Tool { .. }).then_some(i))
+        };
+        let Some(focus) = &mut self.activity_focus else {
+            if key.code != KeyCode::F(6)
+                || !key.modifiers.is_empty()
+                || self.search.is_some()
+                || self.question.is_some()
+            {
+                return false;
+            }
+            if let Some(cell) = tools().next_back() {
+                self.activity_focus = Some(ActivityFocus { cell, offset: 0 });
+                self.text_selection = None;
+                self.cancel_mouse_drag();
+            }
+            return true;
+        };
+        if key.modifiers == KeyModifiers::CONTROL {
+            match key.code {
+                KeyCode::Char('c' | 'd' | 'y' | 't' | 'o') => return false,
+                KeyCode::Char('f') | KeyCode::End => {
+                    self.activity_focus = None;
+                    return false;
+                }
+                _ => return true,
+            }
+        }
+        if !key.modifiers.is_empty() {
+            return true;
+        }
+        let current = focus.cell;
+        let next = match key.code {
+            KeyCode::F(6) | KeyCode::Esc => {
+                self.activity_focus = None;
+                self.last_esc = None;
+                return true;
+            }
+            KeyCode::Up | KeyCode::Char('k') => tools().rfind(|i| *i < current),
+            KeyCode::Down | KeyCode::Char('j') => tools().find(|i| *i > current),
+            KeyCode::Home => tools().next(),
+            KeyCode::End => tools().next_back(),
+            // Put failures after the current card first, wrapping at the end.
+            KeyCode::Char('f') => tools()
+                .filter(|i| {
+                    matches!(&cells[*i], Cell::Tool { result: Some(outcome), .. } if outcome.failed())
+                })
+                .min_by_key(|i| (*i <= current, *i)),
+            KeyCode::Enter => {
+                self.transcript.toggle_tool(current);
+                focus.offset = 0;
+                return true;
+            }
+            KeyCode::PageUp | KeyCode::PageDown => {
+                let page = usize::from(self.last_transcript_height).saturating_sub(1).max(1);
+                focus.offset = if key.code == KeyCode::PageUp {
+                    focus.offset.saturating_sub(page)
+                } else {
+                    focus.offset.saturating_add(page)
+                };
+                return true;
+            }
+            _ => None,
+        };
+        if let Some(cell) = next {
+            focus.cell = cell;
+            focus.offset = 0;
+        }
+        true
+    }
+
     fn handle_transcript_navigation(&mut self, event: &Event) -> bool {
+        if self.handle_activity(event) {
+            return true;
+        }
         match event {
             Event::Key(key) if key.kind == KeyEventKind::Press => match (key.code, key.modifiers) {
                 (KeyCode::Char('f'), KeyModifiers::CONTROL) => {
@@ -1063,6 +1179,7 @@ impl App {
     }
 
     fn follow_latest(&mut self) {
+        self.activity_focus = None;
         self.search = None;
         self.transcript_anchor = None;
         self.scroll_from_bottom = 0;
@@ -1799,6 +1916,10 @@ impl App {
         if let Some(index) = hit
             && matches!(self.transcript.cells().get(index), Some(Cell::Tool { .. }))
         {
+            if let Some(focus) = &mut self.activity_focus {
+                focus.cell = index;
+                focus.offset = 0;
+            }
             self.transcript.toggle_tool(index);
             return;
         }
@@ -2803,6 +2924,7 @@ impl App {
             return;
         }
         let selected = pending.question().recommended();
+        self.activity_focus = None;
         self.question = Some(OpenQuestion {
             pending,
             selected,
@@ -3312,7 +3434,8 @@ fn tool_outcome(
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let code = details.and_then(crate::transcript::CodeSummary::from_details);
+    let code =
+        details.and_then(|details| crate::transcript::CodeSummary::from_details(details, &text));
     let diff = details
         .and_then(|d| d.get("diff")?.as_str())
         .map(str::to_owned);

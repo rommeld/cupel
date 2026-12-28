@@ -1,21 +1,32 @@
 use std::borrow::Cow;
+use std::path::Path;
 
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use serde_json::Value;
 use unicode_width::UnicodeWidthStr as _;
 
-use super::{ToolDisplay, ToolOutcome, format_seconds, plain_header, push_diff, push_tool_detail};
+use super::{
+    Cell, ToolDisplay, ToolOutcome, format_seconds, plain_header, push_diff, push_tool_detail,
+};
 use crate::terminal_text::sanitize;
 use crate::theme::Theme;
 
+mod card;
+use card::Action;
+pub(super) fn render(out: &mut Vec<Line<'static>>, cell: &Cell, width: usize, theme: &Theme) {
+    card::render(out, cell, width, theme);
+}
+
 pub struct CodeSummary {
     audit: String,
+    kind: Action,
     action: String,
     status: String,
     failed: bool,
     truncated: bool,
-    multiple: bool,
+    has_details: bool,
+    preview: Option<String>,
 }
 
 impl CodeSummary {
@@ -23,7 +34,7 @@ impl CodeSummary {
         self.failed
     }
 
-    pub(super) fn expand(
+    fn expand(
         &self,
         out: &mut Vec<Line<'static>>,
         outcome: &ToolOutcome,
@@ -45,12 +56,9 @@ impl CodeSummary {
                 },
             );
         }
-        if let Some(diff) = &outcome.diff {
-            push_diff(out, diff, width, theme);
-        }
     }
 
-    pub(crate) fn from_details(details: &Value) -> Option<Box<Self>> {
+    pub(crate) fn from_details(details: &Value, text: &str) -> Option<Box<Self>> {
         let ops = details.get("codeOperations")?.as_array()?;
         let failure = ops.iter().find(|op| {
             op["status"] == "failed"
@@ -66,12 +74,23 @@ impl CodeSummary {
         let failed = failure.is_some() || details["scriptFailed"] == true;
         let mut action = String::new();
         let mut status = String::new();
-        if let Some(op) = failure.or_else(|| ops.last()) {
+        // A trailing file lookup shouldn't displace a command or edit.
+        let primary = failure
+            .or_else(|| ops.iter().rev().find(|op| !is_lookup(op)))
+            .or_else(|| ops.last());
+        let mut kind = Action::for_tool(primary.and_then(|op| op["tool"].as_str()));
+        if let Some(op) = primary {
             action = op["description"]
                 .as_str()
-                .or_else(|| op["tool"].as_str())
+                .filter(|s| Some(*s) != op["tool"].as_str())
                 .unwrap_or_default()
                 .to_owned();
+            if kind == Action::Run {
+                action = action.trim_start_matches("$ ").to_owned();
+                if op["job"]["id"].is_string() {
+                    kind = Action::Job;
+                }
+            }
             let job = &op["job"];
             if op["timedOut"] == true || job["state"] == "timedOut" {
                 status = "timed out".into();
@@ -91,17 +110,187 @@ impl CodeSummary {
         if details["scriptFailed"] == true && failure.is_none() {
             status = "script failed".into();
         }
-        if ops.len() > 1 {
-            action = format!("{} ops · {action}", ops.len());
-        }
+        let preview = if details["scriptFailed"] == true {
+            None // Keep the script diagnostic, not an earlier operation's output.
+        } else if let Some(op) = failure {
+            failure_preview(op, text)
+        } else if let Some((label, target, body)) =
+            primary.and_then(|op| activity(op, ops, details, text))
+        {
+            kind = label;
+            action = target;
+            Some(body)
+        } else {
+            result_preview(text, details)
+        };
         Some(Box::new(Self {
+            kind,
+            has_details: ops.len() > 1 || preview.is_some(),
+            preview,
             audit: cupel_coding_agent::modes::code_audit(Some(details)),
             action,
             status,
             failed,
-            multiple: ops.len() > 1,
-            truncated: ops.iter().any(|op| op["truncated"] == true),
+            truncated: ops.iter().any(|op| op["truncated"] == true)
+                || details["reads"]
+                    .as_array()
+                    .is_some_and(|reads| reads.iter().any(|read| read["truncated"] == true)),
         }))
+    }
+}
+
+fn is_lookup(op: &Value) -> bool {
+    matches!(op["tool"].as_str(), Some("read" | "grep"))
+}
+
+// The audit may have only the first 512 bytes. Prefer the actual tail when
+// the script returned the failed command, but not an unrelated final value.
+fn failure_preview(op: &Value, text: &str) -> Option<String> {
+    let recorded = op["outcome"].as_str().filter(|s| !s.is_empty())?;
+    if let Some(prefix) = recorded.strip_suffix("\n[truncated]") {
+        let value = text.lines().next().unwrap_or_default();
+        let decoded = selection(value);
+        if decoded.starts_with(prefix) || decoded.starts_with("[truncated]\n") {
+            return Some(decoded.into_owned());
+        }
+    }
+    Some(recorded.to_owned())
+}
+
+fn count(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+fn activity(
+    primary: &Value,
+    ops: &[Value],
+    details: &Value,
+    text: &str,
+) -> Option<(Action, String, String)> {
+    if primary["status"] != "completed" {
+        return None;
+    }
+    if primary["tool"] == "apply_patch" {
+        let files = primary["description"]
+            .as_str()?
+            .strip_prefix("apply_patch ")?;
+        let (kind, target) = match files.split_once(' ') {
+            Some((letter, path)) if !path.contains(',') => {
+                let verb = match letter {
+                    "M" => Action::Edited,
+                    "A" => Action::Added,
+                    "D" => Action::Deleted,
+                    _ => return None,
+                };
+                (verb, path)
+            }
+            _ => (Action::Patch, files),
+        };
+        return Some((kind, target.to_owned(), String::new()));
+    }
+    if !is_lookup(primary) {
+        return None;
+    }
+    let searches = ops.iter().filter(|op| op["tool"] == "grep").count();
+    if searches == ops.len() {
+        return search_preview(text);
+    }
+    let locations = details["reads"]
+        .as_array()?
+        .iter()
+        .map(read_location)
+        .collect::<Option<Vec<_>>>()?;
+    if locations.len() != ops.len() - searches {
+        return None;
+    }
+    if ops.len() == 1 {
+        return Some((Action::Read, locations[0].clone(), String::new()));
+    }
+    let mut title = count(locations.len(), "read", "reads");
+    if searches > 0 {
+        title = format!("{} · {title}", count(searches, "search", "searches"));
+    }
+    Some((
+        if searches == 0 {
+            Action::Read
+        } else {
+            Action::Inspect
+        },
+        title,
+        locations.join("\n"),
+    ))
+}
+
+// Only report locations the script returned, not a total for the workspace.
+fn search_preview(text: &str) -> Option<(Action, String, String)> {
+    let hits: Vec<Value> = serde_json::from_str(text).ok()?;
+    if hits.is_empty() {
+        return Some((Action::Search, "no results returned".into(), String::new()));
+    }
+    let mut locations = Vec::new();
+    for hit in hits {
+        if !hit["context"].as_bool()? {
+            locations.push(format!(
+                "{}:{}",
+                hit["path"].as_str()?,
+                hit["line"].as_u64()?
+            ));
+        }
+    }
+    let n = count(locations.len(), "match", "matches");
+    Some((
+        Action::Search,
+        format!("{n} returned"),
+        locations.join("\n"),
+    ))
+}
+
+fn read_location(read: &Value) -> Option<String> {
+    let path = Path::new(read["path"].as_str()?);
+    let path = match read["checkout"].as_str() {
+        Some(root) => cupel_coding_agent::search::source_locator(path, Path::new(root)),
+        None => path.display().to_string(),
+    };
+    let range = &read["range"];
+    Some(match (range["start"].as_u64(), range["end"].as_u64()) {
+        (Some(start), Some(end)) if start == end => format!("{path}:{start}"),
+        (Some(start), Some(end)) => format!("{path}:{start}-{end}"),
+        _ => path,
+    })
+}
+
+// The first line is the script's selection. Subsequent read receipts and the
+// original JSON stay available in the expanded view.
+fn result_preview(text: &str, details: &Value) -> Option<String> {
+    let has_reads = details["reads"]
+        .as_array()
+        .is_some_and(|reads| !reads.is_empty());
+    if !has_reads && !text.starts_with(['[', '{']) {
+        return None;
+    }
+    let result = if has_reads {
+        text.lines().next()?
+    } else {
+        text
+    };
+    let value = serde_json::from_str::<Value>(result).ok()?;
+    match &value {
+        Value::Array(items) => Some(format!("Returned {}", count(items.len(), "item", "items"))),
+        Value::Object(fields) if fields.contains_key("commandOk") => {
+            has_reads.then(|| selection(result).into_owned())
+        }
+        Value::Object(fields)
+            if fields.contains_key("path") && fields.contains_key("totalLines") =>
+        {
+            Some(format!("Source: {}", value["path"].as_str()?))
+        }
+        Value::Object(fields) => Some(format!(
+            "Returned {}",
+            count(fields.len(), "field", "fields")
+        )),
+        Value::String(output) if has_reads => Some(output.clone()),
+        _ if has_reads => Some(format!("Returned {value}")),
+        _ => None,
     }
 }
 
@@ -128,7 +317,7 @@ fn selection(text: &str) -> Cow<'_, str> {
 
 fn clipped(text: &str, width: usize, style: Style) -> (Line<'static>, bool) {
     if text.width() <= width && !text.contains('\n') {
-        return (Line::styled(text.to_owned(), style), false);
+        return (Line::from(Span::styled(text.to_owned(), style)), false);
     }
     let mut line = plain_header(text, width.saturating_sub(1), style);
     if width > 0 {
@@ -151,14 +340,23 @@ fn row(
     cut
 }
 
-pub(super) fn live_preview(
+fn live_preview(
     out: &mut Vec<Line<'static>>,
     text: &str,
     waiting: &str,
     width: usize,
     theme: &Theme,
 ) {
-    let decoded = selection(text);
+    // Progress from the worker carries a host name and a quoted path.
+    // The title already identifies the action; don't repeat e.g. `bash "."`.
+    let decoded = if let Some((tool, path)) = text.split_once(' ')
+        && Action::for_tool(Some(tool)) != Action::Script
+        && let Ok(path) = serde_json::from_str::<String>(path)
+    {
+        Cow::Owned(if path == "." { String::new() } else { path })
+    } else {
+        selection(text)
+    };
     let text = sanitize(&decoded);
     let mut lines = text.lines().rev();
     let last = lines.next();
@@ -168,66 +366,19 @@ pub(super) fn live_preview(
     row(out, waiting, width, theme.chrome, theme);
 }
 
-pub(super) fn preview(
+fn preview(
     out: &mut Vec<Line<'static>>,
     outcome: &ToolOutcome,
     width: usize,
-    display: ToolDisplay,
+    mut cut: bool,
     theme: &Theme,
-) {
+) -> String {
     let summary = outcome.code.as_deref();
-    let failed = outcome.is_error || summary.is_some_and(|s| s.failed);
-    let (mark, accent) = if failed {
-        ("× ", theme.error)
-    } else {
-        ("✓ ", theme.diff_add)
-    };
-    let mut header = plain_header("code", width.saturating_sub(2), theme.tool_header);
-    if width >= 2 {
-        header.spans.insert(0, Span::styled(mark, accent));
-    }
-    let mut remaining = width.saturating_sub(header.width());
-    let status = outcome
-        .failure_reason
-        .as_deref()
-        .or_else(|| summary.map(|s| s.status.as_str()))
-        .unwrap_or_default();
-    let mut suffix = Vec::new();
-    for (field, style) in [
-        (sanitize(status).into_owned(), accent),
-        (
-            outcome.took.map(format_seconds).unwrap_or_default(),
-            theme.chrome,
-        ),
-    ] {
-        if !field.is_empty() && !field.contains('\n') && field.width() + 3 <= remaining {
-            remaining -= field.width() + 3;
-            suffix.push(Span::styled(" · ", theme.chrome));
-            suffix.push(Span::styled(field, style));
-        }
-    }
-    let mut cut = summary.is_some_and(|s| s.multiple);
-    if let Some(summary) = summary
-        && !summary.action.is_empty()
-    {
-        let (action, clipped) = clipped(
-            &sanitize(&summary.action),
-            remaining.saturating_sub(2),
-            theme.detail,
-        );
-        cut |= clipped;
-        if remaining > 2 {
-            header.spans.push(Span::raw("  "));
-            header.spans.extend(action.spans);
-        }
-    }
-    header.spans.extend(suffix);
-    out.push(header);
-    if display == ToolDisplay::Collapsed && outcome.diff.is_none() {
-        return;
-    }
-
-    let decoded = selection(&outcome.text);
+    let failed = outcome.failed();
+    cut |= summary.is_some_and(|s| s.has_details);
+    let decoded = summary
+        .and_then(|s| s.preview.as_deref())
+        .map_or_else(|| selection(&outcome.text), Cow::Borrowed);
     let text = sanitize(&decoded);
     let lines: Vec<_> = text
         .lines()
@@ -258,11 +409,9 @@ pub(super) fn preview(
             hint.push_str(&format!("{hidden} {direction} {unit} · "));
         }
         hint.push_str("click to expand");
-        row(out, &hint, width, theme.chrome, theme);
+        return hint;
     }
-    if let Some(diff) = &outcome.diff {
-        push_diff(out, diff, width, theme);
-    }
+    String::new()
 }
 
 #[cfg(test)]
@@ -275,6 +424,10 @@ mod tests {
     use serde_json::json;
 
     fn cell(operations: Value, text: String) -> Cell {
+        with_details(json!({"codeOperations": operations}), text)
+    }
+
+    fn with_details(details: Value, text: String) -> Cell {
         Cell::Tool {
             name: "code".into(),
             call: "code".into(),
@@ -283,7 +436,7 @@ mod tests {
             started_at: None,
             display: ToolDisplay::Preview,
             result: Some(ToolOutcome {
-                code: CodeSummary::from_details(&json!({"codeOperations": operations})),
+                code: CodeSummary::from_details(&details, &text),
                 is_error: false,
                 failure_reason: None,
                 skill: None,
@@ -300,7 +453,124 @@ mod tests {
             lines.iter().all(|l| l.width() <= width),
             "{width}: {lines:?}"
         );
-        lines.iter().map(ToString::to_string).collect()
+        // Check the physical frame before comparing its content without padding.
+        lines
+            .iter()
+            .map(|line| {
+                let raw = line.to_string();
+                if let Some(text) = raw.strip_prefix("╭─ ").or_else(|| raw.strip_prefix("╰─ "))
+                {
+                    assert_eq!(line.width(), width);
+                    return text.trim_end_matches(['╮', '╯', '─', ' ']).to_owned();
+                }
+                raw.strip_suffix('│').unwrap_or(&raw).trim_end().to_owned()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn reads_show_actual_ranges_and_keep_the_original_selection_on_expansion() {
+        let a = json!({"checkout":"/repo","path":"/repo/src/main.rs","range":{"start":10,"end":31},"totalLines":82});
+        let b = json!({"path":"src/lib.rs","range":{"start":1,"end":14},"totalLines":14});
+        let read = json!({"tool":"read","status":"completed"});
+        let grep = json!({"tool":"grep","status":"completed"});
+        let source =
+            json!({"path":"src/main.rs","totalLines":82,"text":"fn main() {\n    run();\n}"});
+        let text = format!(
+            "{source}\n\nScript read ranges (selection may be smaller):\n[Observation: R1234 ...]"
+        );
+        let mut single = with_details(json!({"codeOperations":[read],"reads":[a]}), text.clone());
+        assert_eq!(
+            rendered(&single, 72),
+            ["✓ ▤ Read  src/main.rs:10-31 · 1.5s", "click to expand"]
+        );
+        if let Cell::Tool { display, .. } = &mut single {
+            *display = ToolDisplay::Full;
+        }
+        let full = rendered(&single, 200).join("\n");
+        assert!(full.contains(&source.to_string()) && full.contains("Observation: R1234"));
+
+        let mixed = with_details(
+            json!({"codeOperations":[grep,read,read],"reads":[a,b]}),
+            text,
+        );
+        assert_eq!(
+            rendered(&mixed, 72),
+            [
+                "✓ ⌕ Inspect  1 search · 2 reads · 1.5s",
+                "│ src/main.rs:10-31",
+                "│ src/lib.rs:1-14",
+                "click to expand"
+            ]
+        );
+    }
+
+    #[test]
+    fn search_counts_returned_matches_not_context_or_a_workspace_total() {
+        let ops = json!([{"tool":"grep","status":"completed"}]);
+        let hits = json!([
+            {"path":"src/lib.rs","line":7,"context":true,"text":""},
+            {"path":"src/lib.rs","line":8,"context":false,"text":"fn run() {","more":true}
+        ]);
+        let call = cell(ops.clone(), hits.to_string());
+        assert_eq!(
+            rendered(&call, 72),
+            [
+                "✓ ⌕ Search  1 match returned · 1.5s",
+                "│ src/lib.rs:8",
+                "click to expand"
+            ]
+        );
+        assert!(rendered(&cell(ops.clone(), "[]".into()), 72)[0].contains("no results returned"));
+        let custom = cell(ops, json!(["fn run() {", "fn main() {"]).to_string());
+        assert_eq!(rendered(&custom, 72)[1], "│ Returned 2 items");
+    }
+
+    #[test]
+    fn edits_and_errors_take_priority_over_an_unrelated_return_value() {
+        let read = json!({"tool":"read","status":"completed"});
+        let patch = json!({"tool":"apply_patch","status":"completed","description":"apply_patch M src/main.rs"});
+        let edit = cell(
+            json!([read, patch]),
+            "true\n\nScript read ranges (selection may be smaller):".into(),
+        );
+        assert_eq!(
+            rendered(&edit, 72),
+            ["✓ ✎ Edited  src/main.rs · 1.5s", "click to expand"]
+        );
+        let bash = json!({"tool":"bash","description":"$ cargo test","status":"failed","exitCode":101,"outcome":"error: unresolved import `old`"});
+        let failure = cell(
+            json!([bash, read]),
+            "false\n\nScript read ranges (selection may be smaller):".into(),
+        );
+        assert_eq!(
+            rendered(&failure, 72),
+            [
+                "× ›_ Run  cargo test · exit 101 · 1.5s",
+                "│ error: unresolved import `old`",
+                "click to expand"
+            ]
+        );
+        let error = with_details(
+            json!({"codeOperations":[read],"scriptFailed":true}),
+            "Code failed: missing key".into(),
+        );
+        assert_eq!(rendered(&error, 72)[1], "│ Code failed: missing key");
+    }
+
+    #[test]
+    fn a_short_audit_record_does_not_hide_the_returned_error_tail() {
+        let progress = "compiling...\n".repeat(60);
+        let ops = json!([{"tool":"bash","description":"$ cargo test","exitCode":101,
+            "outcome":format!("{}\n[truncated]", &progress[..512])}]);
+        let value = json!({"commandOk":false,"ok":false,"details":{},
+            "text":format!("{progress}error: test failed")});
+        let call = cell(ops, value.to_string());
+        assert!(
+            rendered(&call, 72)
+                .iter()
+                .any(|line| line == "│ error: test failed")
+        );
     }
 
     #[test]
@@ -317,11 +587,16 @@ mod tests {
             let lines = rendered(&call, width);
             assert_eq!(lines.len(), 4);
             if width >= 40 {
-                assert!(lines[0].starts_with("✓ code  $ git status"));
-                assert!(lines[0].ends_with("… · exit 0 · 1.5s"));
+                assert!(lines[0].starts_with("✓ ›_ Run  git status"));
+                let suffix = if width == 40 {
+                    "… · exit 0"
+                } else {
+                    "… · exit 0 · 1.5s"
+                };
+                assert!(lines[0].ends_with(suffix), "{}", lines[0]);
                 assert_eq!(
                     &lines[1..],
-                    ["│  M a.rs", "│  M b.rs", "│ 2 more lines · click to expand"]
+                    ["│  M a.rs", "│  M b.rs", "2 more lines · click to expand"]
                 );
             }
         }
@@ -335,6 +610,60 @@ mod tests {
         let lines = rendered(&call, 4096);
         assert_eq!(lines[1], format!("│ {command}: exit 0"));
         assert_eq!(lines[2], format!("│ {raw}"));
+    }
+
+    #[test]
+    fn card_styles_follow_the_theme_in_all_display_modes() {
+        let mut call = cell(json!([{"tool":"grep","status":"completed"}]), "[]".into());
+        let mut theme = CUPEL.clone();
+        theme.prompt = Style::default().fg(ratatui::style::Color::Indexed(107));
+        theme.pane_border = Style::default().fg(ratatui::style::Color::Indexed(109));
+        for mode in [
+            ToolDisplay::Preview,
+            ToolDisplay::Collapsed,
+            ToolDisplay::Full,
+        ] {
+            if let Cell::Tool { display, .. } = &mut call {
+                *display = mode;
+            }
+            let lines = tool_lines(&call, 60, &theme);
+            let header = &lines[0];
+            assert!(!header.to_string().contains("code"));
+            assert!(
+                header
+                    .spans
+                    .iter()
+                    .any(|span| span.content == "⌕ Search" && span.style == theme.prompt)
+            );
+            if mode != ToolDisplay::Collapsed {
+                assert_eq!(header.spans[0].style, theme.pane_border);
+                assert!(header.to_string().starts_with("╭─"));
+                assert!(lines.last().unwrap().to_string().ends_with('╯'));
+            }
+        }
+    }
+
+    #[test]
+    fn live_progress_uses_the_action_and_path_not_the_host_call() {
+        let mut call = cell(json!([]), String::new());
+        if let Cell::Tool {
+            result,
+            live,
+            started_at,
+            ..
+        } = &mut call
+        {
+            *result = None;
+            *live = Some("read \"src/界.rs\"".into());
+            *started_at = Some(std::time::Instant::now());
+        }
+        let lines = rendered(&call, 60);
+        assert!(lines[0].contains("▤ Read"));
+        assert_eq!(lines[1], "│ src/界.rs");
+        assert!(lines[2].contains("running"));
+        for width in 1..90 {
+            rendered(&call, width);
+        }
     }
 
     #[test]
@@ -372,7 +701,7 @@ mod tests {
             json!("setup\nprogress\nerror E0425\nmissing name\nfailed").to_string(),
         );
         let lines = rendered(&call, 72);
-        assert_eq!(lines[0], "× code  2 ops · $ cargo test · exit 101 · 1.5s");
+        assert_eq!(lines[0], "× ›_ Run  cargo test · exit 101 · 1.5s");
         assert_eq!(
             &lines[1..4],
             ["│ error E0425", "│ missing name", "│ failed"]
@@ -397,9 +726,9 @@ mod tests {
         let lines = rendered(&call, 26);
         assert_eq!(lines[1], "│ hello");
         assert!(lines[2].ends_with('…'));
-        assert_eq!(&lines[4..], ["│ -1 old", "│ +1 new"]);
+        assert_eq!(&lines[3..5], ["│ -1 old", "│ +1 new"]);
         assert_eq!(
-            tool_lines(&call, 26, &CUPEL)[5].spans[0].style,
+            tool_lines(&call, 26, &CUPEL)[4].spans[0].style,
             CUPEL.diff_add
         );
     }
