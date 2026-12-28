@@ -380,6 +380,17 @@ mod tests {
         })
     }
 
+    proptest::proptest! {
+        #[test]
+        fn prop_empty_result_blocks_have_one_stable_placeholder(count in 0_usize..64, images in proptest::bool::ANY) {
+            let result = tool_result_with(vec![ToolResultContent::Text(TextContent::plain("")); count]);
+            let model = test_model(images);
+            let normalized = transform_messages(&[result], &model, None);
+            assert_eq!(normalized, [tool_result_with(vec![ToolResultContent::Text(TextContent::plain("(no output)"))])]);
+            assert_eq!(transform_messages(&normalized, &model, None), normalized);
+        }
+    }
+
     #[test]
     fn empty_tool_results_get_no_output() {
         for supports_images in [false, true] {

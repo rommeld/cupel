@@ -42,6 +42,7 @@ jsonschema = { version = "0.67", default-features = false }
 monty-pool = "=1.7.0"
 monty-types = "=1.7.0"
 percent-encoding = "2"
+proptest = { version = "1.12", default-features = false, features = ["std"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 ratatui = "0.30.2"
 reqwest = { version = "0.13", features = ["form", "json", "stream"] }

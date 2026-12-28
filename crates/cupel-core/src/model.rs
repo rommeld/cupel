@@ -204,6 +204,29 @@ mod tests {
             .unwrap()
     }
 
+    proptest::proptest! {
+        #[test]
+        fn prop_thinking_off_selects_lowest_supported_level(disabled in 0_usize..=5) {
+            let mut model = tiered_model();
+            model.thinking_level_map = Some(EXTENDED.iter().take(disabled)
+                .map(|level| (level.as_str().to_owned(), None)).collect());
+            let ordered = [None, Some(ThinkingLevel::Minimal), Some(ThinkingLevel::Low),
+                Some(ThinkingLevel::Medium), Some(ThinkingLevel::High), Some(ThinkingLevel::XHigh)];
+            assert_eq!(effective_thinking_level(&model, None), ordered[disabled]);
+            for level in ordered.into_iter().skip(1) {
+                assert_eq!(effective_thinking_level(&model, level), level);
+            }
+        }
+
+        #[test]
+        fn prop_cache_write_billing_partitions_tokens_once(total in 0_u64..200_000, hourly in 0_u64..300_000) {
+            let mut usage = Usage { cache_write: total, cache_write1h: Some(hourly), ..Usage::default() };
+            calculate_cost(&tiered_model(), &mut usage);
+            assert_eq!(usage.cache_write1h, Some(total.min(hourly)));
+            assert_close(usage.cost.total, (total + total.min(hourly)) as f64 * 2.0 / 1_000_000.0);
+        }
+    }
+
     #[test]
     fn off_becomes_the_lowest_level_where_reasoning_cannot_be_turned_off() {
         // "off" and "minimal" map to null, the lowest level is low.

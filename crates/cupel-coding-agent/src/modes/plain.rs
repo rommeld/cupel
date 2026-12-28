@@ -667,6 +667,39 @@ mod tests {
         assert!(read_prompt(&mut tty, false).await.unwrap().is_none());
     }
 
+    proptest::proptest! {
+        #[test]
+        fn prop_pipe_is_one_prompt_independent_of_line_boundaries(text in "(?s).{1,120}") {
+            let mut pipe = std::io::Cursor::new(text.as_bytes());
+            let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            let input = rt.block_on(read_prompt(&mut pipe, true)).unwrap();
+            assert_eq!(input.as_deref(), Some(text.as_str()));
+            assert!(rt.block_on(read_prompt(&mut pipe, true)).unwrap().is_none());
+        }
+
+        #[test]
+        fn prop_reasoning_separator_is_independent_of_chunking(parts in proptest::collection::vec("[a-z\\n]{0,8}", 0..16)) {
+            let count = parts.iter().fold(0, |previous, part| reasoning_newlines(previous, part));
+            let output = parts.concat();
+            let trailing = output.len() - output.trim_end_matches('\n').len();
+            assert_eq!(reasoning_separator(count).len(), 2_usize.saturating_sub(trailing));
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_plain_exit_status_depends_on_terminal_reason_not_error_text(reason in "(?s).{0,80}") {
+            for stop in [StopReason::Error, StopReason::Aborted] {
+                let failure = turn_failure(stop, Some(&reason)).unwrap();
+                assert!(!failure.is_empty());
+                if !reason.is_empty() { assert_eq!(failure, reason); }
+            }
+            for stop in [StopReason::Stop, StopReason::ToolUse, StopReason::Length] {
+                assert_eq!(turn_failure(stop, Some(&reason)), None);
+            }
+        }
+    }
+
     #[test]
     fn plain_help_only_advertises_supported_builtins() {
         let supported: Vec<_> = crate::commands::BUILTIN_COMMANDS

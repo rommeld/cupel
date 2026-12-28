@@ -221,6 +221,29 @@ pub fn truncate_line(line: &str, max_chars: usize) -> (String, bool) {
 mod tests {
     use super::*;
 
+    proptest::proptest! {
+        #[test]
+        fn prop_head_and_tail_are_utf8_aligned_and_honor_both_limits(
+            rows in proptest::collection::vec("[^\\r\\n]{1,14}", 1..16), max_bytes in 0_usize..160, max_lines in 0_usize..16,
+        ) {
+            let text = rows.join("\n");
+            let opts = TruncationOptions { max_bytes: Some(max_bytes), max_lines: Some(max_lines) };
+            let head = truncate_head(&text, opts);
+            let tail = truncate_tail(&text, opts);
+            assert!(text.starts_with(&head.content));
+            assert!(text.ends_with(&tail.content));
+            for result in [head, tail] {
+                assert_eq!(result.total_bytes, text.len());
+                assert_eq!(result.total_lines, rows.len());
+                assert_eq!(result.output_bytes, result.content.len());
+                assert!(result.output_bytes <= max_bytes && result.output_lines <= max_lines);
+                assert_eq!(result.truncated, text.len() > max_bytes || rows.len() > max_lines);
+                assert_eq!(result.truncated, result.truncated_by.is_some());
+                if !result.truncated { assert_eq!(result.content, text); }
+            }
+        }
+    }
+
     #[test]
     fn head_line_limit() {
         let result = truncate_head(

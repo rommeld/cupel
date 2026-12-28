@@ -560,6 +560,16 @@ mod tests {
         assert_eq!(serde_json::to_value(call).unwrap(), signed);
     }
 
+    proptest::proptest! {
+        #[test]
+        fn prop_debug_is_independent_of_secret_values(secret in "(?s).{0,128}") {
+            let mut options = StreamOptions { api_key: Some("not-the-secret".into()), ..StreamOptions::default() };
+            let expected = (format!("{options:?}"), format!("{options:#?}"));
+            options.api_key = Some(secret);
+            assert_eq!(expected, (format!("{options:?}"), format!("{options:#?}")));
+        }
+    }
+
     #[test]
     fn stream_options_debug_redacts_api_keys_and_jwts() {
         for secret in [

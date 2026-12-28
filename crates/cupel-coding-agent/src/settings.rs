@@ -584,6 +584,29 @@ mod tests {
         }
     }
 
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(32))]
+        #[test]
+        fn prop_invalid_preset_is_isolated_and_warnings_are_secret_free(
+            name in "broken-[a-z]{1,12}", key in "sk-fixture-[a-z0-9]{10,18}", repeats in 2_u32..10,
+        ) {
+            let tmp = tempfile::tempdir().unwrap();
+            let file = serde_json::json!({
+                "providers": {"anthropic":key}, "loopKiller":{"maxRepeats":repeats},
+                "model": {"good":{"provider":"anthropic","model":"m","thinkingLevel":"low"},
+                (name.clone()):{"provider":"anthropic","model":"m","thinkingLevel":"not-a-level"}}
+            });
+            std::fs::write(settings_path(tmp.path()), file.to_string()).unwrap();
+            let (settings, warnings) = load_home_settings(Some(tmp.path()));
+            assert_eq!(settings.api_key("anthropic"), Some(key.as_str()));
+            assert_eq!(settings.loop_killer_max_repeats(), Some(repeats));
+            assert_eq!(settings.presets.len(), 1);
+            assert!(settings.presets.contains_key("good"));
+            assert!(warnings.iter().any(|w| w.contains(&name)));
+            assert!(warnings.iter().all(|w| !w.contains(&key)));
+        }
+    }
+
     #[test]
     fn invalid_presets_leave_credentials_valid_presets_and_other_settings_intact() {
         let home = temp_root("invalid-presets");

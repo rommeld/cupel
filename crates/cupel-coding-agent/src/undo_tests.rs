@@ -68,6 +68,34 @@ impl Drop for Fixture {
     }
 }
 
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(12))]
+    #[test]
+    fn prop_undo_restores_exact_bytes_or_refuses_external_edits(
+        body in "[a-zé界]{1,32}", bom in proptest::bool::ANY, crlf in proptest::bool::ANY,
+    ) {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let fixture = Fixture::new("prop-restore");
+            let marker = if bom { "\u{feff}" } else { "" };
+            let newline = if crlf { "\r\n" } else { "\n" };
+            let original = format!("{marker}{body}{newline}unchanged");
+            fixture.write("file", &original);
+            fixture.update("file", &body, "first").await;
+            fixture.update("file", "first", "second").await;
+            fixture.resumed().undo().await.unwrap();
+            assert_eq!(fixture.read("file"), original.as_bytes());
+            fixture.journal.begin_turn().await;
+            fixture.update("file", &body, "third").await;
+            fixture.write("file", "external\n");
+            assert!(fixture.resumed().undo().await.is_err());
+            assert_eq!(fixture.read("file"), b"external\n");
+            fixture.journal.cleanup().await.unwrap();
+            assert!(!fixture.journal.directory.as_ref().unwrap().exists());
+        });
+    }
+}
+
 #[tokio::test]
 async fn restores_dirty_original_bytes_not_git_or_normalized_patch_text() {
     let fixture = Fixture::new("dirty");

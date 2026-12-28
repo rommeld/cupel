@@ -95,6 +95,21 @@ mod tests {
 
     use crate::terminal_text::sanitize;
 
+    proptest::proptest! {
+        #[test]
+        fn prop_sanitizing_is_idempotent_and_removes_terminal_controls(raw in "(?s).{0,192}") {
+            let clean = sanitize(&raw);
+            assert!(clean.chars().all(|c| c == '\n' || !c.is_control()));
+            assert_eq!(sanitize(&clean), clean);
+            for start in ["\x1b]", "\u{9d}", "\x1bP", "\u{90}"] {
+                for end in ["\x1b\\", "\u{9c}"] {
+                    let input = format!("left{start}52;c;{clean}\nhidden{end}right");
+                    assert_eq!(sanitize(&input), "leftright");
+                }
+            }
+        }
+    }
+
     #[test]
     fn plain_unicode_and_newlines_are_borrowed_unchanged() {
         let text = "日本語 🙂 e\u{301}\nnext line";

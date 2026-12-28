@@ -613,6 +613,36 @@ fn monty_value(value: Value) -> Result<MontyObject, RunError> {
 mod tests {
     use super::*;
 
+    proptest::proptest! {
+        #[test]
+        fn prop_nested_tuples_are_results_only(items in proptest::collection::vec(".{0,8}", 0..6), depth in 1_usize..8) {
+            let mut value = MontyObject::tuple(items.iter().cloned().map(MontyObject::string).collect::<Vec<_>>());
+            let mut expected = serde_json::json!(items);
+            let mut cost = 1 + items.iter().map(|s| s.len() + 1).sum::<usize>();
+            for i in 0..depth {
+                value = if i % 2 == 0 { MontyObject::list([value]) } else { MontyObject::tuple([value]) };
+                expected = Value::Array(vec![expected]);
+                cost += 1;
+            }
+            let mut budget = cost;
+            assert_eq!(json_value(value.as_ref(), JsonContext::Result, 0, &mut budget).unwrap(), expected);
+            assert_eq!(budget, 0);
+            let mut short = cost - 1;
+            assert!(matches!(json_value(value.as_ref(), JsonContext::Result, 0, &mut short), Err(RunError::JsonValue)));
+            assert!(matches!(json_value(value.as_ref(), JsonContext::Argument, 0, &mut cost), Err(RunError::UnsupportedJson(_))));
+        }
+
+        #[test]
+        fn prop_json_round_trip_preserves_integer_ranges_and_keys(n in proptest::num::u64::ANY, i in proptest::num::i64::ANY, key in ".{0,32}") {
+            let original = serde_json::json!({(key): [n, i, null, true]});
+            let object = monty_value(original.clone()).unwrap();
+            for context in [JsonContext::Result, JsonContext::Argument] {
+                let mut budget = 1024;
+                assert_eq!(json_value(object.as_ref(), context, 0, &mut budget).unwrap(), original);
+            }
+        }
+    }
+
     #[test]
     fn tuples_are_only_converted_in_script_results() {
         let pair = MontyObject::tuple([MontyObject::string("ok"), MontyObject::int(1)]);

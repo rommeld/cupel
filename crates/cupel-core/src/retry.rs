@@ -196,6 +196,32 @@ mod tests {
         }
     }
 
+    proptest::proptest! {
+        #[test]
+        fn prop_error_kind_survives_replay_and_blocks_unsafe_retries(body in ".{0,80}") {
+            for kind in [ErrorKind::NonReplayable, ErrorKind::Config, ErrorKind::Aborted, ErrorKind::Transport] {
+                let mut msg = message(StopReason::Error, Some(&format!("HTTP 503: {body} timeout")));
+                msg.error_kind = Some(kind);
+                let mut replay: AssistantMessage = serde_json::from_slice(&serde_json::to_vec(&msg).unwrap()).unwrap();
+                assert_eq!(is_retryable_assistant_error(&replay), kind == ErrorKind::Transport);
+                for stop in [StopReason::Aborted, StopReason::ToolUse, StopReason::Length, StopReason::Stop] {
+                    replay.stop_reason = stop;
+                    assert!(!is_retryable_assistant_error(&replay));
+                }
+            }
+        }
+
+        #[test]
+        fn prop_hard_failures_veto_transient_wording(separator in "[ _.:/-]{0,6}", status in 500_u16..600) {
+            for reason in ["INSUFFICIENT QUOTA", "billing", "Content Filter", "quota exceeded"] {
+                for code in [429, status] {
+                    let body = format!("HTTP {code}: overloaded: {}", reason.replace(' ', &separator));
+                    assert!(!is_retryable_assistant_error(&message(StopReason::Error, Some(&body))));
+                }
+            }
+        }
+    }
+
     #[test]
     fn transient_errors_are_retryable() {
         for error in [

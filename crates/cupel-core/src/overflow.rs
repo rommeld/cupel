@@ -192,6 +192,34 @@ mod tests {
         ));
     }
 
+    proptest::proptest! {
+        #[test]
+        fn prop_http_decisions_respect_status_not_body_digits(extra in 0_u32..1_000_000, other in 400_u16..600) {
+            use crate::retry::is_retryable_assistant_error as retry;
+            for status in [400, 408, 413, 422, 429, 500, other] {
+                let transient = matches!(status, 408 | 429 | 500..=599);
+                for prefix in ["HTTP", "provider returned HTTP", "Error Code"] {
+                    let body = format!("{prefix} {status}: prompt is too long: {extra} tokens, id 503");
+                    let mut msg = message(StopReason::Error, Some(&body), Usage::default());
+                    for kind in [None, Some(ErrorKind::Provider), Some(ErrorKind::HttpStatus { status })] {
+                        msg.error_kind = kind;
+                        assert_eq!(retry(&msg), transient, "{body}");
+                        assert_eq!(is_context_overflow(&msg, 1), matches!(status, 400 | 413 | 422), "{body}");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn prop_retained_context_overrides_billing(window in 1_u64..2_000_000, billed in 0_u64..10_000_000) {
+            for retained in [0, window - 1, window, window + 1] {
+                let usage = Usage { input: billed, total_tokens: billed, context_tokens: Some(retained), ..Usage::default() };
+                assert_eq!(usage.context_size(), retained);
+                assert_eq!(is_context_overflow(&message(StopReason::Stop, None, usage), window), retained > window);
+            }
+        }
+    }
+
     #[test]
     fn status_wrappers_in_the_text_decide_like_error_kinds() {
         // A gateway reports a rate limit mid stream with overflow like words,

@@ -864,6 +864,28 @@ mod tests {
         );
     }
 
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(32))]
+        #[test]
+        fn prop_resume_requires_unique_prompt_or_exact_id(word in "[a-z]{4,16}", n in 1_usize..6, gap in "[ \\t\\n]{1,8}") {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            for i in 0..n {
+                let mut rec = SessionRecorder::new(Some(root.to_owned()), root, &format!("id-{i}"), "fixture");
+                rec.record(&AgentMessage::user_text(format!("{word}{gap}task {i}")));
+            }
+            let dir = sessions_dir(Some(root), root).unwrap();
+            let query = format!("{} TASK", word.to_uppercase());
+            assert_eq!(search_sessions_in(&dir, &query).len(), n);
+            assert_eq!(find_session_in(&dir, &query).is_ok(), n == 1);
+            assert!(find_session_in(&dir, &gap).is_err());
+            for i in 0..n {
+                let path = find_session_in(&dir, &format!("{query} {i}")).unwrap();
+                assert_eq!(find_session_in(&dir, &format!("id-{i}")).unwrap(), path);
+            }
+        }
+    }
+
     #[test]
     fn ambiguous_opening_prompts_never_resume_an_arbitrary_session() {
         let root = temp_root("ambiguous-search");

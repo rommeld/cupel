@@ -79,6 +79,28 @@ fn transcript(home: &Path, relative: &str, version: u32, input: u64) -> PathBuf 
     path
 }
 
+proptest::proptest! {
+    #[test]
+    fn prop_accounting_keeps_partial_usage_without_billing_reasoning_twice(
+        rows in proptest::collection::vec((0_u64..100_000, 0_u64..5000, 0_usize..4), 1..50),
+    ) {
+        let reasons = [StopReason::Stop, StopReason::Error, StopReason::Length, StopReason::Aborted];
+        let mut usage = UsageByModel::default();
+        for &(input, output, reason) in &rows {
+            let mut assistant = reply("provider", "model", input);
+            assistant.stop_reason = reasons[reason];
+            assistant.usage.output = output;
+            assistant.usage.reasoning = Some(output / 2);
+            usage.record(&assistant);
+        }
+        let totals = usage.totals();
+        assert_eq!(totals.input, rows.iter().map(|r| r.0).sum::<u64>());
+        assert_eq!(totals.output, rows.iter().map(|r| r.1).sum::<u64>());
+        assert_eq!(totals.cache_read, rows.len() as u64 * 6);
+        assert_eq!(totals.cache_write, rows.len() as u64 * 7);
+    }
+}
+
 #[test]
 fn usage_groups_requested_models_by_provider_without_double_counting_reasoning() {
     let mut usage = UsageByModel::default();

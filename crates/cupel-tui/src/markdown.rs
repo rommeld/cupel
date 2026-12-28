@@ -1247,6 +1247,17 @@ mod tests {
         }
     }
 
+    proptest::proptest! {
+        #[test]
+        fn prop_table_reflow_retains_full_cells(cell in "[a-z日é語]{1,60}", width in 2_usize..90) {
+            let table = format!("| Key | Value |\n|---|---|\n| A | **{cell}** |");
+            let lines = render(&table, width, Style::new(), &CUPEL);
+            assert!(lines.iter().all(|line| line.width() <= width), "{lines:?}");
+            let visible: String = flat_text(&lines).concat().chars().filter(|c| c.is_alphabetic()).collect();
+            assert!(visible.contains(&cell), "{visible}");
+        }
+    }
+
     #[test]
     fn table_rows_fit_tiny_widths_and_preserve_unicode_when_it_fits() {
         let source = "| Name | Value |\n|---|---|\n| a | **日本語e\u{301}abcdefghij** |";

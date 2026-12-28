@@ -139,6 +139,39 @@ async fn reasoning_end_without_deltas_keeps_the_started_blocks_position() {
     assert_eq!(app.transcript.cells().len(), index + 2);
 }
 
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(32))]
+    #[test]
+    fn prop_reasoning_updates_follow_content_index_not_completion_order(
+        order in proptest::collection::vec(0_u16..1000, 2..12),
+    ) {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let mut app = test_app();
+            for turn in 0..2 {
+                app.on_agent_event(Some(AgentEvent::TurnStart)).await;
+                let start = app.transcript.cells().len();
+                for content_index in 0..order.len() {
+                    message_update(&mut app, AssistantMessageEvent::ThinkingStart { content_index }).await;
+                    message_update(&mut app, AssistantMessageEvent::ThinkingDelta {
+                        content_index, delta:"partial".into(),
+                    }).await;
+                }
+                let mut indices: Vec<_> = (0..order.len()).collect();
+                indices.sort_by_key(|i| order[*i]);
+                for content_index in indices {
+                    let content = format!("turn-{turn} block-{content_index}");
+                    message_update(&mut app, AssistantMessageEvent::ThinkingEnd { content_index, content }).await;
+                }
+                for i in 0..order.len() {
+                    let expected = format!("turn-{turn} block-{i}");
+                    assert_eq!(app.transcript.copy_text(start+i), Some(expected.as_str()));
+                }
+            }
+        });
+    }
+}
+
 #[tokio::test]
 async fn reasoning_ends_update_their_own_interleaved_content_blocks() {
     let mut app = test_app();

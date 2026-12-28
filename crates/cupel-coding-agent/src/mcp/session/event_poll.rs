@@ -574,3 +574,30 @@ impl Schedule {
         delay.is_zero()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    proptest::proptest! {
+        #[test]
+        fn prop_poll_errors_back_off_and_catch_up_yields_periodically(
+            failures in 1_usize..24, pages in 10_usize..64, floor_ms in 1_u64..1000,
+        ) {
+            let floor = Duration::from_millis(floor_ms);
+            let mut schedule = Schedule::new(tempfile::tempfile().unwrap(), "epoch", Instant::now());
+            for attempt in 1..=failures {
+                let before = Instant::now();
+                assert!(!schedule.record(Err(EventError::Timeout), floor));
+                let wait = Duration::from_secs(1 << attempt.min(6));
+                assert!(schedule.next >= before + wait);
+                assert!(schedule.next <= Instant::now() + wait + Duration::from_secs(1));
+            }
+            for page in 1..=pages {
+                let outcome = PollOutcome { has_more:true, pending:false, delay: Duration::ZERO };
+                assert_eq!(schedule.record(Ok(outcome), floor), page % (usize::from(MAX_DRAIN) + 1) != 0);
+                assert_eq!(schedule.failed, 0);
+            }
+        }
+    }
+}

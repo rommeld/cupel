@@ -1078,6 +1078,33 @@ mod tests {
         }
     }
 
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(24))]
+        #[test]
+        fn prop_tool_schema_survives_both_auth_modes(
+            keys in proptest::collection::btree_set("field_[a-z]{1,6}", 1..8),
+            bound in 0_u32..256,
+        ) {
+            let properties: serde_json::Map<_, _> = keys.iter().map(|name| {
+                (name.clone(), json!({"$ref":"#/$defs/field"}))
+            }).collect();
+            let choices: Vec<_> = keys.iter().map(|name| json!({"required":[name]})).collect();
+            let schema = json!({
+                "type":"object", "properties":properties, "oneOf":choices,
+                "additionalProperties":false, "$defs":{"field":{"type":"string","maxLength":bound}}
+            });
+            let mut context = hello();
+            context.tools = Some(vec![crate::types::Tool {
+                name:"fixture".into(), description:"test".into(), parameters:schema.clone(),
+            }]);
+            let model = catalog_model("accounts/fireworks/models/minimax-m3");
+            for oauth in [false, true] {
+                let request = build_request_body(&model, &context, &StreamOptions::default(), &anthropic_compat(&model), oauth);
+                assert_eq!(request["tools"][0]["input_schema"], schema);
+            }
+        }
+    }
+
     #[test]
     fn tool_request_preserves_selector_constraints_and_schema_definitions() {
         let model = catalog_model("accounts/fireworks/models/minimax-m3");
@@ -1184,6 +1211,28 @@ mod tests {
             .await;
         server.await.unwrap();
         result
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(16))]
+        #[test]
+        fn prop_heartbeat_count_does_not_mask_incomplete_streams(pings in 0_usize..16) {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            for started in [false, true] {
+                let mut wire = String::new();
+                if started {
+                    wire.push_str("data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\"}}\n\n");
+                }
+                wire.push_str(&"data: {\"type\":\"ping\"}\n\n".repeat(pings));
+                let error = rt.block_on(stream_body(&wire, "text/event-stream")).unwrap_err();
+                let MessageStreamError::ProviderError { message, .. } = error else {
+                    panic!("expected a provider error");
+                };
+                let missing = if started { "message_stop" } else { "message_start" };
+                assert!(message.error_message.as_deref().unwrap().contains(missing));
+                assert!(is_retryable_assistant_error(&message));
+            }
+        }
     }
 
     #[tokio::test]

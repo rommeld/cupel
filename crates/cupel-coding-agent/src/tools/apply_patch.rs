@@ -826,6 +826,31 @@ mod tests {
             .to_string()
     }
 
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(24))]
+        #[test]
+        fn prop_aliases_agree_before_and_after_creation_and_cannot_double_write(
+            name in "file-[a-z]{1,8}[.]txt", depth in 1_usize..6,
+        ) {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let alias = format!("{}{name}", "./".repeat(depth));
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async {
+                let key = queue_key(&root.join(&name)).await;
+                assert_eq!(queue_key(&root.join(&alias)).await, key);
+                let conflict = format!("*** Begin Patch\n*** Add File: other\n+unrelated\n*** Add File: {name}\n+one\n*** Add File: {alias}\n+two\n*** End Patch");
+                assert!(run(root, &conflict).await.is_err());
+                assert!(!root.join("other").exists() && !root.join(&name).exists());
+                write(root, &name, "old\n");
+                assert_eq!(queue_key(&root.join(&alias)).await, key);
+                let rename = format!("*** Begin Patch\n*** Update File: {name}\n*** Move to: {alias}\n@@\n-old\n+new\n*** End Patch");
+                run(root, &rename).await.unwrap();
+                assert_eq!(read(root, &name), "new\n");
+            });
+        }
+    }
+
     #[test]
     fn describe_call_lists_the_files_git_style() {
         let tool = ApplyPatchTool::new("/tmp");

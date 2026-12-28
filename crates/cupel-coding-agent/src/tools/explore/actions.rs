@@ -344,3 +344,27 @@ pub(super) fn attach(
     }
     result
 }
+
+#[cfg(test)]
+mod tests {
+    use super::clipped_tail;
+
+    proptest::proptest! {
+        #[test]
+        fn prop_diagnostic_is_longest_utf8_suffix_in_budget(
+            part in "[aé界🙂\\n]{1,14}", repeats in 1_usize..100, budget in 12_usize..512,
+        ) {
+            let text = part.repeat(repeats);
+            for limit in [budget, 512] {
+                let clipped = clipped_tail(&text, limit);
+                assert_eq!(clipped.is_some(), text.len() > limit);
+                if let Some(output) = clipped {
+                    let tail = output.strip_prefix("[truncated]\n").unwrap();
+                    let lost = text.strip_suffix(tail).unwrap();
+                    assert!(output.len() <= limit);
+                    assert!(output.len() + lost.chars().next_back().unwrap().len_utf8() > limit);
+                }
+            }
+        }
+    }
+}

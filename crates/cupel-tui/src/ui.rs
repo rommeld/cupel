@@ -4831,6 +4831,40 @@ auth = "oauth"
         }
     }
 
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(32))]
+        #[test]
+        fn prop_activity_navigation_preserves_draft_and_focus_across_appends(
+            draft in "[a-zA-Zé界]{1,32}", keys in proptest::collection::vec(0_usize..6, 1..48),
+        ) {
+            let mut app = test_app();
+            app.input.insert_str(&draft);
+            let first = app.transcript.cells().len();
+            for i in 0..3 { app.transcript.push(activity_card(&i.to_string(), 0)); }
+            press(&mut app, KeyCode::F(6));
+            let mut last = first + 2;
+            let mut selected = last;
+            for key in keys {
+                match key {
+                    0 => { press(&mut app, KeyCode::Home); selected = first; }
+                    1 => { press(&mut app, KeyCode::End); selected = last; }
+                    2 => { press(&mut app, KeyCode::Char('k')); selected = selected.saturating_sub(1).max(first); }
+                    3 => { press(&mut app, KeyCode::Char('j')); selected = (selected + 1).min(last); }
+                    4 => { press(&mut app, KeyCode::Enter); }
+                    _ => {
+                        last += 1;
+                        app.transcript.push(activity_card(&last.to_string(), 0));
+                    }
+                }
+                assert_eq!(app.activity_focus.as_ref().unwrap().cell, selected);
+                assert_eq!(app.input.text(), draft);
+            }
+            press(&mut app, KeyCode::Esc);
+            assert!(app.activity_focus.is_none());
+            assert_eq!(app.input.text(), draft);
+        }
+    }
+
     #[test]
     fn f6_browses_tools_without_typing_or_stealing_focus_on_new_output() {
         let mut app = test_app();

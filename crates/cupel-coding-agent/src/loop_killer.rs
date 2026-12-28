@@ -95,6 +95,24 @@ mod tests {
         }
     }
 
+    proptest::proptest! {
+        #[test]
+        fn prop_only_consecutive_equivalent_calls_count(limit in 1_u32..12, path in "(?s).{1,32}") {
+            let killer = LoopKiller::new(Some(limit));
+            for pass in 0..3 {
+                for i in 0..limit + 3 {
+                    let mut request = call("read", serde_json::json!({"path":path, "pass":pass}));
+                    request.id = i.to_string();
+                    let veto = killer.note_call(&request);
+                    assert_eq!(veto.is_some(), i >= limit);
+                    if let Some(reason) = veto {
+                        assert_eq!(reason.lines().count(), 1);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn allows_up_to_the_limit_then_blocks() {
         let killer = LoopKiller::new(Some(2));
