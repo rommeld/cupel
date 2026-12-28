@@ -554,6 +554,27 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires CUPEL_TEST_MONTY"]
+    async fn code_records_a_bounded_failure_tail_when_the_script_returns_something_else() {
+        let project = tempfile::tempdir().unwrap();
+        let tool = code_tool(project.path());
+        let result = execute(
+            &tool,
+            "bash({'command': 'printf %0600d 0; echo; echo fixture-failure-tail; exit 7'})\nTrue",
+        )
+        .await
+        .unwrap();
+        assert!(matches!(&result.content[0], ToolResultContent::Text(t) if t.text == "true"));
+        let details = result.details.unwrap();
+        let command = &details["codeOperations"][0];
+        assert_eq!(command["commandOk"], false);
+        let diagnostic = command["outcome"].as_str().unwrap();
+        assert!(diagnostic.contains("fixture-failure-tail"), "{diagnostic}");
+        assert!(diagnostic.starts_with("[truncated]\n"), "{diagnostic}");
+        assert!(diagnostic.len() <= 512);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires CUPEL_TEST_MONTY"]
     async fn code_waits_for_a_long_command_and_selects_failure_evidence() {
         let project = tempfile::tempdir().unwrap();
         let cwd = project.path();

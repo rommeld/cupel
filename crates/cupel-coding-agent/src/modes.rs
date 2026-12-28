@@ -78,6 +78,24 @@ impl SessionMeta {
 }
 
 #[must_use]
+pub fn code_operation_diagnostic(operation: &serde_json::Value) -> Option<&str> {
+    operation["outcome"]
+        .as_str()
+        .filter(|text| !text.trim().is_empty())
+        .or_else(|| {
+            if matches!(operation["tool"].as_str(), Some("bash" | "jobs"))
+                && operation["commandOk"] == false
+            {
+                operation["output"]
+                    .as_str()
+                    .filter(|text| !text.trim().is_empty())
+            } else {
+                None
+            }
+        })
+}
+
+#[must_use]
 pub fn code_audit(details: Option<&serde_json::Value>) -> String {
     use std::fmt::Write as _;
     let Some(operations) = details.and_then(|details| details["codeOperations"].as_array()) else {
@@ -109,7 +127,7 @@ pub fn code_audit(details: Option<&serde_json::Value>) -> String {
             let _ = write!(audit, " (output truncated)");
         }
         audit.push('\n');
-        if let Some(outcome) = operation["outcome"].as_str() {
+        if let Some(outcome) = code_operation_diagnostic(operation) {
             let _ = writeln!(audit, "{outcome}");
         }
     }
