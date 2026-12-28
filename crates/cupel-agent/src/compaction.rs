@@ -857,6 +857,46 @@ mod tests {
         AgentMessage::user_text(text)
     }
 
+    proptest::proptest! {
+        #[test]
+        fn prop_compaction_threshold_is_bounded_and_monotonic(
+            window in 1_u64..2_000_000, reserve in 0_u64..100_000, keep in 0_u64..100_000,
+        ) {
+            let config = CompactionConfig { enabled:true, reserve_tokens: reserve, keep_recent_tokens: keep };
+            let effective = config.for_context_window(window);
+            let threshold = window - reserve.min(16_384).min(window / 4);
+            assert_eq!(effective.keep_recent_tokens, keep.min(16_384).min(window / 4));
+            assert!(!should_compact(threshold, window, &config));
+            assert!(should_compact(threshold + 1, window, &config));
+            assert!(!should_compact(window + 1, 0, &config));
+            assert!(!should_compact(window + 1, window, &CompactionConfig {enabled:false, ..config}));
+        }
+
+        #[test]
+        fn prop_edited_history_discards_all_usage_anchors(
+            retained in 1_u64..1_000_000, billed in 1_u64..10_000_000, draft in "(?s).{0,80}",
+        ) {
+            use cupel_core::types::{AssistantMessage, Usage};
+            let model = model_with_window(0);
+            let turn = AgentMessage::Llm(Message::Assistant(AssistantMessage {
+                api:model.api, provider:model.provider, model:model.id, content:vec![],
+                response_model:None, response_id:None, replay_items:None,
+                usage:Usage { context_tokens:Some(retained), total_tokens:billed, ..Usage::default() },
+                stop_reason:StopReason::Stop, error_message:None, error_kind:None, timestamp:0,
+            }));
+            let mut context = AgentContext { system_prompt:String::new(), tools:vec![],
+                messages:vec![turn.clone(), user("old!"), turn.clone(), user(&draft)] };
+            let trailing = (draft.len() as u64).div_ceil(4);
+            assert_eq!(estimate_context_tokens(&context), retained + trailing);
+            invalidate_usage_anchors(&mut context.messages);
+            assert_eq!(estimate_context_tokens(&context), 1 + trailing);
+            context.messages.push(AgentMessage::metadata("archive", serde_json::json!(draft), 1));
+            assert_eq!(estimate_context_tokens(&context), 1 + trailing);
+            context.messages.push(turn);
+            assert_eq!(estimate_context_tokens(&context), retained);
+        }
+    }
+
     #[test]
     fn budgets_scale_with_context_window() {
         let config = CompactionConfig::default();
@@ -1041,6 +1081,28 @@ mod tests {
         match &result.content[0] {
             ToolResultContent::Text(t) => &t.text,
             ToolResultContent::Image(_) => panic!("unexpected image"),
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_pruning_is_idempotent_and_preserves_nonrepeatable_tools(
+            sizes in proptest::collection::vec(0_usize..2048, 1..16),
+        ) {
+            let original: Vec<_> = sizes.iter().copied().map(tool_result).collect();
+            let mut messages = original.clone();
+            assert_eq!(elide_stale_tool_results(&mut messages, &["read"]), 0);
+            assert_eq!(messages, original);
+            let expected = sizes.iter().filter(|n| **n > 256).count();
+            assert_eq!(elide_stale_tool_results(&mut messages, &[]), expected);
+            assert_eq!(elide_stale_tool_results(&mut messages, &[]), 0);
+            for (i, n) in sizes.iter().enumerate() {
+                if *n > 256 {
+                    assert_eq!(result_text(&messages[i]), ELIDED_TOOL_RESULT);
+                } else {
+                    assert_eq!(messages[i], original[i]);
+                }
+            }
         }
     }
 

@@ -322,6 +322,36 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600, "mode was {mode:o}");
     }
 
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(8))]
+        #[test]
+        fn prop_refresh_fallback_respects_expiry_and_concurrent_logins(
+            now in 1_000_000_u64..10_000_000_000_000, generation in 1_u32..100_000,
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let home = Some(dir.path());
+            let provider = "openai-codex";
+            let mut rotated = credential_fixture(now + 1);
+            rotated.refresh = format!("rotated-{generation}");
+            rotated.access = format!("new-access-{generation}");
+            let failed = || Err(OAuthError::TokenStatus {operation: "refresh", status: 400, body: "invalid_grant".into()});
+            for expires in [now - 1, now, now + 1, now + 300_000, now + 300_001] {
+                let stored = credential_fixture(expires);
+                assert_eq!(needs_refresh(&stored, now), expires.saturating_sub(now) <= 300_000);
+                save_credential(home, provider, &stored).unwrap();
+                assert_eq!(token_after_refresh(home, stored.clone(), failed(), now), (expires > now).then(|| stored.access.clone()));
+                save_credential(home, provider, &rotated).unwrap();
+                assert_eq!(token_after_refresh(home, stored.clone(), failed(), now).as_ref(), Some(&rotated.access));
+                let late = credential_fixture(now + 7200);
+                assert!(!save_refreshed_credential(home, &stored, &late).unwrap());
+                assert_eq!(credential(home, provider).as_ref(), Some(&rotated));
+                delete_credential(home, provider).unwrap();
+                assert!(!save_refreshed_credential(home, &stored, &late).unwrap());
+                assert_eq!(credential(home, provider), None);
+            }
+        }
+    }
+
     #[test]
     fn refresh_decision_uses_the_five_minute_margin() {
         let now = 1_000_000_000;

@@ -665,6 +665,30 @@ mod tests {
     use cupel_core::types::{AssistantMessage, ToolCall, Usage};
     use serde_json::json;
 
+    proptest::proptest! {
+        #[test]
+        fn prop_failed_or_mixed_code_never_becomes_a_reusable_read_preview(
+            before in 0_usize..12, after in 0_usize..12, path in "[a-z]{1,15}",
+        ) {
+            let read = json!({"tool":"read", "status":"completed"});
+            let mut operations = vec![read; before + after + 1];
+            let mut result = ToolResultMessage {
+                tool_call_id: "c".into(), tool_name: "code".into(), timestamp: 0, is_error: false,
+                content: vec![ToolResultContent::Text(TextContent::plain("evidence"))],
+                details: Some(json!({"checkout":"root", "searches":[], "codeOperations": operations,
+                    "reads":[{"checkout":"root", "path":path, "revision":"r", "observation":"R1"}]})),
+            };
+            assert!(preview(&result, "root").is_some());
+            assert!(preview(&result, "different").is_none());
+            for (tool, status) in [("bash","completed"), ("apply_patch","completed"),
+                ("read","failed"), ("grep","unconfirmed")] {
+                operations[before] = json!({"tool":tool,"status":status});
+                result.details.as_mut().unwrap()["codeOperations"] = json!(operations);
+                assert!(preview(&result, "root").is_none());
+            }
+        }
+    }
+
     #[test]
     fn repeated_code_reads_fold_but_mixed_operations_do_not() {
         const ROOT: &str = "/checkout";

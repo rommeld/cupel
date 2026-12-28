@@ -530,6 +530,37 @@ mod tests {
     use super::*;
     use crate::mcp::tests::ExportDir;
 
+    proptest::proptest! {
+        #[test]
+        fn prop_duplicate_pages_do_not_repeat_delivery_or_evict_more_entries(
+            ids in proptest::collection::vec(0_u8..64, 1..96), page_size in 1_usize..17,
+        ) {
+            let mut sub: Subscription = serde_json::from_value(json!({
+                "server":"tracker", "event":"deploy", "binding":"test", "enabled":true,
+                "mode":"poll", "arguments":{}, "max_age_ms":300_000, "epoch":"test", "seen":[],
+                "instructions":"Summarize", "turns":0, "gaps":0, "dropped":0, "queue":[]
+            })).unwrap();
+            let mut unique = Vec::new();
+            for page in ids.chunks(page_size) {
+                for id in page {
+                    if !unique.contains(id) { unique.push(*id); }
+                }
+                for _ in 0..2 {
+                    let events = page.iter().map(|id| Occurrence {
+                        event_id:id.to_string(), name:"deploy".into(),
+                        timestamp:"2026-02-19T15:30:00Z".into(), data:json!({}),
+                    }).collect();
+                    sub.accept(Batch {events, cursor:None, truncated:false, has_more:false, next_poll_ms:1});
+                    let dropped = unique.len().saturating_sub(MAX_QUEUED);
+                    assert_eq!(sub.pending.count, unique.len());
+                    assert_eq!(sub.dropped as usize, dropped);
+                    assert_eq!(sub.turns, unique.len() - dropped);
+                    assert!(sub.queue.iter().map(|e| e.event_id.clone()).eq(unique[dropped..].iter().map(u8::to_string)));
+                }
+            }
+        }
+    }
+
     #[test]
     fn busy_subscription_yields_the_next_slot_to_another_subscription() {
         let home = ExportDir::new();

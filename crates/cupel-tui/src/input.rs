@@ -423,6 +423,45 @@ mod tests {
         assert_eq!(input.text(), "héo");
     }
 
+    proptest::proptest! {
+        #[test]
+        fn prop_history_preserves_unicode_drafts_and_skips_duplicates(
+            rows in proptest::collection::vec("[a-z日🙂]{1,14}", 1..16), draft in "(?s).{0,80}",
+        ) {
+            let mut input = InputState::default();
+            for row in &rows {
+                for _ in 0..2 {
+                    input.insert_str(row);
+                    assert_eq!(&input.submit(), row);
+                }
+            }
+            input.insert_str(&draft);
+            let mut expected = rows;
+            expected.dedup();
+            for row in expected.iter().rev() {
+                input.history_prev();
+                assert_eq!(input.text(), row);
+                assert_eq!(input.cursor(), row.chars().count());
+            }
+            input.history_prev();
+            for _ in &expected { input.history_next(); }
+            assert_eq!(input.text(), draft);
+            assert_eq!(input.cursor(), draft.chars().count());
+        }
+
+        #[test]
+        fn prop_unicode_edit_round_trip(left in "(?s).{0,32}", right in "(?s).{0,32}", c in proptest::char::any()) {
+            let mut input = InputState::default();
+            input.insert_str(&left);
+            input.insert(c);
+            input.insert_str(&right);
+            for _ in right.chars() { input.move_left(); }
+            input.delete_back();
+            assert_eq!(input.text(), format!("{left}{right}"));
+            assert_eq!(input.cursor(), left.chars().count());
+        }
+    }
+
     #[test]
     fn history_round_trip_preserves_stash() {
         let mut input = InputState::default();

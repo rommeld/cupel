@@ -585,6 +585,31 @@ mod tests {
         assert!(!second.contains("old();"));
     }
 
+    proptest::proptest! {
+        #[test]
+        fn prop_only_the_unique_strongest_patch_target_can_change(
+            key in "[a-z]{1,12}", left in 0_usize..8, right in 0_usize..8, exact in 1_usize..5,
+        ) {
+            let prefix = format!("  {key} \n").repeat(left);
+            let suffix = format!("{key}\t\n").repeat(right);
+            let original = format!("{prefix}{}{suffix}", format!("{key}\n").repeat(exact));
+            let result = apply_chunks(&original, &[chunk(None, &[&key], &["NEW"], false)], "f");
+            if exact == 1 {
+                assert_eq!(result.unwrap(), format!("{prefix}NEW\n{suffix}"));
+            } else {
+                assert!(result.unwrap_err().starts_with("Ambiguous target"));
+            }
+        }
+
+        #[test]
+        fn prop_eof_change_leaves_earlier_occurrences_intact(key in "[a-z]{1,16}", repeats in 1_usize..20) {
+            let prefix = format!("{key}\n").repeat(repeats);
+            let original = format!("{prefix}{key}\n");
+            let result = apply_chunks(&original, &[chunk(None, &[&key], &["NEW"], true)], "f").unwrap();
+            assert_eq!(result, format!("{prefix}NEW\n"));
+        }
+    }
+
     #[test]
     fn ambiguity_is_decided_only_at_the_strongest_matching_tier() {
         assert_eq!(

@@ -1,5 +1,6 @@
 """Offline tests for preparing manual and automatic releases without pushing."""
 
+import itertools
 import json
 import os
 from pathlib import Path
@@ -162,6 +163,33 @@ mv Cargo.lock.tmp Cargo.lock
         self.assertNotEqual(self.prepare().returncode, 0)
         self.assertEqual((self.work / "CHANGELOG.md").read_text(), original)
         self.assertEqual(self.git("rev-parse", "HEAD"), self.head)
+
+    def test_only_trusted_exact_merge_can_trigger_release_across_pr_combinations(self):
+        invalid = []
+        template = self.pr(1, "Changelog: fixed", "OWNER")
+        for number, (merged, same_commit, main, local) in enumerate(
+            itertools.product((False, True), repeat=4), start=1
+        ):
+            if merged and same_commit and main and local:
+                continue
+            invalid.append({
+                **template,
+                "number": number,
+                "merged_at": template["merged_at"] if merged else None,
+                "merge_commit_sha": self.head if same_commit else "0" * 40,
+                "base": {"ref": "main" if main else "topic"},
+                "head": {"ref": "topic", "repo": {"full_name": REPOSITORY if local else "fork/cupel"}},
+            })
+        for author in ("NONE", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR"):
+            invalid.append(self.pr(len(invalid) + 1, "Changelog: fixed", author))
+        self.assertEqual(self.candidate(*invalid), "")
+        for author, action in itertools.product(("OWNER", "MEMBER", "COLLABORATOR"),
+                                                ("fixed", "changed", "patched", "added")):
+            with self.subTest(author=author, action=action):
+                pr = self.pr(100, f"Summary\r\nChangelog: {action}\r\n", author)
+                result = json.loads(self.candidate(*invalid, pr))
+                bump = "minor" if action == "added" else "patch"
+                self.assertEqual(result, {"sha": self.head, "number": 100, "bump": bump})
 
     def test_merge_without_an_eligible_description_does_not_tag(self):
         cases = [

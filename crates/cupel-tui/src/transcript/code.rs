@@ -538,6 +538,51 @@ mod tests {
         assert_eq!(rendered(&error, 72)[1], "│ Code failed: missing key");
     }
 
+    proptest::proptest! {
+        #[test]
+        fn prop_failure_evidence_is_independent_of_selection_and_later_commands(
+            code in 1_u16..256, later in 0_usize..8, selection in "(?s).{0,100}",
+            legacy in proptest::bool::ANY, width in 32_usize..121,
+        ) {
+            let diagnostic = format!("error-{code}");
+            let mut failure = json!({"tool":"jobs","commandOk":false,"status":"completed",
+                "job":{"id":"job-1","state":"exited","exit":{"exitCode":code}}});
+            failure[if legacy { "output" } else { "outcome" }] = json!(diagnostic);
+            let mut operations = vec![failure];
+            let success = json!({"tool":"bash","exitCode":0,"commandOk":true,"status":"completed"});
+            operations.extend(std::iter::repeat_n(success, later));
+            let mut call = cell(Value::Array(operations), json!({"text":selection,"commandOk":false,"details":{},"ok":false}).to_string());
+            let preview = rendered(&call, width);
+            assert!(preview[0].starts_with('×') && preview[0].contains(&format!("exit {code}")));
+            assert_eq!(preview[1], format!("│ {diagnostic}"));
+            assert!(preview.last().unwrap().contains("click to expand"));
+            if let Cell::Tool { display, .. } = &mut call { *display = ToolDisplay::Full; }
+            assert!(rendered(&call, width).contains(&preview[1]));
+        }
+
+        #[test]
+        fn prop_preview_width_and_row_budget_survive_unicode_and_control_sequences(
+            value in "[ab日é🙂 \\n\\t]{0,150}", width in 1_usize..100, failed in proptest::bool::ANY,
+        ) {
+            let text = format!("{value}\x1b]52;c;hidden\nmore\x07{value}");
+            let call = cell(json!([{"tool":"bash","description":format!("$ {value}"),
+                "commandOk":!failed,"outcome":text,"exitCode":i32::from(failed)}]), json!(text).to_string());
+            let lines = rendered(&call, width);
+            assert!(lines.len() <= if failed { 5 } else { 4 });
+            assert!(lines.iter().all(|line| !line.contains("hidden") && !line.chars().any(char::is_control)));
+        }
+
+        #[test]
+        fn prop_search_counts_only_matching_rows(context in proptest::collection::vec(proptest::bool::ANY, 1..60)) {
+            let hits: Vec<_> = context.iter().enumerate().map(|(i, flag)| json!({
+                "path":"a.rs", "line":i+1, "context":flag, "more":true
+            })).collect();
+            let expected = context.iter().filter(|flag| !**flag).count();
+            let call = cell(json!([{"tool":"grep","status":"completed"}]), json!(hits).to_string());
+            assert!(rendered(&call, 80)[0].contains(&format!("  {expected} match")));
+        }
+    }
+
     #[test]
     fn a_recorded_error_tail_takes_precedence_over_legacy_output() {
         let ops = json!([{"tool":"bash","description":"$ cargo test","exitCode":101,

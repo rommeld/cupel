@@ -670,6 +670,17 @@ pub(crate) mod tests {
         ));
     }
 
+    proptest::proptest! {
+        #[test]
+        fn prop_oauth_debug_ignores_equal_length_token_substitutions(access in "(?s).{1,64}", refresh in "(?s).{1,64}") {
+            let mut cred = OAuthCredential { access, refresh, expires: 123, account_id: "account".into() };
+            let before = (format!("{cred:?}"), format!("{cred:#?}"));
+            cred.access = "x".repeat(cred.access.len());
+            cred.refresh = "y".repeat(cred.refresh.len());
+            assert_eq!(before, (format!("{cred:?}"), format!("{cred:#?}")));
+        }
+    }
+
     #[test]
     fn debug_never_prints_token_values() {
         let credential = OAuthCredential {

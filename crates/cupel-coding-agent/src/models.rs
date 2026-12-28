@@ -422,6 +422,23 @@ mod tests {
         assert!(warnings.is_empty());
     }
 
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(24))]
+        #[test]
+        fn prop_invalid_compat_is_diagnosed_without_removing_the_model(
+            name in "model-[a-z]{1,12}", invalid in "[a-z]{1,20}",
+        ) {
+            let mut entry = entry_json(&name, 8192);
+            entry["compat"] = serde_json::json!({"requiresApiKey":invalid, "supportsStore":false});
+            let rows = serde_json::from_value(serde_json::json!([entry])).unwrap();
+            let mut warnings = Vec::new();
+            let valid = filter_registered(rows, &cupel_core::default_registry(), &mut warnings);
+            assert_eq!(valid.len(), 1);
+            assert_eq!(valid[0].id, name);
+            assert!(warnings.iter().any(|w| w.contains(&name) && w.contains("requiresApiKey")));
+        }
+    }
+
     #[test]
     fn compat_problems_are_reported_but_the_row_is_kept() {
         let mut entry = entry_json("llama", 8192);

@@ -84,7 +84,7 @@ impl SseDecoder {
         self.scan_from = 0;
         if !self.buffer.is_empty() {
             let rest: Vec<u8> = core::mem::take(&mut self.buffer);
-            let line = String::from_utf8_lossy(&rest).into_owned();
+            let line = String::from_utf8_lossy(rest.strip_suffix(b"\r").unwrap_or(&rest));
             if let Some(event) = self.consume_line(&line) {
                 out.push(event);
             }
@@ -150,6 +150,30 @@ mod tests {
         }
         decoder.finish(&mut out);
         out
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_sse_is_independent_of_framing_and_byte_boundaries(
+            lines in proptest::collection::vec("[^\\r\\n]{0,20}", 1..8),
+            size in 1_usize..48,
+        ) {
+            for newline in ["\n", "\r\n", "\r"] {
+                let mut wire = format!(":keepalive{newline}event: delta{newline}");
+                for line in &lines {
+                    wire.push_str(&format!("data: {line}{newline}"));
+                }
+                let mut decoder = SseDecoder::new();
+                let mut out = Vec::new();
+                for chunk in wire.as_bytes().chunks(size) {
+                    decoder.push(chunk, &mut out);
+                    assert!(out.is_empty());
+                }
+                decoder.finish(&mut out);
+                decoder.finish(&mut out);
+                assert_eq!(out, [ServerSentEvent { event: Some("delta".into()), data: lines.join("\n") }]);
+            }
+        }
     }
 
     #[test]

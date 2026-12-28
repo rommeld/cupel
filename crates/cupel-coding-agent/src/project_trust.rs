@@ -91,6 +91,28 @@ mod tests {
         root
     }
 
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(24))]
+        #[test]
+        fn prop_trust_is_exact_and_corrupt_state_fails_closed(
+            name in "project-[a-z]{1,14}", depth in 1_usize..8, garbage in "[a-z]{1,20}",
+        ) {
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path().join("home");
+            let project = tmp.path().join(name);
+            let child = project.join("child/".repeat(depth));
+            std::fs::create_dir_all(&child).unwrap();
+            save(&home, &project, ProjectTrust::Trusted).unwrap();
+            assert!(is_trusted(Some(&home), &project.join("child/..")));
+            assert!(!is_trusted(Some(&home), &child));
+            let file = home.join("project-trust.json");
+            std::fs::write(&file, &garbage).unwrap();
+            assert!(!is_trusted(Some(&home), &project));
+            assert!(save(&home, &child, ProjectTrust::Trusted).is_err());
+            assert_eq!(std::fs::read_to_string(file).unwrap(), garbage);
+        }
+    }
+
     #[test]
     fn decisions_are_persistent_exact_and_home_only() {
         let root = root("decisions");

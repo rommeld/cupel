@@ -63,6 +63,7 @@ nix = { version = "0.32", features = ["process"] }
 cupel-macos-process = { path = "../cupel-macos-process" }
 
 [dev-dependencies]
+proptest.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

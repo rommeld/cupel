@@ -173,7 +173,7 @@ pub fn adjust_max_tokens_for_thinking(
     const MIN_OUTPUT_TOKENS: u64 = 1024;
 
     let budgets = custom_budgets.unwrap_or_default();
-    let mut thinking_budget = match clamp_reasoning(reasoning_level) {
+    let thinking_budget = match clamp_reasoning(reasoning_level) {
         ThinkingLevel::Minimal => budgets.minimal.unwrap_or(1024),
         ThinkingLevel::Low => budgets.low.unwrap_or(2048),
         ThinkingLevel::Medium => budgets.medium.unwrap_or(8192),
@@ -187,13 +187,9 @@ pub fn adjust_max_tokens_for_thinking(
         Some(base) => (base + thinking_budget).min(model_max_tokens),
     };
 
-    if max_tokens <= thinking_budget {
-        thinking_budget = max_tokens.saturating_sub(MIN_OUTPUT_TOKENS);
-    }
-
     AdjustedThinking {
         max_tokens,
-        thinking_budget,
+        thinking_budget: thinking_budget.min(max_tokens.saturating_sub(MIN_OUTPUT_TOKENS)),
     }
 }
 
@@ -248,6 +244,22 @@ mod tests {
             1,
             "failed output must also be excluded without a successful usage anchor"
         );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_thinking_never_consumes_the_visible_answer_reserve(
+            headroom in 0_u64..2048, requested in 1024_u64..100_000,
+        ) {
+            for level in [ThinkingLevel::Minimal, ThinkingLevel::High, ThinkingLevel::Max] {
+                let cap = if level == ThinkingLevel::Minimal { 1024 } else { 16384 } + headroom;
+                for base in [None, Some(requested)] {
+                    let adjusted = adjust_max_tokens_for_thinking(base, cap, level, None);
+                    assert!(adjusted.max_tokens <= cap);
+                    assert!(adjusted.thinking_budget + 1024 <= adjusted.max_tokens, "{adjusted:?}");
+                }
+            }
+        }
     }
 
     #[test]

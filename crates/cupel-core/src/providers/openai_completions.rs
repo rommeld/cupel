@@ -1583,6 +1583,28 @@ mod tests {
         assert!(messages[0].get("reasoning").is_none());
     }
 
+    proptest::proptest! {
+        #[test]
+        fn prop_signed_reasoning_fragments_keep_order_and_boundaries(
+            parts in proptest::collection::vec("(?s).{1,20}", 1..12), index in 0_u32..100,
+        ) {
+            let mut details = Vec::new();
+            for part in &parts {
+                append_reasoning_detail(&mut details, &json!({"type":"reasoning.text", "index":index, "text":part}));
+            }
+            append_reasoning_detail(&mut details, &json!({"type":"reasoning.text", "index":index, "signature":"closed"}));
+            let next = json!({"type":"reasoning.text", "index":index, "text":"next"});
+            append_reasoning_detail(&mut details, &next);
+            let block = ThinkingContent {
+                thinking: String::new(), redacted: None,
+                thinking_signature: Some(serde_json::to_string(&details).unwrap()),
+            };
+            let replay = replay_reasoning_details(&[&block]).unwrap();
+            assert_eq!(replay, [json!({"type":"reasoning.text", "index":index,
+                "text":parts.concat(), "signature":"closed"}), next]);
+        }
+    }
+
     #[test]
     fn openrouter_thinking_rides_the_nested_reasoning_object() {
         let model = openrouter_model(None);

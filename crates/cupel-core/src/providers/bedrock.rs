@@ -1300,6 +1300,34 @@ mod tests {
         }
     }
 
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(24))]
+        #[test]
+        fn prop_opaque_profiles_follow_explicit_thinking_compat(id in "profile-[0-9]{2,20}") {
+            let mut profile = catalog_model("us.anthropic.claude-sonnet-5");
+            profile.id = id;
+            profile.name = "Team profile".into();
+            for adaptive in [false, true] {
+                profile.compat = Some(json!({"forceAdaptiveThinking":adaptive}));
+                assert!(is_claude_model(&profile));
+                assert_eq!(fields(&profile, None).unwrap()["thinking"]["type"], "disabled");
+                let requested = fields(&profile, Some(ThinkingLevel::High)).unwrap();
+                let expected = if adaptive { "adaptive" } else { "enabled" };
+                assert_eq!(requested["thinking"]["type"], expected);
+            }
+        }
+
+        #[test]
+        fn prop_missing_bedrock_stop_never_emits_success(deltas in 0_usize..24) {
+            let mut events = vec![message_start()];
+            events.extend(std::iter::repeat_with(text_delta).take(deltas));
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let (result, emitted) = rt.block_on(collect_stream(events));
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::Transport);
+            assert!(!emitted.iter().any(|e| matches!(e, AssistantMessageEvent::Done { .. })));
+        }
+    }
+
     #[test]
     fn off_without_a_map_entry_explicitly_disables_thinking() {
         for adaptive in [true, false] {
