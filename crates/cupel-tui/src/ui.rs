@@ -4849,7 +4849,7 @@ auth = "oauth"
         press(&mut app, KeyCode::Char('f'));
         let screen = draw(&mut app, 100, 24);
         assert!(
-            screen.contains("Activity  2 of 3") && screen.contains("❯╭─ × ›_ Run  second"),
+            screen.contains("Activity  2 of 3") && screen.contains("❯× ›_ Run  second"),
             "{screen}"
         );
         press(&mut app, KeyCode::Char('k'));

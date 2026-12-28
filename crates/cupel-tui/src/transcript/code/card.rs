@@ -123,20 +123,6 @@ fn header(
     (title, cut)
 }
 
-fn edge(line: &mut Line<'static>, width: usize, top: bool, theme: &Theme) {
-    let (left, right) = if top {
-        ("╭─ ", "─╮")
-    } else {
-        ("╰─ ", "─╯")
-    };
-    let fill = width.saturating_sub(line.width() + 6);
-    line.spans.insert(0, Span::styled(left, theme.pane_border));
-    line.spans.push(Span::styled(
-        format!(" {}{right}", "─".repeat(fill)),
-        theme.pane_border,
-    ));
-}
-
 pub(super) fn render(out: &mut Vec<Line<'static>>, cell: &Cell, width: usize, theme: &Theme) {
     let Cell::Tool {
         display,
@@ -150,31 +136,25 @@ pub(super) fn render(out: &mut Vec<Line<'static>>, cell: &Cell, width: usize, th
     };
     let result = result.as_ref();
     let progress = live.as_deref().unwrap_or_default();
-    let framed = width >= 18 && *display != ToolDisplay::Collapsed;
-    let (mut title, cut) = header(
+    let (title, cut) = header(
         result,
         progress,
         started_at.map(|t| t.elapsed()),
-        if framed { width - 6 } else { width },
+        width,
         theme,
     );
-    if framed {
-        edge(&mut title, width, true, theme);
-    }
     out.push(title);
-    let first = out.len();
-    let inner = if framed { width - 2 } else { width };
     let mut hint = String::new();
     if let Some(outcome) = result {
         match display {
             ToolDisplay::Full => {
                 if let Some(summary) = &outcome.code {
-                    summary.expand(out, outcome, inner, theme);
+                    summary.expand(out, outcome, width, theme);
                 } else {
                     push_tool_detail(
                         out,
                         &outcome.text,
-                        inner,
+                        width,
                         if outcome.failed() {
                             theme.error
                         } else {
@@ -183,11 +163,11 @@ pub(super) fn render(out: &mut Vec<Line<'static>>, cell: &Cell, width: usize, th
                     );
                 }
             }
-            ToolDisplay::Preview => hint = preview(out, outcome, inner, cut, theme),
+            ToolDisplay::Preview => hint = preview(out, outcome, width, cut, theme),
             ToolDisplay::Collapsed => {}
         }
         if let Some(diff) = &outcome.diff {
-            push_diff(out, diff, inner, theme);
+            push_diff(out, diff, width, theme);
         }
     } else if *display != ToolDisplay::Collapsed {
         let waiting = started_at.map_or_else(
@@ -196,32 +176,14 @@ pub(super) fn render(out: &mut Vec<Line<'static>>, cell: &Cell, width: usize, th
         );
         if *display == ToolDisplay::Full {
             if !progress.is_empty() {
-                push_tool_detail(out, progress, inner, theme.detail);
+                push_tool_detail(out, progress, width, theme.detail);
             }
-            push_tool_detail(out, &waiting, inner, theme.chrome);
+            push_tool_detail(out, &waiting, width, theme.chrome);
         } else {
-            live_preview(out, progress, &waiting, inner, theme);
+            live_preview(out, progress, &waiting, width, theme);
         }
     }
-    if framed {
-        for line in &mut out[first..] {
-            let padding = width.saturating_sub(line.width() + 1);
-            line.spans.push(Span::styled(
-                format!("{}│", " ".repeat(padding)),
-                theme.pane_border,
-            ));
-        }
-        if hint.is_empty() {
-            out.push(Line::styled(
-                format!("╰{}╯", "─".repeat(width - 2)),
-                theme.pane_border,
-            ));
-        } else {
-            let (mut footer, _) = clipped(&hint, width - 6, theme.chrome);
-            edge(&mut footer, width, false, theme);
-            out.push(footer);
-        }
-    } else if !hint.is_empty() {
+    if !hint.is_empty() {
         super::row(out, &hint, width, theme.chrome, theme);
     }
 }
