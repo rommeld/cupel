@@ -245,7 +245,10 @@ impl Actions {
         } else {
             "completed"
         });
-        if !ok || name == "apply_patch" {
+        if command && (!ok || command_ok == Some(false)) {
+            let tail = clipped_tail(&text, 512);
+            op["outcome"] = json!(tail.as_deref().unwrap_or(&text));
+        } else if !ok || name == "apply_patch" {
             op["outcome"] = json!(bounded(&text, 512));
         }
         op["categories"] = json!(crate::modes::tool_failure_categories(name, ok, &text));
@@ -268,15 +271,7 @@ impl Actions {
             let details = details.get_or_insert_with(|| json!({}));
             details["truncated"] = json!(clipped || details["truncated"] == true);
             op["truncated"] = details["truncated"].clone();
-            if clipped {
-                let keep = TEXT_BYTES - "[truncated]\n".len();
-                format!(
-                    "[truncated]\n{}",
-                    &text[text.ceil_char_boundary(text.len() - keep)..]
-                )
-            } else {
-                text
-            }
+            clipped_tail(&text, TEXT_BYTES).unwrap_or(text)
         } else {
             bounded(&text, TEXT_BYTES)
         };
@@ -289,6 +284,15 @@ fn bounded(text: &str, bytes: usize) -> String {
         return text.to_owned();
     }
     format!("{}\n[truncated]", &text[..text.floor_char_boundary(bytes)])
+}
+
+fn clipped_tail(text: &str, bytes: usize) -> Option<String> {
+    const MARKER: &str = "[truncated]\n";
+    if text.len() <= bytes {
+        return None;
+    }
+    let start = text.ceil_char_boundary(text.len() - (bytes - MARKER.len()));
+    Some(format!("{MARKER}{}", &text[start..]))
 }
 
 pub(super) fn attach(

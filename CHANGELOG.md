@@ -6,6 +6,7 @@ Notable user-facing changes by release.
 
 - Monty scripts can return tuples, including nested and empty tuples, as JSON arrays. Unsupported results now report why they cannot be converted instead of claiming they exceeded a JSON limit.
 - The terminal UI shows theme-aware summaries for reads, searches, edits, commands, and failures without boxing each action. Press `F6` to browse recent activity without losing your draft, or `Esc` to return to it.
+- Terminal action summaries show the recorded failure for the correct command, preserve errors when expanding older jobs, and indicate where to find a background job's ID.
 
 ## [v0.63.0] - 2026-12-27
 

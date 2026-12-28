@@ -113,7 +113,11 @@ impl CodeSummary {
         let preview = if details["scriptFailed"] == true {
             None // Keep the script diagnostic, not an earlier operation's output.
         } else if let Some(op) = failure {
-            failure_preview(op, text)
+            Some(
+                cupel_coding_agent::modes::code_operation_diagnostic(op)
+                    .unwrap_or_default()
+                    .to_owned(),
+            )
         } else if let Some((label, target, body)) =
             primary.and_then(|op| activity(op, ops, details, text))
         {
@@ -125,7 +129,9 @@ impl CodeSummary {
         };
         Some(Box::new(Self {
             kind,
-            has_details: ops.len() > 1 || preview.is_some(),
+            has_details: ops.len() > 1
+                || preview.is_some()
+                || primary.is_some_and(|op| op["job"]["id"].is_string()),
             preview,
             audit: cupel_coding_agent::modes::code_audit(Some(details)),
             action,
@@ -141,20 +147,6 @@ impl CodeSummary {
 
 fn is_lookup(op: &Value) -> bool {
     matches!(op["tool"].as_str(), Some("read" | "grep"))
-}
-
-// The audit may have only the first 512 bytes. Prefer the actual tail when
-// the script returned the failed command, but not an unrelated final value.
-fn failure_preview(op: &Value, text: &str) -> Option<String> {
-    let recorded = op["outcome"].as_str().filter(|s| !s.is_empty())?;
-    if let Some(prefix) = recorded.strip_suffix("\n[truncated]") {
-        let value = text.lines().next().unwrap_or_default();
-        let decoded = selection(value);
-        if decoded.starts_with(prefix) || decoded.starts_with("[truncated]\n") {
-            return Some(decoded.into_owned());
-        }
-    }
-    Some(recorded.to_owned())
 }
 
 fn count(n: usize, one: &str, many: &str) -> String {
@@ -547,17 +539,110 @@ mod tests {
     }
 
     #[test]
-    fn a_short_audit_record_does_not_hide_the_returned_error_tail() {
-        let progress = "compiling...\n".repeat(60);
+    fn a_recorded_error_tail_takes_precedence_over_legacy_output() {
         let ops = json!([{"tool":"bash","description":"$ cargo test","exitCode":101,
-            "outcome":format!("{}\n[truncated]", &progress[..512])}]);
-        let value = json!({"commandOk":false,"ok":false,"details":{},
-            "text":format!("{progress}error: test failed")});
-        let call = cell(ops, value.to_string());
+            "commandOk":false,"outcome":"[truncated]\nerror: test failed",
+            "output":"compiling..."}]);
+        let call = cell(ops, "true".to_owned());
+        let lines = rendered(&call, 72);
+        assert!(lines.iter().any(|line| line == "│ error: test failed"));
+        assert!(lines.iter().all(|line| !line.contains("compiling...")));
+    }
+
+    #[test]
+    fn legacy_failure_does_not_attribute_a_matching_script_value_to_the_command() {
+        let progress = "compiling...\n".repeat(60);
+        let prefix = format!("error: recorded failure\n{progress}");
+        let call = cell(
+            json!([{"tool":"bash","description":"$ cargo test","exitCode":101,
+                "commandOk":false,"outcome":format!("{}\n[truncated]", &prefix[..512])}]),
+            json!({"commandOk":false,"ok":false,"details":{},
+                "text":format!("{prefix}unrelated script diagnostic")})
+            .to_string(),
+        );
+        let lines = rendered(&call, 72);
+        assert!(
+            lines.iter().any(|line| line == "│ [truncated]"),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .all(|line| !line.contains("unrelated script diagnostic"))
+        );
+    }
+
+    #[test]
+    fn failed_job_preview_uses_recorded_output_instead_of_the_script_selection() {
+        let mut call = cell(
+            json!([{
+                "tool": "jobs", "status": "completed", "commandOk": false,
+                "description": "jobs wait job-1",
+                "job": {"id": "job-1", "state": "exited", "exit": {"exitCode": 7}},
+                "output": "error: fixture failed"
+            }]),
+            json!("unrelated success").to_string(),
+        );
+        let lines = rendered(&call, 72);
+        assert!(lines[0].contains("exit 7"), "{lines:?}");
+        assert_eq!(lines[1], "│ error: fixture failed");
+        if let Cell::Tool { display, .. } = &mut call {
+            *display = ToolDisplay::Full;
+        }
+        let expanded = rendered(&call, 72);
+        assert!(
+            expanded
+                .iter()
+                .any(|line| line == "│ error: fixture failed"),
+            "{expanded:?}"
+        );
+        assert!(
+            expanded
+                .iter()
+                .any(|line| line.contains("unrelated success")),
+            "{expanded:?}"
+        );
+    }
+
+    #[test]
+    fn a_later_truncated_command_is_not_the_failed_command_output() {
+        let call = cell(
+            json!([
+                {"tool":"bash","description":"$ cargo test","status":"failed",
+                 "commandOk":false,"exitCode":101,"outcome":"error: fixture failed\n[truncated]"},
+                {"tool":"bash","description":"$ git status","status":"completed",
+                 "commandOk":true,"exitCode":0,"truncated":true}
+            ]),
+            json!({"ok":true,"commandOk":true,"details":{"truncated":true},
+                   "text":"[truncated]\nunrelated success"})
+            .to_string(),
+        );
+        let lines = rendered(&call, 72);
+        assert_eq!(lines[1], "│ error: fixture failed");
+        assert!(lines.iter().all(|line| !line.contains("unrelated success")));
+    }
+
+    #[test]
+    fn a_single_background_job_exposes_its_expandable_job_id() {
+        let mut call = cell(
+            json!([{
+                "tool": "bash", "status": "started", "description": "$ cargo test",
+                "job": {"id": "job-1", "state": "running"}
+            }]),
+            "true".into(),
+        );
+        let lines = rendered(&call, 72);
+        assert!(
+            lines.iter().any(|line| line.contains("click to expand")),
+            "{lines:?}"
+        );
+        if let Cell::Tool { display, .. } = &mut call {
+            *display = ToolDisplay::Full;
+        }
         assert!(
             rendered(&call, 72)
                 .iter()
-                .any(|line| line == "│ error: test failed")
+                .any(|line| line.contains("job-1"))
         );
     }
 
@@ -681,7 +766,8 @@ mod tests {
     fn failed_operation_beats_a_later_success_and_shows_the_tail() {
         let call = cell(
             json!([
-                {"tool":"bash","description":"$ cargo test","exitCode":101,"truncated":true},
+                {"tool":"bash","description":"$ cargo test","exitCode":101,"truncated":true,
+                 "outcome":"setup\nprogress\nerror E0425\nmissing name\nfailed"},
                 {"tool":"read","status":"completed"}
             ]),
             json!("setup\nprogress\nerror E0425\nmissing name\nfailed").to_string(),
