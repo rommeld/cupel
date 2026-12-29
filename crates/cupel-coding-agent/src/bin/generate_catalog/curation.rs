@@ -294,8 +294,8 @@ const fn openrouter_tiered(id: &'static str) -> Curated {
     }
 }
 
-/// Move Kimi to PROVIDERS once models.dev lists the OpenRouter route.
-/// Source: https://openrouter.ai/api/v1/models (2026-12-25), low through max.
+/// Keep Kimi pinned until models.dev matches Moonshot's 943,718 output limit.
+/// https://openrouter.ai/api/v1/models/moonshotai/kimi-k3.2-flash/endpoints
 pub(crate) fn pinned_openrouter_models() -> [(Curated, ModelEntry); 1] {
     [(
         openrouter(
@@ -597,6 +597,16 @@ pub(crate) const PROVIDERS: &[CuratedProvider] = &[
             ),
             fireworks_completions(
                 "accounts/fireworks/routers/minimax-latest",
+                Thinking::FromEffort,
+            ),
+            fireworks_completions(
+                "accounts/fireworks/models/hy4p1-flash",
+                Thinking::FromEffort,
+            ),
+            fireworks_completions("accounts/fireworks/models/glm-5p4", Thinking::FromEffort),
+            fireworks_completions("accounts/fireworks/models/minimax-m4", Thinking::FromEffort),
+            fireworks_completions(
+                "accounts/fireworks/models/inkling-2-mini",
                 Thinking::FromEffort,
             ),
         ],

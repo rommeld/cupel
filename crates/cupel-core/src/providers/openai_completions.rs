@@ -1654,6 +1654,33 @@ mod tests {
     }
 
     #[test]
+    fn fireworks_off_is_explicit_only_for_models_that_can_disable_reasoning() {
+        let models = crate::catalog::builtin_models();
+        for (id, off) in [
+            ("accounts/fireworks/models/hy4p1-flash", Some("none")),
+            ("accounts/fireworks/models/glm-5p4", None),
+            ("accounts/fireworks/models/minimax-m4", None),
+            ("accounts/fireworks/models/inkling-2-mini", None),
+        ] {
+            let model = models.iter().find(|model| model.id == id).expect(id);
+            let compat = completions_compat(model);
+            for (reasoning, effort) in [(None, off), (Some(ThinkingLevel::High), Some("high"))] {
+                let options = StreamOptions {
+                    reasoning,
+                    ..StreamOptions::default()
+                };
+                let body = build_request_body(model, &empty_context(), &options, &compat);
+                assert_eq!(body["model"], id);
+                assert_eq!(
+                    body.get("reasoning_effort"),
+                    effort.map(Value::from).as_ref(),
+                    "{id}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn fireworks_kimi_latest_routers_send_explicit_off() {
         let models = crate::catalog::builtin_models();
         for id in [
