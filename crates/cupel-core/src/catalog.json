@@ -2177,6 +2177,124 @@
     }
   },
   {
+    "id": "accounts/fireworks/models/hy4p1-flash",
+    "name": "Hy4.1 flash",
+    "api": "openai-completions",
+    "provider": "fireworks",
+    "baseUrl": "https://api.fireworks.ai/inference/v1",
+    "reasoning": true,
+    "thinkingLevelMap": {
+      "low": null,
+      "max": null,
+      "medium": null,
+      "minimal": null,
+      "off": "none",
+      "xhigh": null
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "cost": {
+      "input": 0.07,
+      "output": 0.281,
+      "cachedRead": 0.003,
+      "cachedWrite": 0.0
+    },
+    "contextWindow": 524283,
+    "maxTokens": 65536,
+    "compat": {
+      "supportsDeveloperRole": false,
+      "supportsStore": false
+    }
+  },
+  {
+    "id": "accounts/fireworks/models/glm-5p4",
+    "name": "GLM-5.4",
+    "api": "openai-completions",
+    "provider": "fireworks",
+    "baseUrl": "https://api.fireworks.ai/inference/v1",
+    "reasoning": true,
+    "thinkingLevelMap": {
+      "medium": null,
+      "minimal": null,
+      "off": null,
+      "xhigh": null
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "cost": {
+      "input": 1.4,
+      "output": 4.4,
+      "cachedRead": 0.26,
+      "cachedWrite": 0.0
+    },
+    "contextWindow": 1048573,
+    "maxTokens": 131072,
+    "compat": {
+      "supportsDeveloperRole": false,
+      "supportsStore": false
+    }
+  },
+  {
+    "id": "accounts/fireworks/models/minimax-m4",
+    "name": "MiniMax-M4",
+    "api": "openai-completions",
+    "provider": "fireworks",
+    "baseUrl": "https://api.fireworks.ai/inference/v1",
+    "reasoning": true,
+    "thinkingLevelMap": {
+      "minimal": null,
+      "off": null
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "cost": {
+      "input": 0.8,
+      "output": 3.1,
+      "cachedRead": 0.05,
+      "cachedWrite": 0.0
+    },
+    "contextWindow": 1048576,
+    "maxTokens": 262144,
+    "compat": {
+      "supportsDeveloperRole": false,
+      "supportsStore": false,
+      "supportsTemperature": false
+    }
+  },
+  {
+    "id": "accounts/fireworks/models/inkling-2-mini",
+    "name": "Inkling 2 Mini",
+    "api": "openai-completions",
+    "provider": "fireworks",
+    "baseUrl": "https://api.fireworks.ai/inference/v1",
+    "reasoning": true,
+    "thinkingLevelMap": {
+      "off": null
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "cost": {
+      "input": 0.15,
+      "output": 0.5,
+      "cachedRead": 0.015,
+      "cachedWrite": 0.0
+    },
+    "contextWindow": 1048576,
+    "maxTokens": 65536,
+    "compat": {
+      "supportsDeveloperRole": false,
+      "supportsStore": false
+    }
+  },
+  {
     "id": "qwen/qwen3.8-max-0902",
     "name": "Qwen3.8 Max 0902",
     "api": "openai-completions",
@@ -2851,9 +2969,9 @@
       "image"
     ],
     "cost": {
-      "input": 0.098,
-      "output": 0.294,
-      "cachedRead": 0.00294,
+      "input": 0.04,
+      "output": 0.3,
+      "cachedRead": 0.0111,
       "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
@@ -2881,13 +2999,13 @@
       "image"
     ],
     "cost": {
-      "input": 0.013,
-      "output": 0.21,
-      "cachedRead": 0.006,
+      "input": 0.015,
+      "output": 0.06,
+      "cachedRead": 0.0003,
       "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
-    "maxTokens": 262144,
+    "maxTokens": 393216,
     "compat": {
       "supportsDeveloperRole": false,
       "thinkingFormat": "openrouter"
@@ -4669,9 +4787,9 @@
       "text"
     ],
     "cost": {
-      "input": 0.025,
-      "output": 0.1,
-      "cachedRead": 0.005,
+      "input": 0.05,
+      "output": 0.16,
+      "cachedRead": 0.01,
       "cachedWrite": 0.0
     },
     "contextWindow": 262144,
@@ -5146,9 +5264,9 @@
       "text"
     ],
     "cost": {
-      "input": 0.075,
-      "output": 0.225,
-      "cachedRead": 0.015,
+      "input": 0.4,
+      "output": 1.2,
+      "cachedRead": 0.08,
       "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
@@ -6030,9 +6148,9 @@
       "image"
     ],
     "cost": {
-      "input": 0.15,
-      "output": 1.875,
-      "cachedRead": 0.0375,
+      "input": 0.2,
+      "output": 2.5,
+      "cachedRead": 0.05,
       "cachedWrite": 0.0
     },
     "contextWindow": 262144,
