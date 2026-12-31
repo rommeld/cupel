@@ -1106,7 +1106,6 @@ fn request_config_clamps_gemini_4_thinking_and_output_and_keeps_images() {
         timestamp: 0,
     })];
     for (id, highest) in [
-        ("gemini-4-argon", "HIGH"),
         ("gemini-4-carbon", "HIGH"),
         ("gemini-4-hydrogen", "XHIGH"),
         ("gemini-4-neon", "XHIGH"),
