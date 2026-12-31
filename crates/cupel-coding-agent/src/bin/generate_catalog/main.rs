@@ -493,20 +493,7 @@ fn to_model(
         },
         context_window,
         max_context_window,
-        // models.dev lists the single-hop caps for native Gemini 4. Long decode
-        // supports output up to the unified 1M context window; the provider
-        // reserves room for input and follows continuation tokens past 64K.
-        // https://aistudio.google.com/docs/models/gemini-4-carbon
-        // https://aistudio.google.com/docs/models/gemini-4-argon
-        // https://aistudio.google.com/docs/models/gemini-4-hydrogen
-        // https://aistudio.google.com/docs/models/gemini-4-neon
-        max_tokens: match (row.api, row.id) {
-            (
-                Api::GOOGLE_GENERATIVE_AI,
-                "gemini-4-argon" | "gemini-4-carbon" | "gemini-4-hydrogen" | "gemini-4-neon",
-            ) => 1_048_576,
-            _ => entry.limit.output,
-        },
+        max_tokens: row.output_limit.unwrap_or(entry.limit.output),
         headers: None,
         compat: with_temperature_knob(row.compat.to_value(), row.api, entry.temperature),
     })
@@ -691,6 +678,8 @@ mod tests {
             .iter()
             .filter(|model| model.provider.as_str() == Provider::GOOGLE)
             .collect();
+        // Google redirects direct Argon calls to Carbon; OpenRouter still lists Argon.
+        assert!(!google.iter().any(|model| model.id == "gemini-4-argon"));
         let helium = google
             .iter()
             .find(|model| model.id == "gemini-helium")
@@ -707,7 +696,7 @@ mod tests {
             assert_eq!(model.base_url, curation::GOOGLE_BASE_URL);
             if matches!(
                 model.id.as_str(),
-                "gemini-4-argon" | "gemini-4-carbon" | "gemini-4-hydrogen" | "gemini-4-neon"
+                "gemini-4-carbon" | "gemini-4-hydrogen" | "gemini-4-neon"
             ) {
                 // Override the single-hop cap with the full long decode window.
                 assert_eq!(model.max_tokens, 1_048_576, "{}", model.id);
@@ -742,6 +731,20 @@ mod tests {
                 model.compat.as_ref().unwrap()["thinkingFormat"],
                 "openrouter"
             );
+        }
+    }
+
+    #[test]
+    fn openrouter_output_overrides_keep_route_specific_caps() {
+        let (models, _) = generate(include_str!("models_dev.json")).expect("valid catalog");
+        for (id, cap) in [
+            ("deepseek/deepseek-v4-pro", 393_216),
+            ("meta/muse-glimmer-1.5", 943_718),
+        ] {
+            let model = models.iter().find(|model| model.id == id).expect(id);
+            assert_eq!(model.provider.as_str(), Provider::OPENROUTER);
+            assert_eq!(model.api.as_str(), Api::OPENAI_COMPLETIONS);
+            assert_eq!(model.max_tokens, cap, "{id}");
         }
     }
 
@@ -876,6 +879,7 @@ mod tests {
         thinking: Thinking::Budget,
         compat: Compat::None,
         window: Window::ModelsDev,
+        output_limit: None,
     };
     const TEST_PROVIDER: CuratedProvider = CuratedProvider {
         models_dev_id: "anthropic",
@@ -931,6 +935,7 @@ mod tests {
         thinking: Thinking::FromEffort,
         compat: Compat::None,
         window: Window::PriceTier,
+        output_limit: None,
     };
     const OPENAI_PROVIDER: CuratedProvider = CuratedProvider {
         models_dev_id: "openai",

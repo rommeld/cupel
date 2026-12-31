@@ -110,6 +110,7 @@ pub(crate) struct Curated {
     pub thinking: Thinking,
     pub compat: Compat,
     pub window: Window,
+    pub output_limit: Option<u64>,
 }
 
 pub(crate) struct CuratedProvider {
@@ -167,6 +168,7 @@ const fn anthropic_adaptive(id: &'static str) -> Curated {
         thinking: Thinking::FromEffort,
         compat: Compat::AdaptiveAnthropic,
         window: Window::ModelsDev,
+        output_limit: None,
     }
 }
 
@@ -193,6 +195,7 @@ const fn openai(id: &'static str, rename: Option<&'static str>) -> Curated {
         thinking: Thinking::FromEffort,
         compat: Compat::None,
         window: Window::PriceTier,
+        output_limit: None,
     }
 }
 
@@ -205,6 +208,7 @@ const fn xai(id: &'static str, thinking: Thinking) -> Curated {
         thinking,
         compat: Compat::XaiResponses,
         window: Window::PriceTier,
+        output_limit: None,
     }
 }
 
@@ -220,6 +224,16 @@ const fn google(id: &'static str) -> Curated {
         thinking: Thinking::FromEffort,
         compat: Compat::Google,
         window: Window::ModelsDev,
+        output_limit: None,
+    }
+}
+
+/// Native Gemini 4 can follow continuation tokens beyond the single-hop cap.
+/// https://aistudio.google.com/docs/long-decode
+const fn google_long_decode(id: &'static str) -> Curated {
+    Curated {
+        output_limit: Some(1_048_576),
+        ..google(id)
     }
 }
 
@@ -232,6 +246,7 @@ const fn bedrock(id: &'static str, rename: Option<&'static str>, thinking: Think
         thinking,
         compat: Compat::None,
         window: Window::ModelsDev,
+        output_limit: None,
     }
 }
 
@@ -258,6 +273,7 @@ const fn fireworks_anthropic(id: &'static str) -> Curated {
         thinking: Thinking::Budget,
         compat: Compat::FireworksAnthropic,
         window: Window::ModelsDev,
+        output_limit: None,
     }
 }
 
@@ -270,6 +286,7 @@ const fn fireworks_completions(id: &'static str, thinking: Thinking) -> Curated 
         thinking,
         compat: Compat::FireworksCompletions,
         window: Window::ModelsDev,
+        output_limit: None,
     }
 }
 
@@ -282,6 +299,7 @@ const fn openrouter(id: &'static str, thinking: Thinking) -> Curated {
         thinking,
         compat: Compat::OpenrouterCompletions,
         window: Window::ModelsDev,
+        output_limit: None,
     }
 }
 
@@ -384,12 +402,11 @@ pub(crate) const PROVIDERS: &[CuratedProvider] = &[
         models_dev_id: "google",
         cupel_id: Provider::GOOGLE,
         models: &[
-            google("gemini-4-carbon"),
-            google("gemini-4-argon"),
-            google("gemini-4-hydrogen"),
-            google("gemini-4-neon"),
+            google_long_decode("gemini-4-carbon"),
+            google_long_decode("gemini-4-hydrogen"),
+            google_long_decode("gemini-4-neon"),
             google("gemini-helium"),
-            // Flash introductory pricing expires December 31, 2026.
+            // Standard pricing applies from January 1, 2027.
             google("gemini-3.8-flash"),
             google("gemini-3.5-flash-lite"),
         ],
@@ -638,7 +655,13 @@ pub(crate) const PROVIDERS: &[CuratedProvider] = &[
             openrouter("z-ai/glm-5.3-flashx-legal", Thinking::FromEffort),
             openrouter("z-ai/glm-5v-turbo", Thinking::FromEffort),
             openrouter("z-ai/glm-5.4", Thinking::FromEffort),
-            openrouter("deepseek/deepseek-v4-pro", Thinking::FromEffort),
+            Curated {
+                // Keep the existing cap, listed by several endpoints. The
+                // 384k feed value is Azure's cap, not a route-wide limit.
+                // https://openrouter.ai/api/v1/models/deepseek/deepseek-v4-pro/endpoints
+                output_limit: Some(393_216),
+                ..openrouter("deepseek/deepseek-v4-pro", Thinking::FromEffort)
+            },
             openrouter("deepseek/deepseek-v4-pro-0813", Thinking::FromEffort),
             openrouter("deepseek/deepseek-v4-flash-0731", Thinking::FromEffort),
             openrouter("deepseek/deepseek-v4.1-flash-1017", Thinking::FromEffort),
@@ -692,6 +715,12 @@ pub(crate) const PROVIDERS: &[CuratedProvider] = &[
             openrouter("meta/muse-wonder", Thinking::FromEffort),
             openrouter("meta/muse-spark-open", Thinking::FromEffort),
             openrouter("meta/muse-glimmer-30b", Thinking::FromEffort),
+            Curated {
+                // OpenRouter's top-provider cap leaves room for input.
+                // https://openrouter.ai/api/v1/models/meta/muse-glimmer-1.5/endpoints
+                output_limit: Some(943_718),
+                ..openrouter("meta/muse-glimmer-1.5", Thinking::FromEffort)
+            },
             openrouter("thinkingmachines/inkling", Thinking::FromEffort),
             openrouter("thinkingmachines/inkling-2-small", Thinking::FromEffort),
             openrouter("xiaomi/mimo-v2.6-pro", Thinking::FromEffort),

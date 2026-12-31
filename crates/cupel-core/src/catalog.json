@@ -731,35 +731,6 @@
     }
   },
   {
-    "id": "gemini-4-argon",
-    "name": "Gemini 4 Argon",
-    "api": "google-generative-ai",
-    "provider": "google",
-    "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
-    "reasoning": true,
-    "thinkingLevelMap": {
-      "max": null,
-      "minimal": null,
-      "off": null,
-      "xhigh": null
-    },
-    "input": [
-      "text",
-      "image"
-    ],
-    "cost": {
-      "input": 4.0,
-      "output": 20.0,
-      "cachedRead": 0.2,
-      "cachedWrite": 0.0
-    },
-    "contextWindow": 1048576,
-    "maxTokens": 1048576,
-    "compat": {
-      "supportsTemperature": false
-    }
-  },
-  {
     "id": "gemini-4-hydrogen",
     "name": "Gemini 4 Hydrogen",
     "api": "google-generative-ai",
@@ -860,9 +831,9 @@
       "image"
     ],
     "cost": {
-      "input": 0.75,
-      "output": 3.75,
-      "cachedRead": 0.075,
+      "input": 1.5,
+      "output": 7.5,
+      "cachedRead": 0.15,
       "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
@@ -2678,9 +2649,9 @@
       "text"
     ],
     "cost": {
-      "input": 0.45,
-      "output": 2.0,
-      "cachedRead": 0.0,
+      "input": 0.0774,
+      "output": 1.554,
+      "cachedRead": 0.0765,
       "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
@@ -2881,9 +2852,9 @@
       "text"
     ],
     "cost": {
-      "input": 0.89,
-      "output": 1.5069,
-      "cachedRead": 0.2,
+      "input": 1.3,
+      "output": 2.6,
+      "cachedRead": 0.1,
       "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
@@ -2999,9 +2970,9 @@
       "image"
     ],
     "cost": {
-      "input": 0.015,
-      "output": 0.06,
-      "cachedRead": 0.0003,
+      "input": 0.15,
+      "output": 0.6,
+      "cachedRead": 0.003,
       "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
@@ -3410,9 +3381,9 @@
       "text"
     ],
     "cost": {
-      "input": 0.075,
-      "output": 0.225,
-      "cachedRead": 0.0375,
+      "input": 0.0455,
+      "output": 0.221,
+      "cachedRead": 0.02275,
       "cachedWrite": 0.0
     },
     "contextWindow": 262144,
@@ -4438,6 +4409,35 @@
     },
     "contextWindow": 131072,
     "maxTokens": 16384,
+    "compat": {
+      "supportsDeveloperRole": false,
+      "thinkingFormat": "openrouter"
+    }
+  },
+  {
+    "id": "meta/muse-glimmer-1.5",
+    "name": "Muse Glimmer 1.5",
+    "api": "openai-completions",
+    "provider": "openrouter",
+    "baseUrl": "https://openrouter.ai/api/v1",
+    "reasoning": true,
+    "thinkingLevelMap": {
+      "max": null,
+      "minimal": null,
+      "off": null
+    },
+    "input": [
+      "text",
+      "image"
+    ],
+    "cost": {
+      "input": 0.3,
+      "output": 1.2,
+      "cachedRead": 0.04,
+      "cachedWrite": 0.0
+    },
+    "contextWindow": 1048576,
+    "maxTokens": 943718,
     "compat": {
       "supportsDeveloperRole": false,
       "thinkingFormat": "openrouter"
@@ -5640,9 +5640,9 @@
       "image"
     ],
     "cost": {
-      "input": 0.035,
-      "output": 0.1405,
-      "cachedRead": 0.0015,
+      "input": 0.05,
+      "output": 0.2,
+      "cachedRead": 0.003,
       "cachedWrite": 0.0
     },
     "contextWindow": 1048576,
