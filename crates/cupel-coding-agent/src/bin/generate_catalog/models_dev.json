@@ -3630,10 +3630,10 @@
       },
       "google/gemini-3.7-flash": {
         "cost": {
-          "cache_read": 0.075,
-          "cache_write": 0.041667,
-          "input": 0.75,
-          "output": 3.75,
+          "cache_read": 0.15,
+          "cache_write": 0.083333,
+          "input": 1.5,
+          "output": 7.5,
           "tiers": []
         },
         "limit": {
@@ -3886,10 +3886,10 @@
       },
       "google/gemma-4-26b-a4b-it": {
         "cost": {
-          "cache_read": 0.02275,
+          "cache_read": 0.009225,
           "cache_write": 0.0,
-          "input": 0.0455,
-          "output": 0.221,
+          "input": 0.032878,
+          "output": 0.120553,
           "tiers": []
         },
         "limit": {
@@ -4575,10 +4575,10 @@
       },
       "mistralai/mistral-5-flash": {
         "cost": {
-          "cache_read": 0.01,
+          "cache_read": 0.02,
           "cache_write": 0.0,
-          "input": 0.084,
-          "output": 0.24,
+          "input": 0.168,
+          "output": 0.48,
           "tiers": []
         },
         "limit": {
@@ -4608,10 +4608,10 @@
       },
       "mistralai/mistral-5-nano": {
         "cost": {
-          "cache_read": 0.005,
+          "cache_read": 0.01,
           "cache_write": 0.0,
-          "input": 0.042,
-          "output": 0.12,
+          "input": 0.084,
+          "output": 0.24,
           "tiers": []
         },
         "limit": {
@@ -4674,7 +4674,7 @@
       },
       "mistralai/mistral-medium-3-5": {
         "cost": {
-          "cache_read": 0.0,
+          "cache_read": 0.15,
           "cache_write": 0.0,
           "input": 1.5,
           "output": 7.5,
@@ -6390,10 +6390,10 @@
       },
       "reflection/beam-1.0-501b-a23b": {
         "cost": {
-          "cache_read": 0.015,
+          "cache_read": 0.04,
           "cache_write": 0.0,
-          "input": 0.125,
-          "output": 0.4,
+          "input": 0.26,
+          "output": 1.0,
           "tiers": []
         },
         "limit": {
